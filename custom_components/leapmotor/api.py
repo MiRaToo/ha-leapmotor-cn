@@ -565,6 +565,26 @@ def choose_poll_seconds(*, parked: int, trip: int, driving: bool, launch_boost: 
     return base
 
 
+def _valid_range_km(value: Any) -> float | None:
+    if (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and value >= 0 and math.isfinite(value)):
+        return value
+    return None
+
+
+def _range_mode(signals: dict) -> str:
+    return "CLTC" if signals.get("range_mode_code") == 0 else "WLTC"
+
+
+def _range_for_mode(signals: dict, kind: str, mode: str) -> tuple[float | None, str | None]:
+    alternate = "WLTC" if mode == "CLTC" else "CLTC"
+    for condition in (mode, alternate):
+        value = _valid_range_km(signals.get(f"range_{kind}_{condition.lower()}"))
+        if value is not None:
+            return value, f"{condition}:{kind}"
+    return None, None
+
+
 def reev_ranges(signals: dict) -> dict:
     """增程车的"燃油续航 / 纯电续航 / 油电总续航" —— 按工况选定(纯函数, 可单测)。
 
@@ -575,19 +595,12 @@ def reev_ranges(signals: dict) -> dict:
     """
     if not signals:
         return {"fuel_km": None, "ev_km": None, "total_km": None, "mode": None}
-    mode = signals.get("range_mode_code")
-    wltc = mode != 0                      # 0=CLTC; 其余(含缺失)=WLTC
-
-    def pick(a: str, b: str):
-        first, second = (a, b) if wltc else (b, a)     # a=WLTC 名, b=CLTC 名
-        v = signals.get(first)
-        return v if v is not None else signals.get(second)
-
+    mode = _range_mode(signals)
     return {
-        "fuel_km": pick("range_fuel_wltc", "range_fuel_cltc"),
-        "ev_km": pick("range_ev_wltc", "range_ev_cltc"),
-        "total_km": pick("range_total_wltc", "range_total_cltc"),
-        "mode": "WLTC" if wltc else "CLTC",
+        "fuel_km": _range_for_mode(signals, "fuel", mode)[0],
+        "ev_km": _range_for_mode(signals, "ev", mode)[0],
+        "total_km": _range_for_mode(signals, "total", mode)[0],
+        "mode": mode,
     }
 
 
@@ -958,26 +971,26 @@ class CarState:
 
     @property
     def range_km(self) -> float | None:
-        """剩余续航 km —— **就是官方 App 主页那个大数字**。
+        """表显剩余续航 km。"""
+        return self.range_with_basis()[0]
 
-        纯电车取表显(2188);增程车取"油电总续航"(3261/3258, 按工况选) —— 两者不是同一个
-        信号, 但都是 App 认为该显示给用户的那个数。见 `reev_ranges()`。
-        """
-        r = reev_ranges(self.signals)              # 按工况取"总续航 / 纯电续航"
-        if is_reev(self.signals):
-            # 增程: 总续航才是 App 主页那个数(表显在增程上通常只是"纯电续航")
-            for v in (r["total_km"], r["ev_km"]):
-                if v is not None:
-                    return v
-        # 纯电: 先表显; 再纯电续航; 最后才用总续航兜底
-        # (某些车只报 3258/3261 —— 总续航不是"增程专属", 纯电用它兜底是对的)
-        live = self.signals.get("range_live")
-        if live is not None:
-            return live
-        for v in (r["ev_km"], r["total_km"]):
-            if v is not None:
-                return v
-        return None
+    def range_with_basis(self, *, reev: bool | None = None) -> tuple[float | None, str | None]:
+        """返回表显剩余续航和实际信号口径；HA 传入该车辆已判定的能源类型。"""
+        if reev is None:
+            reev = is_reev(self.signals)
+        mode = _range_mode(self.signals)
+        live = _valid_range_km(self.signals.get("range_live"))
+        if not reev and live is not None:
+            return live, "live"
+
+        kinds = ("total", "ev") if reev else ("ev", "total")
+        for kind in kinds:
+            value, basis = _range_for_mode(self.signals, kind, mode)
+            if value is not None:
+                if basis == "WLTC:ev" and self.raw_layout in ("named_signal", "named_data"):
+                    basis = "t03:expected"  # 具名帧将 expectedMileage 归一为 3260，实际工况未明示
+                return value, basis
+        return (live, "live") if live is not None else (None, None)
 
     def tire_bar(self, corner: str) -> float | None:
         """四轮胎压, 单位 bar(车端上报 kPa)。corner: fl/fr/rl/rr。"""

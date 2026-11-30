@@ -121,6 +121,34 @@ overlay_count: 5
 | `leapmotor/trips/tracks`(`before`,`limit`≤50,`max_points` 可选) | `{tracks:[{trip:摘要, points:[…]},…]}` —— 卡片「叠加最近 N 段」用;取截至 `before` 的最近 N 段**有轨迹**的行程, 点在服务端抽稀 |
 | `leapmotor/trips/delete`(`trip_id`,仅管理员) | `{deleted: bool}` |
 
+#### 行程摘要的表显续航（v0.3.10 起）
+
+四个可选字段统一出现在 `trips/list` 的 `trips[]` 和 `active`、`trips/track` 的 `trip`、`trips/tracks` 的 `tracks[].trip`。客户端可直接从列表读取，包括没有轨迹的行程。
+
+| 字段 | 类型 | 含义 |
+|---|---|---|
+| `start_range_km` | number 或 null | 起点帧的表显剩余续航，单位 km |
+| `end_range_km` | number 或 null | 终点帧的表显剩余续航，单位 km |
+| `start_range_basis` | string 或 null | 起点实际采用的续航口径 |
+| `end_range_basis` | string 或 null | 终点实际采用的续航口径 |
+
+数值保留原始精度，必须有限且非负。真实的 `0` 有效。缺测、无效值和已知占位符对应的数值与口径均为 `null`。只有读数而来源未明时，口径可为 `null`。
+
+| 口径（区分大小写） | 车端信号 |
+|---|---|
+| `live` | `2188` 或 T03 的 `liveRemainingRange` |
+| `CLTC:ev` / `WLTC:ev` | `3257` / `3260` 纯电续航 |
+| `CLTC:total` / `WLTC:total` | `3258` / `3261` 总续航 |
+| `t03:expected` | T03 的 `expectedMileage`，工况未明示 |
+
+纯电车依次采用实时表显、纯电续航、总续航。增程车依次采用总续航、纯电续航、实时表显。工况根据 `3262` 选择，`0` 为 CLTC，`1` 或缺省为 WLTC。所选工况缺值时，口径标注实际回退到的工况。
+
+起止续航只取有可信车端时间、且能与行程起止时刻对应的车辆帧。停车确认、插枪或冻结收尾时，以现有 `ended_at` 对应的行驶帧为准。活动行程的两个终点字段为 `null`，仅凭里程跳变补记的行程也按缺测处理。客户端可将旧版本缺少的键视为 `null`。行程起止时间仍以 epoch 秒表示，原始观测同步继续使用 v1。
+
+App 可以用相同且已识别的起止口径计算达成率。起止续航都有效、起始值大于结束值且有有效行驶里程时，以 `distance_km ÷ (start_range_km − end_range_km) × 100%` 计算。例如行驶 18 km，续航从 286.5 km 降到 266.5 km，达成率为 90.0%。
+
+HA 两端都缺测时，App 可采用手机上同车同程且已完成的实测记录。两边的起止时间须分别相差不超过 20 秒，两个端点从同一条记录读取。HA 提供其中任一端点时，App 使用该 HA 摘要，缺测的端点留空。
+
 ---
 
 ## 5. 配置项(集成「配置」里改)

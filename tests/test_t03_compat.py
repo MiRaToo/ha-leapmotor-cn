@@ -99,11 +99,21 @@ def test_named_t03_ignores_numbered_placeholders_and_does_not_confuse_windows_wi
         "leftRearWindowPercent": 35, "indoorTemp": "0", "minSingleTemp": 19,
         "collectTime": "2026-10-20 08:09:10"}}}, VIN)
     assert state.soc == 56 and state.range_km == 160
+    assert state.range_with_basis() == (160, "t03:expected")
     assert state.get("window_percent_left_rear") == 35
     assert state.get("seat_heat_rear_left") is None
     assert state.get("interior_temp") == 0 and state.get("battery_min_temp") == 19
     expected = datetime(2026, 10, 20, 8, 9, 10, tzinfo=timezone(timedelta(hours=8))).timestamp()
     assert state.collect_time == int(expected * 1000)
+
+
+def test_t03_named_zero_is_live_and_numbered_ev_range_retains_its_basis():
+    named = api.parse_t03_car_state({"code": 0, "data": {
+        "liveRemainingRange": 0, "expectedMileage": 160, "3260": 123}}, VIN)
+    numbered = api.parse_t03_car_state({"code": 0, "data": {
+        "signalMap": {"3260": 123}}}, VIN)
+    assert named.range_with_basis() == (0, "live")
+    assert numbered.range_with_basis() == (123, "WLTC:ev")
 
 
 def test_t03_numbered_frames_and_numeric_strings_remain_usable():
@@ -254,6 +264,7 @@ def coordinator_runtime(cli):
     module = ast.fix_missing_locations(ast.Module(body=[cls], type_ignores=[]))
     namespace = {"time": api.time, "functools": functools, "log": logging.getLogger(__name__),
                  "is_rate_limited": api.is_rate_limited, "is_signature_error": api.is_signature_error,
+                 "TRIPS_USAGE_REFRESH_SECONDS": 300,
                  "__package__": "_t03_coordinator_test"}
     runtime = types.ModuleType("_t03_coordinator_test.account_runtime")
     async def renew(coordinator, **kwargs):

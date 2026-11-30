@@ -105,7 +105,7 @@ class LeapmotorBattery(_Base):
 
 
 class LeapmotorRange(_Base):
-    """剩余续航(km)。优先车端直报值, 依次回落到实时值/综合续航。"""
+    """按车辆能源类型取表显剩余续航(km)。"""
 
     key = "range"
     _attr_device_class = SensorDeviceClass.DISTANCE
@@ -118,7 +118,7 @@ class LeapmotorRange(_Base):
     @property
     def native_value(self) -> float | None:
         st = self.coordinator.car_state
-        return st.range_km if st else None
+        return st.range_with_basis(reev=self.coordinator.reev)[0] if st else None
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:

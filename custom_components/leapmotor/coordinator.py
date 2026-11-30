@@ -700,7 +700,8 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if self.trips is not None and self.state is not None:
             try:
                 before = self._sync_group_marker("trip")
-                self.trips.process(self.state, now=now)
+                self.trips.process(self.state, now=now, reev=self.reev,
+                                   frame_received=state is not None and bool(state.raw))
                 await self._sync_associate_live_record("trip", now, before)
             except Exception as err:  # noqa: BLE001
                 log.warning("行程记录处理异常: %s", err)

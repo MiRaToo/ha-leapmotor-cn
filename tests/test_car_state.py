@@ -61,6 +61,22 @@ def test_range_fallback_chain():
     assert state({}).range_km is None
 
 
+@pytest.mark.parametrize(("signals", "reev", "expected"), [
+    ({"2188": 0, "3260": 250}, False, (0, "live")),
+    ({"2188": 20, "3261": 286.5}, True, (286.5, "WLTC:total")),
+    ({"2188": 20, "3261": 286.5, "3259": 200}, False, (20, "live")),
+    ({"3262": 0, "3257": 200, "3258": 275.25, "3261": 270}, True, (275.25, "CLTC:total")),
+    ({"3262": 0, "3257": 200, "3258": 275.25, "3261": 270}, False, (200, "CLTC:ev")),
+    ({"3262": 1, "3260": -1, "3257": 125.25}, False, (125.25, "CLTC:ev")),
+    ({"3262": 1, "3261": float("inf"), "3258": 173.75}, True, (173.75, "CLTC:total")),
+    ({"2188": 42, "3260": 40}, True, (40, "WLTC:ev")),
+    ({"2188": 42}, True, (42, "live")),
+    ({"2188": float("nan"), "3258": -1, "3260": True}, False, (None, None)),
+])
+def test_range_reports_the_signal_it_actually_used(signals, reev, expected):
+    assert state(signals).range_with_basis(reev=reev) == expected
+
+
 # ── 增程(REEV): 信号语义与工况选择 ──
 def test_reev_ranges_picks_by_working_condition():
     """注意: `reev_ranges` 吃的是**翻译后的字段名**(不是信号号)。"""

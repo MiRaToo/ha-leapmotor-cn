@@ -10,6 +10,7 @@ import api_client as api
 
 from test_t03_compat import client, coordinator_runtime
 from test_sync_ws_contract import archive_module, run
+from test_trips import FakeStore, TripRecorder
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -161,6 +162,27 @@ def test_failed_poll_does_not_reuse_previous_observation(collector):
     assert coordinator.state is previous
     assert coordinator._sync_last_observation_id == ""
     assert len(archive.run("observations", vehicle)["points"]) == 1
+
+
+def test_coordinator_records_range_only_from_received_frame_using_vehicle_power_type(collector):
+    coordinator, archive, vehicle = collector
+    coordinator.reev = True
+    coordinator._trips_usage_at = 0
+    coordinator.trips = TripRecorder(None, coordinator.vin, store=FakeStore())
+    moving = api.parse_car_state({"code": 0, "data": {"vin": coordinator.vin, "signalMap": {
+        "sts": 1_790_000_000_000, "1010": 1, "1318": 1000, "2188": 164, "3261": 286.5}}})
+    coordinator.state = moving
+    coordinator.client.get_car_state = lambda *_: api.CarState(resp_code=123456)
+    run(coordinator._refresh_car_data())
+    assert coordinator.trips.active.start_range_km is None
+
+    coordinator.trips = TripRecorder(None, coordinator.vin, store=FakeStore())
+    coordinator.client.get_car_state = lambda *_: moving
+    run(coordinator._refresh_car_data())
+    active = coordinator.trips.active
+    assert (active.start_range_km, active.start_range_basis) == (286.5, "WLTC:total")
+    point, = archive.run("observations", vehicle)["points"]
+    assert "2188" not in point["signals_raw"] and "3261" not in point["signals_raw"]
 
 
 def test_account_vehicle_lookup_ignores_archive_and_runtime_markers():

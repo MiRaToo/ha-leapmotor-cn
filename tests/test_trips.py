@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import pathlib
 import sys
 import time
@@ -68,7 +69,7 @@ class ShardFS:
 
 
 def frame(ts: float, *, odo=1000.0, soc=80.0, gear=1, speed=30.0,
-          lat=LAT, lon=LON, sts=None, plug=0):
+          lat=LAT, lon=LON, sts=None, plug=0, range_signals=None):
     """造一帧车况(走真实解析器, 与线上同一条路径)。"""
     return api_client.parse_car_state({
         "code": 0,
@@ -78,6 +79,7 @@ def frame(ts: float, *, odo=1000.0, soc=80.0, gear=1, speed=30.0,
                 "sts": int(sts if sts is not None else ts * 1000),
                 "1318": odo, "100003": soc, "1010": gear, "1319": speed,
                 "2": lon, "3": lat, "1149": plug,
+                **(range_signals or {}),
             },
         },
     })
@@ -222,6 +224,74 @@ def test_frozen_watchdog_ends_trip_and_rewinds_end_time():
     assert trip.duration_min == pytest.approx(1.0, abs=0.1)
 
 
+@pytest.mark.parametrize(("last_range", "end_range"), [
+    ({"3261": 266.5}, (266.5, "WLTC:total")),
+    ({}, (None, None)),
+    ({"3261": 0}, (0, "WLTC:total")),
+    ({"3262": 0, "3258": 520.75}, (520.75, "CLTC:total")),
+])
+def test_range_at_parking_confirmation_uses_last_moving_frame(last_range, end_range):
+    rec = recorder()
+    rec.process(frame(T0, range_signals={"3261": 286.5, "2188": 164}), now=T0, reev=True)
+    assert rec.active.start_range_km == 286.5
+    assert rec.active.start_range_basis == "WLTC:total"
+    assert rec.active.summary()["end_range_km"] is None
+    assert rec.active.summary()["end_range_basis"] is None
+
+    # D 挡零速、短暂停车后继续行驶。
+    rec.process(frame(T0 + 20, speed=0, range_signals={"3261": 275}), now=T0 + 20, reev=True)
+    rec.process(frame(T0 + 35, gear=0, speed=0), now=T0 + 35, reev=True)
+    rec.process(frame(T0 + 50, odo=1008, range_signals=last_range), now=T0 + 50, reev=True)
+    rec.process(frame(T0 + 60, odo=1008, sts=(T0 + 50) * 1000,
+                      range_signals={"3261": 599}), now=T0 + 60, reev=True)
+    parked = frame(T0 + 70, odo=1008, gear=0, speed=0, range_signals={"3261": 600})
+    rec.process(parked, now=T0 + 70, reev=True)
+    rec.process(parked, now=T0 + 129, reev=True)
+    assert rec.active is not None and not rec.trips
+    rec.process(parked, now=T0 + 130, reev=True)
+
+    trip, = rec.trips
+    assert (trip.started_at, trip.ended_at, trip.frozen) == (T0, T0 + 50, False)
+    assert (trip.end_range_km, trip.end_range_basis) == end_range
+
+
+def test_out_of_order_frame_can_rewind_ended_at_but_cannot_replace_range_candidate():
+    rec = recorder()
+    rec.process(frame(T0, range_signals={"2188": 240}), now=T0)
+    rec.process(frame(T0 + 60, odo=1004, range_signals={"2188": 220}), now=T0 + 60)
+    rec.process(frame(T0 + 30, odo=1003, range_signals={"2188": 230}), now=T0 + 70)
+    rec.process(frame(T0 + 80, odo=1004, gear=0, speed=0, plug=2,
+                      range_signals={"2188": 510}), now=T0 + 80)
+
+    trip, = rec.trips
+    assert (trip.started_at, trip.ended_at, trip.frozen) == (T0, T0 + 30, False)
+    assert (trip.end_range_km, trip.end_range_basis) == (None, None)
+
+
+def test_frozen_end_keeps_original_range_and_repeated_frame_leaves_next_start_empty():
+    rec = recorder()
+    rec.process(frame(T0, range_signals={"2188": 125.5}), now=T0)
+    rec.process(frame(T0 + 60, odo=1002, range_signals={"2188": 110.75}), now=T0 + 60)
+    duplicate = frame(T0 + 60, odo=1002, range_signals={"2188": 555})
+    rec.process(duplicate, now=T0 + 1861)
+    trip, = rec.trips
+    assert (trip.started_at, trip.ended_at, trip.frozen) == (T0, T0 + 60, True)
+    assert (trip.end_range_km, trip.end_range_basis) == (110.75, "live")
+
+    rec.process(duplicate, now=T0 + 1867)
+    assert rec.active.started_at == T0 + 60
+    assert (rec.active.start_range_km, rec.active.start_range_basis) == (None, None)
+
+
+@pytest.mark.parametrize(("frame_received", "sts"), [(False, None), (True, 0)])
+def test_cached_or_untimed_frame_can_start_trip_without_range(frame_received, sts):
+    rec = recorder()
+    rec.process(frame(T0, sts=sts, range_signals={"2188": 125.5}), now=T0,
+                frame_received=frame_received)
+    assert rec.active.started_at == T0
+    assert (rec.active.start_range_km, rec.active.start_range_basis) == (None, None)
+
+
 def test_reconstruct_when_odometer_jumps_while_parked():
     rec = recorder()
     rec.process(frame(T0, odo=3000, soc=50, gear=0, speed=0), now=T0)          # 基线
@@ -283,6 +353,78 @@ def test_persistence_and_resume_after_restart():
     assert rec2.active.id == rec.active.id
     # 进行中的轨迹点存在记录器的 _points 里(dump 时一并落盘), 恢复后应完整回来
     assert rec2.active.points == rec._points and len(rec2.active.points) >= 2
+
+
+@pytest.mark.parametrize("end_range_km", [0, None, 266.5])
+def test_range_candidate_is_saved_with_active_trip_and_used_after_restart(end_range_km):
+    class DelayedStore(FakeStore):
+        pending = None
+
+        def async_delay_save(self, fn, delay):
+            self.pending = fn
+
+        def flush(self):
+            fn, self.pending = self.pending, None
+            self.data = json.loads(json.dumps(fn(), allow_nan=False))
+
+    store = DelayedStore()
+    rec = TripRecorder(None, "TESTVIN", store=store)
+    rec.process(frame(T0, range_signals={"3261": 286.5}), now=T0, reev=True)
+    trip_id = rec.active.id
+    store.flush()
+    rec.process(frame(T0 + 10, odo=1001, range_signals={"3261": 275}), now=T0 + 10, reev=True)
+    last_range = {} if end_range_km is None else {"3261": end_range_km}
+    rec.process(frame(T0 + 20, odo=1002, range_signals=last_range), now=T0 + 20, reev=True)
+    store.flush()  # 正常关机会执行最近一次安排的 Store 回调。
+
+    restored = TripRecorder(None, "TESTVIN", store=store)
+    asyncio.run(restored.async_load())
+    assert restored.active.id == trip_id
+    assert restored.active.start_range_km == 286.5
+    assert restored.active.summary()["end_range_km"] is None
+    restored.process(frame(T0 + 30, odo=1002, gear=0, speed=0, plug=2,
+                           range_signals={"3261": 400}), now=T0 + 30, reev=True)
+    store.flush()
+    trip, = store.data["trips"]
+    assert trip["id"] == trip_id
+    assert (trip["started_at"], trip["ended_at"], trip["frozen"]) == (T0, T0 + 20, False)
+    assert trip["end_range_km"] == end_range_km
+    assert trip["end_range_basis"] == (None if end_range_km is None else "WLTC:total")
+    assert "_end_range_candidate" not in trip
+
+
+def test_trip_websocket_summaries_share_range_fields_and_support_old_records():
+    from types import SimpleNamespace
+
+    from test_charge_history_ws import Connection, extract, run
+
+    rec = recorder()
+    rec._store.data = {"trips": [{"id": "legacy", "started_at": T0 - 500, "ended_at": T0 - 30}],
+                       "coords_version": 2, "shard_version": 1}
+    asyncio.run(rec.async_load())
+    coord = SimpleNamespace(trips=rec, entry=SimpleNamespace(entry_id="entry"))
+    handlers = extract({"ws_list", "ws_track", "ws_tracks"}, {"_coordinator": lambda hass, msg: coord})
+    connection = Connection()
+
+    def call(handler, **msg):
+        run(handlers[handler](None, connection, {"id": 1, **msg}))
+        return connection.results[-1][1]
+
+    rec.process(frame(T0, range_signals={"2188": 42.5}), now=T0)
+    fields = ("start_range_km", "end_range_km", "start_range_basis", "end_range_basis")
+    result = call("ws_list", limit=20)
+    assert tuple(result["active"][field] for field in fields) == (42.5, None, "live", None)
+    assert tuple(result["trips"][0][field] for field in fields) == (None, None, None, None)
+    assert "_end_range_candidate" not in result["active"]
+    rec.process(frame(T0 + 20, odo=1002, lat=LAT + 0.005, range_signals={"2188": 39.25}), now=T0 + 20)
+    rec.process(frame(T0 + 30, odo=1002, gear=0, speed=0, plug=2), now=T0 + 30)
+
+    listed = call("ws_list", limit=20)["trips"][0]
+    track = call("ws_track", trip_id=listed["id"], max_points=50)
+    batch = call("ws_tracks", before=T0 + 40, limit=20, max_points=50)["tracks"][0]
+    assert tuple(listed[field] for field in fields) == (42.5, 39.25, "live", "live")
+    assert listed == track["trip"] == batch["trip"]
+    assert track["points"] == batch["points"]
 
 
 # ── 坐标空间迁移(公式修复的配套) ──
