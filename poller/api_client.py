@@ -1205,7 +1205,7 @@ def parse_car_state(payload: dict) -> CarState:
     return st
 
 
-# T03 的国内 App 使用具名字段分支；只在明确识别为 T03 时归一化，不改其它车型的解析。
+# T03/S01 的国内 App 使用具名字段分支；只在明确识别为 T03 或 S01 时归一化，不改其它车型的解析。
 # 窗口映射使用国内的 644/645/865/866，不能搬用海外的后排座椅信号号。
 _T03_NAMED_SIGNALS = {
     "1204": ("soc",), "1318": ("totalMileage",), "1319": ("speed",),
@@ -2605,16 +2605,20 @@ class LeapmotorClient:
         body: dict[str, Any] = {"vin": vin}
         url = f"{BASE_URL}{EP_SIGNAL_QUERY}"
         resp = self._http("POST", url, self.build_headers(body), body, form=True)
-        if t03:
+        if t03 or self._is_s01(vin):
             state = parse_t03_car_state(resp, vin)
             self._note_t03_state(resp, state, "standard", BASE_URL, True)
-            if state.raw:
+            if t03 and state.raw:
                 self._t03_primary_ok.add(vin)
             return state
         return parse_car_state(resp)
 
     def _is_t03(self, vin: str) -> bool:
         return (str(self.session.car_type or "").strip().upper() == "T03"
+                and vin == self.session.car_vin)
+
+    def _is_s01(self, vin: str) -> bool:
+        return (str(self.session.car_type or "").strip().upper() == "S01"
                 and vin == self.session.car_vin)
 
     def _note_t03_state(self, response: Any, state: CarState, strategy: str,
