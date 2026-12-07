@@ -2,11 +2,20 @@ import { html, svg, type TemplateResult, nothing } from "lit";
 import {niceAxis,fmtTick} from "../lib/format";
 import { live } from "lit/directives/live.js";
 
+export type TariffKind = "ac" | "dc";
+export interface TariffPeriod {
+  start: string;
+  end: string;
+  price: number;
+}
+export type TariffPeriodDraft = Omit<TariffPeriod, "price"> & {price: string};
+
 export interface Tariff {
   peak_price: number | null;
   valley_price: number | null;
   ac_peak_price?:number|null; ac_valley_price?:number|null;
-  dc_periods?:{start:string;end:string;price:number}[]|null;
+  ac_periods?: TariffPeriod[] | null;
+  dc_periods?: TariffPeriod[] | null;
   valley_start: string;
   valley_end: string;
   efficiency: number; ac_efficiency?:number|null; dc_efficiency?:number|null;
@@ -135,29 +144,73 @@ export function chargePanel(data: ChargeData | null, error: string, selected: nu
   return html`<section class="chargePlot"><div class="plotHeading"><b>充电与行驶耗电</b><span>${[series.some(s=>s.key!=='cost')?'kWh':'',series.some(s=>s.key==='cost')?'元':''].filter(Boolean).join(' · ')} / 日</span></div>${graph}<div class="chargeCtrls"><div class="chargeSeries">${[['charge','充电','#40b49d'],['used','行驶耗电','#e6a15a'],['cost','电费','#6c86e8']].map(([key,label,color])=>html`<button aria-pressed=${plot.series.includes(key)} class=${plot.series.includes(key)?'on':''} @click=${()=>plot.toggle(key)}><i style=${'background:'+color}></i>${label}</button>`)}</div><div class="chargeRange">${rangeTools}<button class="chartSwitch" @click=${()=>plot.switchChart()}>${plot.chart==='bar'?'柱状':'折线'}</button></div></div></section>${officialYearBlock}<section class="chargeRecords"><div class="plotHeading"><b>充电记录</b><span>${data.summary.count} 次${data.active?" · 正在充电":""}</span>${recordTools}</div>${data.sessions.length?data.sessions.map(s=>{const mins=Math.max(0,(s.last_at-s.started_at)/60),soc=s.soc_start==null&&s.soc_end==null?"—":`${decimal(s.soc_start,0)}% → ${decimal(s.soc_end,0)}%`,costLabel=s.price_override?.mode==="total"?"实付费用":s.cost==null?"费用":"估算费用";return html`<details class="chargeRecord"><summary><span class="chargeWhen"><b>${clock(s.started_at,data.timezone)}</b><small>${s.active?"正在充电":clock(s.ended_at||s.last_at,data.timezone,false)}${s.partial?" · 部分记录":""} · ${chargeType(s.charge_type)}</small></span><span class="chargeAmount"><b>${decimal(officialKwhOf(s) ?? s.kwh,2)}<small> kWh</small>${officialKwhOf(s)!=null?html`<small class="chargeSrcTag"> · 官方</small>`:nothing}</b><small>${s.cost==null?"未设电价":(s.price_override?.mode==="total"?"实付 ¥":"约 ¥")+decimal(s.cost,2)}</small></span><ha-icon class="chargeChevron" icon="mdi:chevron-down"></ha-icon></summary><div class="chargeDetail">${powerChart(s,data.timezone,sessionSelected[s.id]??-1,chooseSession)}<section class="chargeDataCard"><header class="chargeDataHead"><div><b>充电详情</b><small>${clock(s.started_at,data.timezone)} — ${s.active?"进行中 · "+clock(s.last_at,data.timezone):clock(s.ended_at||s.last_at,data.timezone)}</small></div><span class="chargeTypeTag">${s.active?"正在充电":s.partial?"部分记录":"已结束"}</span></header><div class="chargeDataGrid">${metric("充电类型",chargeType(s.charge_type))}${metric("观测时长",decimal(mins,0),"分钟")}${metric("电量变化",soc)}${metric("电池侧充电",decimal(s.kwh,2),"kWh")}${officialKwhOf(s)!=null?metric("官方充入",decimal(officialKwhOf(s),2),"kWh"):nothing}${metric("估算取电",decimal(s.grid_kwh,2),"kWh")}${metric(costLabel,s.cost==null?"—":"¥"+decimal(s.cost,2))}${metric("平均功率",decimal(s.average_kw),"kW")}${metric("峰值功率",decimal(s.peak_kw),"kW")}</div><div class="chargeDataNotes"><span>${officialKwhOf(s)!=null?"电量来自官方充电记录（App 上报），费用仍按本地电价估算":s.sources.includes("soc")?"含 SOC 与电池容量折算":s.sources.length?"按充电功率采样估算":"暂无可用电量样本"}</span>${s.reason?html`<span>结束原因：${s.reason}</span>`:nothing}${s.partial?html`<span class="partialNote">存在中断或缺失采样，本次记录可能不完整</span>`:nothing}${s.price_override?html`<span>${s.price_override.mode==="total"?"本次实付总额":"本次独立电价"} · ${s.price_override.mode==="unit"?decimal(s.price_override.value,2)+" 元/kWh":"¥"+decimal(s.price_override.value,2)}</span>`:nothing}</div>${priceEditor(s)}</section></div></details>`}):html`<p class="billNote">还没有驻车充电记录。记录从安装此版本后开始。</p>`}</section><p class="billNote">仅记录驻车且明确充电的采样区间；费用按当前或本次指定电价估算，已录入的实付金额单独计入。</p>`;
 }
 
+interface TariffPeriodEditor {
+  periods: Record<TariffKind, TariffPeriodDraft[]>;
+  acScheduled: boolean;
+  setAcScheduled: (enabled: boolean) => void;
+  edit: (kind: TariffKind, index: number, key: keyof TariffPeriodDraft, value: string) => void;
+  add: (kind: TariffKind) => void;
+  remove: (kind: TariffKind, index: number) => void;
+}
+
+function tariffPeriodRows(kind: TariffKind, label: string, editor: TariffPeriodEditor, saving: boolean) {
+  const periods = editor.periods[kind];
+  return html`
+    <div class="periodRows">${periods.map((period, index) => {
+      const fieldLabel = `${label}时段${index + 1}`;
+      const edit = (key: keyof TariffPeriodDraft, e: Event) =>
+        editor.edit(kind, index, key, (e.target as HTMLInputElement).value);
+      return html`<div class="periodRow">
+        <div class="periodTimes">
+          <label><span>开始</span><input type="time" aria-label=${fieldLabel + "开始"} .value=${live(period.start)}
+            @input=${(e: Event) => edit("start", e)} ?disabled=${saving}></label>
+          <span class="periodTimeArrow">至</span>
+          <label><span>结束</span><input type="time" aria-label=${fieldLabel + "结束"} .value=${live(period.end)}
+            @input=${(e: Event) => edit("end", e)} ?disabled=${saving}></label>
+        </div>
+        <label class="periodPrice"><span>电价 · 元/kWh</span>
+          <input type="number" min="0" max="100" step="0.01" aria-label=${fieldLabel + "电价"} .value=${live(period.price)}
+            @input=${(e: Event) => edit("price", e)} ?disabled=${saving}>
+        </label>
+        <button aria-label=${"删除" + fieldLabel} @click=${() => editor.remove(kind, index)}
+          ?disabled=${saving || periods.length === 1}>×</button>
+      </div>`;
+    })}</div>
+    <button class="addPeriod" aria-label=${"添加" + label + "电价时段"} @click=${() => editor.add(kind)}
+      ?disabled=${saving || periods.length >= 24}>添加电价时段</button>
+  `;
+}
+
 export function tariffForm(draft: Record<string,string>, saving: boolean, error: string, timezone: string,
                            edit: (key: string,value: string)=>void, save: ()=>void, close: ()=>void,
-                           periods:{start:string;end:string;price:string}[], editPeriod:(i:number,key:'start'|'end'|'price',value:string)=>void,addPeriod:()=>void,removePeriod:(i:number)=>void): TemplateResult {
+                           editor: TariffPeriodEditor): TemplateResult {
   const input=(key:string,label:string,type="number",min="0",max="100")=>html`<label>${label}<input type=${type} min=${min} max=${max} step=${type==="time"?60:.01} .value=${live(draft[key]||"")} @input=${(e:Event)=>edit(key,(e.target as HTMLInputElement).value)} ?disabled=${saving}></label>`;
   const efficiency=(key:string,label:string)=>html`<label class="tariffEfficiency"><span>${label}</span><span class="tariffEfficiencyInput"><input type="number" min="50" max="100" step="1" .value=${live(draft[key]||"")} @input=${(e:Event)=>edit(key,(e.target as HTMLInputElement).value)} ?disabled=${saving}><i>%</i></span></label>`;
   return html`<div class="tariffBackdrop" @click=${(e:Event)=>{if(e.target===e.currentTarget&&!saving)close()}} @keydown=${(e:KeyboardEvent)=>{if(e.key==='Escape'&&!saving){e.stopPropagation();close()}if(e.key==='Tab'){const nodes=Array.from((e.currentTarget as HTMLElement).querySelectorAll<HTMLElement>('button:not(:disabled),input:not(:disabled)')).filter(n=>n.offsetParent!==null),first=nodes[0],last=nodes[nodes.length-1],active=first?.getRootNode() as ShadowRoot;if(e.shiftKey&&active?.activeElement===first){e.preventDefault();last?.focus()}else if(!e.shiftKey&&active?.activeElement===last){e.preventDefault();first?.focus()}}}}><section class="tariffForm" role="dialog" aria-modal="true" aria-label="电价设置" tabindex="-1">
     <header class="tariffHead"><div><b>电价设置</b><small>${timezone}</small></div><button aria-label="关闭电价设置" @click=${close} ?disabled=${saving}>×</button></header>
     <div class="tariffScroll">
-      <section class="tariffSection"><div class="tariffSectionHead"><b>交流慢充</b><span>家用峰谷价</span></div>
-        <div class="tariffGrid">${input("ac_peak_price","峰电价 · 元/kWh")}${input("ac_valley_price","谷电价 · 元/kWh")}</div>
-        <div class="tariffMeta"><div class="tariffTimeGroup"><span class="tariffFieldLabel">谷电时段</span><div class="tariffTimeRange">
-          ${input("valley_start","开始","time")}<span class="tariffTimeArrow">至</span>${input("valley_end","结束","time")}
-        </div></div>${efficiency("ac_efficiency","交流效率")}</div>
-        <p class="billNote">支持跨午夜，谷电时段之外使用峰电价。</p>
+      <section class="tariffSection" aria-label="交流慢充电价">
+        <div class="tariffSectionHead"><b>交流慢充</b></div>
+        <label class="tariffScheduleChoice">
+          <input type="checkbox" .checked=${live(editor.acScheduled)} ?disabled=${saving}
+                 @change=${(e: Event)=>editor.setAcScheduled((e.target as HTMLInputElement).checked)}>
+          使用多时段电价
+        </label>
+        ${editor.acScheduled ? html`
+          <p class="billNote">时段须无重叠并覆盖 24 小时，支持跨午夜和 0 元电价。</p>
+          ${tariffPeriodRows("ac","交流",editor,saving)}
+        ` : html`
+          <div class="tariffGrid">${input("ac_peak_price","峰电价 · 元/kWh")}${input("ac_valley_price","谷电价 · 元/kWh")}</div>
+          <div class="tariffMeta"><div class="tariffTimeGroup"><span class="tariffFieldLabel">谷电时段</span><div class="tariffTimeRange">
+            ${input("valley_start","开始","time")}<span class="tariffTimeArrow">至</span>${input("valley_end","结束","time")}
+          </div></div></div>
+          <p class="billNote">支持跨午夜，谷电时段之外使用峰电价。</p>
+        `}
+        ${efficiency("ac_efficiency","交流效率")}
       </section>
-      <section class="tariffSection"><div class="tariffSectionHead"><b>直流快充</b><span>公共分时价</span></div>
+      <section class="tariffSection" aria-label="直流快充电价"><div class="tariffSectionHead"><b>直流快充</b><span>公共分时价</span></div>
         <p class="billNote">填写含服务费的单价，时段须无重叠并覆盖 24 小时。开始与结束相同表示全天；价格全部留空可暂不设置分时价。</p>
-        <div class="periodRows">${periods.map((p,i)=>html`<div class="periodRow">
-          <div class="periodTimes"><label><span>开始</span><input type="time" aria-label=${'时段'+(i+1)+'开始'} .value=${live(p.start)} @input=${(e:Event)=>editPeriod(i,'start',(e.target as HTMLInputElement).value)} ?disabled=${saving}></label><span class="periodTimeArrow">至</span><label><span>结束</span><input type="time" aria-label=${'时段'+(i+1)+'结束'} .value=${live(p.end)} @input=${(e:Event)=>editPeriod(i,'end',(e.target as HTMLInputElement).value)} ?disabled=${saving}></label></div>
-          <label class="periodPrice"><span>电价 · 元/kWh</span><input type="number" min="0" max="100" step="0.01" aria-label=${'时段'+(i+1)+'电价'} .value=${live(p.price)} @input=${(e:Event)=>editPeriod(i,'price',(e.target as HTMLInputElement).value)} ?disabled=${saving}></label>
-          <button aria-label=${'删除时段'+(i+1)} @click=${()=>removePeriod(i)} ?disabled=${saving||periods.length===1}>×</button>
-        </div>`)}</div>
-        <button class="addPeriod" @click=${addPeriod} ?disabled=${saving||periods.length>=24}>添加电价时段</button>
+        ${tariffPeriodRows("dc","直流",editor,saving)}
       </section>
       <section class="tariffSection"><div class="tariffSectionHead"><b>能耗折算</b><span>电池侧 → 电网侧</span></div>
         ${efficiency("dc_efficiency","直流效率")}
@@ -219,6 +272,9 @@ export const energyPanelStyles = `
   .tariffSectionHead { display:flex;align-items:baseline;gap:8px; }
   .tariffSectionHead span { margin-left:auto;font-size:10px;color:var(--secondary-text-color,#6b7280); }
   .tariffSectionHead b { font-size:13px; }
+  .tariffScheduleChoice { display:flex;align-items:center;gap:7px;width:fit-content;margin:8px 0;font-size:12px; }
+  .tariffScheduleChoice input { margin:0;accent-color:var(--primary-color,#03a9f4); }
+  .tariffSection > .tariffEfficiency { margin-top:10px; }
   .tariffSection .tariffGrid { margin:10px 0; }
   .tariffMeta { display:grid;gap:10px;margin:10px 0; }
   .tariffTimeGroup { display:grid;gap:5px; }

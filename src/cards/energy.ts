@@ -53,9 +53,43 @@ import { uiStyles } from "../lib/ui/styles";
 import { bindAppearance, unbindAppearance } from "../lib/appearance";
 import { bindScrub } from "../lib/scrub";
 import { loadVehicleSelection, saveVehicleSelection, vehicleRequest, VEHICLE_PICKER_CSS, type VehicleOption } from "../lib/vehicle-selection";
-import { chargePanel, tariffForm, decimal, energyPanelStyles, sessionPowerSamples, type ChargeData, type ChargeSession } from "./energy-charging";
+import { chargePanel, tariffForm, decimal, energyPanelStyles, sessionPowerSamples, type ChargeData, type ChargeSession, type TariffKind, type TariffPeriod, type TariffPeriodDraft } from "./energy-charging";
 
 const CARD_VERSION = CARD_VERSIONS.energy;
+
+function tariffMinute(time: string): number {
+  if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(time)) return NaN;
+  return Number(time.slice(0, 2)) * 60 + Number(time.slice(3));
+}
+
+function tariffPeriodDraft(saved: TariffPeriod[] | null | undefined,
+                           start: string, end: string, peak: string, valley: string): TariffPeriodDraft[] {
+  if (saved) return saved.map(p => ({...p, price: String(p.price)})).sort((a, b) => a.start.localeCompare(b.start));
+  if (peak || valley) return [{start, end, price: valley}, {start: end, end: start, price: peak}];
+  return [{start: "00:00", end: "00:00", price: ""}];
+}
+
+function normalizeTariffPeriods(periods: TariffPeriodDraft[], label: string): TariffPeriod[] {
+  const occupied = new Set<number>();
+  const normalized: TariffPeriod[] = [];
+  for (const {start, end, price} of periods) {
+    const a = tariffMinute(start);
+    const b = tariffMinute(end);
+    const value = Number(price);
+    if (!Number.isFinite(a) || !Number.isFinite(b) || !price.trim() || !Number.isFinite(value) || value < 0 || value > 100) {
+      throw new Error(label + "每个时段须填写有效时间和 0～100 元/kWh 的价格");
+    }
+    const duration = (b - a + 1440) % 1440 || 1440;
+    for (let offset = 0; offset < duration; offset++) {
+      const minute = (a + offset) % 1440;
+      if (occupied.has(minute)) throw new Error(label + "电价时段不能重叠");
+      occupied.add(minute);
+    }
+    normalized.push({start, end, price: value});
+  }
+  if (occupied.size !== 1440) throw new Error(label + "电价时段须完整覆盖一天 24 小时");
+  return normalized;
+}
 
 const PENDING_RETRY_MS = 8000; // pending>0 时自动续拉前的等待(分批取数, 不阻塞首屏)
 
@@ -169,7 +203,8 @@ class LeapmotorEnergyCard extends LitElement {
   private _tariffSaving = false;
   private _tariffError = "";
   private _tariffDraft: Record<string,string> = {};
-  private _dcPeriods:{start:string;end:string;price:string}[]=[];
+  private _tariffPeriods: Record<TariffKind, TariffPeriodDraft[]> = {ac: [], dc: []};
+  private _acScheduled = false;
 
   // 命令式 DOM 引用(图表/控件为字符串重绘, 不走 lit 模板)
   private _titleEl: HTMLElement | null = null;
@@ -678,20 +713,54 @@ class LeapmotorEnergyCard extends LitElement {
     this._tariffDraft={peak_price:t.peak_price==null?"":String(t.peak_price),valley_price:t.valley_price==null?"":String(t.valley_price),
       ac_peak_price:(t.ac_peak_price??t.peak_price)==null?'':String(t.ac_peak_price??t.peak_price),ac_valley_price:(t.ac_valley_price??t.valley_price)==null?'':String(t.ac_valley_price??t.valley_price),
       valley_start:t.valley_start,valley_end:t.valley_end,efficiency:String(Math.round(t.efficiency*100)),ac_efficiency:String(Math.round((t.ac_efficiency??t.efficiency)*100)),dc_efficiency:String(Math.round((t.dc_efficiency??t.efficiency)*100))};
-    this._dcPeriods=t.dc_periods?.map(p=>({...p,price:String(p.price)}))||
-      (t.peak_price!=null&&t.valley_price!=null?[{start:t.valley_start,end:t.valley_end,price:String(t.valley_price)},{start:t.valley_end,end:t.valley_start,price:String(t.peak_price)}]:[{start:'00:00',end:'00:00',price:''}]);
+    const draft = this._tariffDraft;
+    const hasLegacyDcPrices = t.peak_price != null && t.valley_price != null;
+    this._tariffPeriods = {
+      ac: t.ac_periods ? tariffPeriodDraft(t.ac_periods, draft.valley_start, draft.valley_end, "", "") : [],
+      dc: tariffPeriodDraft(t.dc_periods, draft.valley_start, draft.valley_end,
+                            hasLegacyDcPrices ? draft.peak_price : "", hasLegacyDcPrices ? draft.valley_price : ""),
+    };
+    this._acScheduled = t.ac_periods != null;
     this._tariffError="";this._tariffOpen=true;this.requestUpdate();
     void this.updateComplete.then(()=>this.shadowRoot?.querySelector<HTMLButtonElement>('.tariffHead button')?.focus());
   }
   private _closeTariff(){if(this._tariffSaving)return;this._tariffOpen=false;this.requestUpdate();void this.updateComplete.then(()=>this.shadowRoot?.querySelector<HTMLButtonElement>('.priceBtn')?.focus());}
-  private _addPeriod(){
-    const last=this._dcPeriods[this._dcPeriods.length-1],minute=(s:string)=>Number(s.slice(0,2))*60+Number(s.slice(3)),clock=(n:number)=>String(Math.floor(n%1440/60)).padStart(2,'0')+':'+String(n%60).padStart(2,'0');
-    const a=minute(last.start),b=minute(last.end),duration=(b-a+1440)%1440||1440;
-    if(!Number.isFinite(a)||!Number.isFinite(b)||duration<2){this._tariffError='请先填写有效时段';this.requestUpdate();return;}
-    const mid=clock(a+Math.floor(duration/2)),end=last.end;last.end=mid;this._dcPeriods.push({start:mid,end,price:last.price});this.requestUpdate();
+  private _setAcScheduled(enabled: boolean) {
+    if (enabled && !this._tariffPeriods.ac.length) {
+      const draft = this._tariffDraft;
+      this._tariffPeriods.ac = tariffPeriodDraft(null, draft.valley_start, draft.valley_end,
+                                                 draft.ac_peak_price, draft.ac_valley_price);
+    }
+    this._acScheduled = enabled;
+    this._tariffError = "";
+    this.requestUpdate();
   }
-  private _removePeriod(i:number){
-    if(this._dcPeriods.length<2)return;const row=this._dcPeriods[i];if(i)this._dcPeriods[i-1].end=row.end;else this._dcPeriods[1].start=row.start;this._dcPeriods.splice(i,1);this.requestUpdate();
+
+  private _addPeriod(kind: TariffKind) {
+    const periods = this._tariffPeriods[kind];
+    const last = periods[periods.length - 1];
+    const a = tariffMinute(last.start), b = tariffMinute(last.end);
+    const duration = (b - a + 1440) % 1440 || 1440;
+    if (!Number.isFinite(a) || !Number.isFinite(b) || duration < 2) {
+      this._tariffError = "请先填写有效时段";
+      this.requestUpdate();
+      return;
+    }
+    const midpoint = (a + Math.floor(duration / 2)) % 1440;
+    const clock = String(Math.floor(midpoint / 60)).padStart(2, "0") + ":" + String(midpoint % 60).padStart(2, "0");
+    periods.push({start: clock, end: last.end, price: last.price});
+    last.end = clock;
+    this.requestUpdate();
+  }
+
+  private _removePeriod(kind: TariffKind, index: number) {
+    const periods = this._tariffPeriods[kind];
+    if (periods.length < 2) return;
+    const removed = periods[index];
+    const previous = periods.find((period, i) => i !== index && period.end === removed.start);
+    if (previous) previous.end = removed.end;
+    periods.splice(index, 1);
+    this.requestUpdate();
   }
 
   private async _saveTariff() {
@@ -700,17 +769,31 @@ class LeapmotorEnergyCard extends LitElement {
     const price=(key:string)=>(d[key]||'').trim()===""?null:Number(d[key]);
     const peak=price("peak_price"),valley=price("valley_price"),eff=Number(d.efficiency)/100,acEff=Number(d.ac_efficiency)/100,dcEff=Number(d.dc_efficiency)/100;
     if([peak,valley,price('ac_peak_price'),price('ac_valley_price')].some(p=>p!=null&&(!Number.isFinite(p)||p<0||p>100))||[eff,acEff,dcEff].some(v=>!Number.isFinite(v)||v<.5||v>1)){this._tariffError="请填写有效电价及 50%～100% 的效率";this.requestUpdate();return;}
-    const dcConfigured=this._dcPeriods.some(p=>p.price.trim()!==''),occupied=new Set<number>();let bad='';
-    for(const p of dcConfigured?this._dcPeriods:[]){
-      const minute=(s:string)=>/^([01]\d|2[0-3]):[0-5]\d$/.test(s)?Number(s.slice(0,2))*60+Number(s.slice(3)):NaN,a=minute(p.start),b=minute(p.end),v=Number(p.price);
-      if(!Number.isFinite(a)||!Number.isFinite(b)||!p.price.trim()||!Number.isFinite(v)||v<0||v>100){bad='每个时段须填写有效时间和 0～100 元/kWh 的价格';break;}
-      const duration=(b-a+1440)%1440||1440;
-      for(let j=0;j<duration;j++){const m=(a+j)%1440;if(occupied.has(m))bad='直流电价时段不能重叠';occupied.add(m);}
+    let acPeriods: TariffPeriod[] | null = null;
+    let dcPeriods: TariffPeriod[] | null = null;
+    try {
+      if (this._acScheduled) acPeriods = normalizeTariffPeriods(this._tariffPeriods.ac, "交流");
+      if (this._tariffPeriods.dc.some(p => p.price.trim() !== "")) {
+        dcPeriods = normalizeTariffPeriods(this._tariffPeriods.dc, "直流");
+      }
+    } catch (err) {
+      this._tariffError = (err as Error).message;
+      this.requestUpdate();
+      return;
     }
-    if(bad||(dcConfigured&&occupied.size!==1440)){this._tariffError=bad||'直流电价时段须完整覆盖一天 24 小时';this.requestUpdate();return;}
     this._tariffSaving=true;this._tariffError="";this.requestUpdate();
     try {
-      await callWs(this._hass,{type:"leapmotor/charging/tariff",...this._vehicleSelector(),tariff:{peak_price:peak,valley_price:valley,ac_peak_price:price('ac_peak_price'),ac_valley_price:price('ac_valley_price'),dc_periods:dcConfigured?this._dcPeriods.map(p=>({...p,price:Number(p.price)})):null,valley_start:d.valley_start,valley_end:d.valley_end,efficiency:eff,ac_efficiency:acEff,dc_efficiency:dcEff}});
+      await callWs(this._hass, {
+        type: "leapmotor/charging/tariff",
+        ...this._vehicleSelector(),
+        tariff: {
+          peak_price: peak, valley_price: valley,
+          ac_peak_price: price("ac_peak_price"), ac_valley_price: price("ac_valley_price"),
+          ac_periods: acPeriods, dc_periods: dcPeriods,
+          valley_start: d.valley_start, valley_end: d.valley_end, efficiency: eff,
+          ac_efficiency: acEff, dc_efficiency: dcEff,
+        },
+      });
       this._chargeCache={};this._tariffOpen=false;
       // 保存前发出的历史读取可能含旧电价；让它失效并重新读取。
       ++this._chargeSeq;this._chargeLoading=false;await this._loadCharge(true);
@@ -757,7 +840,14 @@ class LeapmotorEnergyCard extends LitElement {
       </div>
       <!-- 电价弹窗必须挂在 .card 外面: 玻璃风格给 .card 加了 backdrop-filter,
            会把它变成 fixed 后代的定位基准(遮罩会缩到卡片范围内)。 -->
-      ${this._tariffOpen?tariffForm(this._tariffDraft,this._tariffSaving,this._tariffError,this._chargeData?.timezone||"",(k,v)=>{this._tariffDraft[k]=v},()=>void this._saveTariff(),()=>this._closeTariff(),this._dcPeriods,(i,k,v)=>{this._dcPeriods[i][k]=v},()=>this._addPeriod(),i=>this._removePeriod(i)):nothing}
+      ${this._tariffOpen?tariffForm(this._tariffDraft,this._tariffSaving,this._tariffError,this._chargeData?.timezone||"",(k,v)=>{this._tariffDraft[k]=v},()=>void this._saveTariff(),()=>this._closeTariff(),{
+        periods: this._tariffPeriods,
+        acScheduled: this._acScheduled,
+        setAcScheduled: enabled => this._setAcScheduled(enabled),
+        edit: (kind, i, key, value) => {this._tariffPeriods[kind][i][key] = value;},
+        add: kind => this._addPeriod(kind),
+        remove: (kind, i) => this._removePeriod(kind, i),
+      }):nothing}
     `;
   }
 

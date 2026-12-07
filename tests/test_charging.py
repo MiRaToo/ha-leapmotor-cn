@@ -56,14 +56,15 @@ def test_dc_periods_split_at_boundaries_and_do_not_change_ac_or_overrides():
     unknown=session_tariff({'charge_types':['unknown']},tariff)
     assert sum(r['cost'] for r in interval_buckets(at,at+120,2,unknown,ZONE))==pytest.approx(3)
 
-def test_dc_periods_validate_coverage_overlap_and_prices():
+@pytest.mark.parametrize("key", ["ac_periods", "dc_periods"])
+def test_periods_validate_coverage_overlap_and_prices(key):
     for periods in [[],[{'start':'00:00','end':'23:59','price':1}],
         [{'start':'23:00','end':'07:00','price':1},{'start':'06:00','end':'23:00','price':1}],
         [{'start':'00:00','end':'00:00','price':float('nan')}],
         [{'start':'25:00','end':'00:00','price':1}],
         [{'start':'00:00','end':'00:00','price':None}]]:
-        with pytest.raises(ValueError):validate_tariff({'dc_periods':periods})
-    assert validate_tariff({'dc_periods':[{'start':'00:00','end':'00:00','price':0}]})['dc_periods'][0]['price']==0
+        with pytest.raises(ValueError):validate_tariff({key:periods})
+    assert validate_tariff({key:[{'start':'00:00','end':'00:00','price':0}]})[key][0]['price']==0
 
 def test_dc_periods_survive_storage_and_total_override():
     rec=recorder();feed(rec,frame(T0),frame(T0+120));feed(rec,frame(T0+180,charging=0))
@@ -94,6 +95,48 @@ def test_ac_tariff_and_per_session_overrides_survive_reload():
     assert other.view(now=at+180)["summary"]["cost"]==.2
     asyncio.run(other.set_session_price(ident,"auto"))
     assert other.view(now=at+180)["sessions"][0]["price_override"] is None
+
+def test_ac_periods_persist_and_reprice_a_four_rate_session_across_midnight():
+    rec = recorder()
+    begin = stamp("2026-10-14 22:59:00")
+    end = stamp("2026-10-15 01:01:00")
+    rec.sessions = [{
+        "id": "four-rates", "started_at": begin, "last_at": end, "ended_at": end,
+        "intervals": [[begin, end, 122, "power"]], "charge_types": ["ac"],
+    }]
+    periods = [
+        {"start": "23:00", "end": "00:00", "price": 0},
+        {"start": "00:00", "end": "01:00", "price": 0.2},
+        {"start": "01:00", "end": "18:00", "price": 0.5},
+        {"start": "18:00", "end": "23:00", "price": 0.8},
+    ]
+    asyncio.run(rec.set_tariff({"ac_periods": periods, "ac_efficiency": 1}))
+    restored = ChargeRecorder(None, "TEST", 70, store=rec._store, timezone=ZONE)
+    asyncio.run(restored.async_load())
+    view = restored.view(now=end)
+    assert view["tariff"]["ac_periods"] == periods
+    assert [day["cost"] for day in view["days"] if day["kwh"]] == pytest.approx([0.8, 12.5])
+    assert view["sessions"][0]["cost"] == view["summary"]["cost"] == 13.3
+
+    tariff = validate_tariff({
+        **restored.tariff, "peak_price": 1, "valley_price": 1,
+        "ac_peak_price": 0.6, "ac_valley_price": 0.6,
+        "dc_periods": [{"start": "00:00", "end": "00:00", "price": 2}],
+    })
+    for kind, price in [("dc", 2), ("unknown", 1)]:
+        rows = interval_buckets(begin, begin + 60, 1, session_tariff(
+            {"charge_types": [kind]}, {**tariff, "efficiency": 1}), ZONE)
+        assert sum(row["cost"] for row in rows) == pytest.approx(price)
+
+    asyncio.run(restored.set_tariff({
+        "peak_price": 1, "valley_price": 1, "ac_peak_price": 0.6, "ac_valley_price": 0.6,
+        "ac_periods": None,
+    }))
+    assert restored.view(now=end)["sessions"][0]["cost"] == 73.2
+    asyncio.run(restored.set_tariff({"ac_periods": periods}))
+    asyncio.run(restored.set_session_price("four-rates", "unit", 0.5))
+    assert restored.view(now=end)["sessions"][0]["cost"] == 61
+
 
 def test_price_override_rejects_active_and_failed_save_is_atomic():
     rec=recorder();feed(rec,frame(T0),frame(T0+60))

@@ -16,7 +16,7 @@ MAX_GAP_SECONDS = 900
 KEEP_SESSIONS = 400
 DEFAULT_TARIFF = {"peak_price": None, "valley_price": None,
                   "ac_peak_price": None, "ac_valley_price": None,
-                  "dc_periods": None, "ac_efficiency": None, "dc_efficiency": None,
+                  "ac_periods": None, "dc_periods": None, "ac_efficiency": None, "dc_efficiency": None,
                   "valley_start": "23:00", "valley_end": "07:00", "efficiency": 0.9}
 
 
@@ -38,6 +38,31 @@ def minute_of(value: str) -> int:
         return hour * 60 + minute
     except (TypeError, ValueError):
         raise ValueError("峰谷时间须为有效的 HH:MM") from None
+
+
+def _validate_tariff_periods(periods: Any, label: str) -> list[dict] | None:
+    if periods is None:
+        return None
+    if not isinstance(periods, list) or not 1 <= len(periods) <= 24:
+        raise ValueError(f"{label}分时电价须设置 1～24 个时段")
+    occupied: set[int] = set()
+    normalized = []
+    for period in periods:
+        if not isinstance(period, dict):
+            raise ValueError("电价时段格式无效")
+        start, end = minute_of(period.get("start")), minute_of(period.get("end"))
+        price = number(period.get("price"))
+        if price is None or not 0 <= price <= 100:
+            raise ValueError("每个时段须填写 0～100 元/kWh 的价格")
+        duration = (end - start) % 1440 or 1440
+        minutes = {(start + offset) % 1440 for offset in range(duration)}
+        if occupied & minutes:
+            raise ValueError(f"{label}电价时段不能重叠")
+        occupied.update(minutes)
+        normalized.append({"start": period["start"], "end": period["end"], "price": price})
+    if len(occupied) != 1440:
+        raise ValueError(f"{label}电价时段须完整覆盖一天 24 小时")
+    return normalized
 
 
 def validate_tariff(data: dict) -> dict:
@@ -66,20 +91,8 @@ def validate_tariff(data: dict) -> dict:
         if value is None or not 0.5 <= value <= 1:
             raise ValueError("交流和直流充电效率须为 50%～100%")
         out[key] = value
-    periods=out["dc_periods"]
-    if periods is not None:
-        if not isinstance(periods,list) or not 1<=len(periods)<=24:raise ValueError("直流分时电价须设置 1～24 个时段")
-        occupied=[False]*1440;normalized=[]
-        for period in periods:
-            if not isinstance(period,dict):raise ValueError("电价时段格式无效")
-            a,b=minute_of(period.get("start")),minute_of(period.get("end"));price=number(period.get("price"))
-            if price is None or not 0<=price<=100:raise ValueError("每个时段须填写 0～100 元/kWh 的价格")
-            minutes=list(range(a,b)) if a<b else [*range(a,1440),*range(b)] if a>b else list(range(1440))
-            if any(occupied[m] for m in minutes):raise ValueError("直流电价时段不能重叠")
-            for m in minutes:occupied[m]=True
-            normalized.append({"start":period["start"],"end":period["end"],"price":price})
-        if not all(occupied):raise ValueError("直流电价时段须完整覆盖一天 24 小时")
-        out["dc_periods"]=normalized
+    out["ac_periods"] = _validate_tariff_periods(out["ac_periods"], "交流")
+    out["dc_periods"] = _validate_tariff_periods(out["dc_periods"], "直流")
     return out
 
 
@@ -89,6 +102,7 @@ def session_tariff(session: dict, tariff: dict) -> dict:
     kinds=[k for k in session.get("charge_types",[]) if k!="unknown"]
     if kinds==["ac"]:
         out["efficiency"] = tariff.get("ac_efficiency") or tariff["efficiency"]
+        out["periods"] = tariff.get("ac_periods")
         for band in ("peak","valley"):
             if tariff.get("ac_"+band+"_price") is not None:out[band+"_price"]=tariff["ac_"+band+"_price"]
     elif kinds==["dc"]:
@@ -373,15 +387,16 @@ class ChargeRecorder:
         if self.active and now - float(self.active["last_at"]) > MAX_GAP_SECONDS:
             self._finish(float(self.active["last_at"]), "遥测中断", partial=True)
 
+    def _has_configured_prices(self) -> bool:
+        keys = ("peak_price", "valley_price", "ac_peak_price", "ac_valley_price", "ac_periods", "dc_periods")
+        return any(self.tariff.get(key) is not None for key in keys) or any(
+            session.get("price_override") for session in self.sessions
+        )
+
     def session_record(self, session: dict, *, now: float | None = None) -> dict:
         """Serialize one session without claiming physical meter evidence."""
         now = time.time() if now is None else now
-        configured = (
-            bool(self.tariff.get("dc_periods"))
-            or any(self.tariff.get(k) is not None
-                   for k in ("peak_price", "valley_price", "ac_peak_price", "ac_valley_price"))
-            or any(s.get("price_override") for s in self.sessions)
-        )
+        configured = self._has_configured_prices()
         total = grid = cost = peak = valley = 0.0
         sources: set[str] = set()
         official = session.get("official") if isinstance(session.get("official"), dict) else None
@@ -462,7 +477,7 @@ class ChargeRecorder:
         daily = { (start_day + timedelta(days=i)).isoformat(): {"day": (start_day + timedelta(days=i)).isoformat(),
                   "kwh": 0.0, "grid_kwh": 0.0, "peak_kwh": 0.0, "valley_kwh": 0.0, "cost": 0.0} for i in range(days)}
         unpriced=set()
-        configured=bool(self.tariff.get("dc_periods")) or any(self.tariff.get(k) is not None for k in ("peak_price","valley_price","ac_peak_price","ac_valley_price")) or any(s.get("price_override") for s in self.sessions)
+        configured = self._has_configured_prices()
         records = []
         for session in [*self.sessions, *([self.active] if self.active else [])]:
             if float(session.get("last_at", 0)) < begin:

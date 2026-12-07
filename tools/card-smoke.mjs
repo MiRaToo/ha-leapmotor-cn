@@ -652,14 +652,39 @@ for (const name of CARDS) {
     else ok("energy: 非法电价在保存前拦截");
     clickText('添加电价时段');await tick();
     if(root.querySelectorAll('.periodRow').length!==2)fail('energy: 无法添加独立电价时段');else ok('energy: 新时段自动平分原时段，保留连续覆盖');
-    root.querySelector('[aria-label="删除时段2"]').click();await tick();
-    input(0,".8");input(1,".3");const dcPrice=root.querySelector('[aria-label="时段1电价"]');dcPrice.value='1.2';dcPrice.dispatchEvent(new window.Event('input',{bubbles:true}));rejectSave=true;clickText("保存电价");await tick();
+    root.querySelector('[aria-label="删除直流时段2"]').click();await tick();
+    input(0,".8");input(1,".3");const dcPrice=root.querySelector('[aria-label="直流时段1电价"]');dcPrice.value='1.2';dcPrice.dispatchEvent(new window.Event('input',{bubbles:true}));rejectSave=true;clickText("保存电价");await tick();
     if(!root.querySelector(".tariffForm .error")?.textContent.includes("模拟保存失败")||!root.querySelector(".tariffForm"))fail("energy: 保存失败应保留电价输入并显示错误");
     else ok("energy: 保存失败保留输入，不显示假成功");
     rejectSave=false;const dailyCalls=calls.filter(c=>c.type==="leapmotor/energy/daily").length;
     clickText("保存电价");await tick();
     if(root.querySelector(".tariffForm")||!root.querySelector(".energyStat.cost").textContent.includes("¥3.00")||calls.filter(c=>c.type==="leapmotor/energy/daily").length!==dailyCalls||calls.filter(c=>c.type.startsWith("leapmotor/charging/")).some(c=>c.entry_id!=="car-a"))fail("energy: 电价保存刷新/车辆隔离/请求数量异常");
     else ok("energy: 按车辆保存电价，刷新本地账本，不额外取云端能耗");
+    clickText("电价设置");await tick();
+    root.querySelector(".tariffScheduleChoice input").click();await tick();
+    const addAc = root.querySelector('[aria-label="添加交流电价时段"]');
+    addAc.click();await tick();addAc.click();await tick();
+    const acFields = [...root.querySelectorAll('[aria-label="交流慢充电价"] .periodPrice input')];
+    const dcFields = root.querySelectorAll('[aria-label="直流快充电价"] .periodPrice input');
+    if (acFields.length !== 4 || dcFields.length !== 1) fail("energy: 交流和直流的电价时段未独立编辑");
+    for (const [index, field] of acFields.entries()) {
+      field.value = ["0", "0.2", "0.5", "0.8"][index];
+      field.dispatchEvent(new window.Event("input", {bubbles: true}));
+    }
+    clickText("保存电价");await tick();
+    if (tariff.ac_periods?.map(p => p.price).join(",") !== "0,0.2,0.5,0.8" || tariff.dc_periods?.[0]?.price !== 1.2) {
+      fail("energy: 未独立保存交流四档含 0 元及原直流电价");
+    } else ok("energy: 交流慢充可独立保存四档含 0 元电价");
+    clickText("电价设置");await tick();
+    if (!root.querySelector(".tariffScheduleChoice input").checked ||
+        root.querySelectorAll('[aria-label="交流慢充电价"] .periodRow').length !== 4) {
+      fail("energy: 重开设置未恢复已保存的交流四档");
+    }
+    root.querySelector(".tariffScheduleChoice input").click();await tick();
+    clickText("保存电价");await tick();
+    if (tariff.ac_periods !== null || tariff.ac_peak_price !== .8 || tariff.ac_valley_price !== .3) {
+      fail("energy: 关闭多时段未恢复旧交流峰谷价");
+    } else ok("energy: 关闭交流多时段后恢复已保存的峰谷价");
     bill.hass={...billHass,user:{is_admin:false}};bill.requestUpdate();await tick();
     if(!root.querySelector(".priceBtn").disabled)fail("energy: 非管理员仍可设置电价");
     else ok("energy: 非管理员电价设置不可用");
