@@ -9,14 +9,14 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/MiRaToo/ha-leapmotor-cn/releases/latest"><img alt="集成版本 v0.3.10" src="https://img.shields.io/badge/%E9%9B%86%E6%88%90%E7%89%88%E6%9C%AC-v0.3.10-brightgreen.svg"></a>
+  <a href="https://github.com/MiRaToo/ha-leapmotor-cn/releases/latest"><img alt="集成版本 v0.3.11" src="https://img.shields.io/badge/%E9%9B%86%E6%88%90%E7%89%88%E6%9C%AC-v0.3.11-brightgreen.svg"></a>
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-AGPL--3.0-blue"></a>
   <img alt="Home Assistant" src="https://img.shields.io/badge/Home%20Assistant-2024.11%2B-41BDF5?logo=homeassistant&logoColor=white">
 </p>
 
 这是一个非官方的 Home Assistant 自定义集成。集成通过零跑云端接口登录，提供车辆实体、行程与能耗记录，以及六张可直接加入 Lovelace 仪表盘的卡片。项目与零跑汽车及其关联公司无隶属、合作或背书关系。
 
-当前集成版本为 **v0.3.10**。
+当前集成版本为 **v0.3.11**。
 
 代码托管：[GitHub](https://github.com/MiRaToo/ha-leapmotor-cn) · [GitCode 同步仓库](https://gitcode.com/MiraRato/ha-leapmotor-cn)。日常更新以 GitHub 为准，GitCode 通过仓库镜像自动同步代码、分支和标签。
 
@@ -27,7 +27,7 @@
 | 车辆控制 | 车门锁、后备箱、车窗、寻车、空调、座椅加热与通风、方向盘与后视镜加热、电池预热、健康充电和预约充电。可用控件按车辆实际能力显示。 |
 | 车辆状态 | 位置、电量、续航、充电、空调、车身状态、车内温度和轮胎压力；增程车型显示燃油相关数据。 |
 | 行程与能耗 | 本机记录行程轨迹、里程和电量变化；提供每日能耗、近期统计与图表。 |
-| 充电 | 本地充电记录与官方「充电记录」（充入电量、次数、年度统计）对照、充电与行驶能耗图表、交流峰谷价和直流分时价，以及单次价格修正。 |
+| 充电 | 本地充电记录与官方「充电记录」（充入电量、次数、年度统计）对照、充电与行驶能耗图表、交流峰谷价和多时段电价、直流分时价，以及单次价格修正。 |
 | 车机工具 | 预约充电与预热、发送目的地、全景壁纸上传、高德地图搜索和多投影面车衣。 |
 | 3D 车模 | 可旋转的整车模型、车漆与背景设置、车型素材采集，以及可导出的诊断信息。 |
 
