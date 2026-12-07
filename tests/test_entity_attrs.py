@@ -37,7 +37,8 @@ ATTR_PREFIX = "_attr_"
 # 静态检查会误报, 而且它们不在本次要防的 bug 类型里。
 ENTITY_MODULES = [
     "entity.py", "lock.py", "climate.py", "switch.py", "number.py", "time.py",
-    "button.py", "sensor.py", "device_tracker.py", "image.py", "text.py",
+    "button.py", "sensor.py", "binary_sensor.py", "device_tracker.py", "image.py",
+    "text.py",
 ]
 
 

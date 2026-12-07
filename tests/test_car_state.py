@@ -320,6 +320,55 @@ def test_sunshade_percent_and_flag():
     assert state({}).sunshade_open is None
 
 
+def test_sunroof_opening_is_separate_from_sunshade():
+    """1718 是天窗玻璃(0~10), 1724 是遮阳帘(0~100) —— 两个信号不能混。"""
+    st = state({"1718": 0, "1724": 100})
+    assert st.get("sunroof_opening") == 0
+    assert st.sunroof_open is False
+    assert st.get("sunshade_percent") == 100
+    assert st.sunshade_open is True
+    assert state({"1718": 5}).sunroof_open is True
+    assert state({}).sunroof_open is None
+
+
+def test_door_open_signals_and_any_door():
+    st = state({"1277": 1, "1278": 0, "1279": 1, "1280": 0})
+    assert st.doors_open == {"driver": True, "passenger": False,
+                             "left_rear": True, "right_rear": False}
+    assert st.any_door_open is True
+    assert state({"1277": 0, "1278": 0, "1279": 0, "1280": 0}).any_door_open is False
+    assert state({}).any_door_open is None
+
+
+def test_charge_completed_and_security_armed():
+    assert state({"3736": 1}).charge_completed is True
+    assert state({"3736": 0}).charge_completed is False
+    assert state({}).charge_completed is None
+    assert state({"1255": 1}).security_armed is True
+    assert state({"1255": 0}).security_armed is False
+    assert state({}).security_armed is None
+    assert state({"3737": False}).flag("charge_schedule_cancelled") is False
+
+
+def test_recirculation_is_named_instead_of_raw():
+    assert state({"1943": 1}).flag("recirculation") is True
+    assert state({"1943": 0}).flag("recirculation") is False
+
+
+def test_fridge_signals():
+    st = state({"10709": 1, "10708": 1, "10707": 6, "10711": 1, "10712": 0,
+                "11190": 1, "11189": 8, "11191": 1, "11260": 1800000000})
+    assert st.flag("fridge_on") is True
+    assert st.get("fridge_mode") == 1
+    assert st.get("fridge_target_temp") == 6
+    assert st.get("fridge_style") == 1
+    assert st.get("fridge_fault") == 0
+    assert st.flag("fridge_park_on") is True
+    assert st.get("fridge_park_hours") == 8
+    assert st.get("fridge_park_cycle") == 1
+    assert st.get("fridge_park_end") == 1800000000
+
+
 def test_resp_code_is_exposed_for_rate_limit_detection():
     """解析失败时不能抛异常, 但要把业务码带出来 —— 限流/风控判定要用它。"""
     from api_client import parse_car_state

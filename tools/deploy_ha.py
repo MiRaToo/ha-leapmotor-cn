@@ -21,7 +21,7 @@ SRC = ROOT / "custom_components" / "leapmotor"
 FILES = [
     "__init__.py", "api.py", "const.py", "coordinator.py", "entity.py",
     "config_flow.py", "lock.py", "climate.py", "switch.py", "number.py",
-    "time.py", "button.py", "sensor.py", "device_tracker.py", "image.py", "text.py",
+    "time.py", "button.py", "sensor.py", "binary_sensor.py", "device_tracker.py", "image.py", "text.py",
     "trips.py", "energy_daily.py", "charging.py", "charge_plan.py", "fuel_daily.py", "capabilities.py", "market_picture.py", "vehicle_tools.py", "cardfiles.py", "ws_api.py",
     # 3D 车模: 素材懒装配(查看器 + 本车模型, 落到 config/leapmotor-car3d/)
     "car3d.py", "amap.py",

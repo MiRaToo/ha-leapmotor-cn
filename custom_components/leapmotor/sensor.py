@@ -41,6 +41,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry,
         LeapmotorVehicleState(c),
         LeapmotorStateUpdated(c),
         LeapmotorInteriorTemp(c),
+        LeapmotorSunroof(c),
+        LeapmotorFridge(c),
+        LeapmotorFridgeTemp(c),
+        LeapmotorFridgeParkEnd(c),
         LeapmotorTire(c, "fl", "胎压-左前"),
         LeapmotorTire(c, "fr", "胎压-右前"),
         LeapmotorTire(c, "rl", "胎压-左后"),
@@ -271,6 +275,13 @@ class LeapmotorVehicleState(_Base):
             # 遮阳帘: 实测 1724 跟随指令 240(0=全关, 100=全开)
             "sunshade_open": st.sunshade_open,
             "sunshade_percent": st.get("sunshade_percent"),
+            # 天窗: 1718 是玻璃开度(0~10), 与 1724 的遮阳帘不是一个东西
+            "sunroof_opening": st.get("sunroof_opening"),
+            "sunroof_open": st.sunroof_open,
+            # 四门开闭(1277~1280) + 原厂防盗设防(1255)
+            "doors_open": st.doors_open,
+            "any_door_open": st.any_door_open,
+            "security_armed": st.security_armed,
         }
 
 
@@ -305,6 +316,8 @@ class LeapmotorChargingState(_Base):
             "connection_code": st.get("charge_connection"),
             "dc_connected": st.flag("dc_cable_connected"),
             "healthy_charging": st.flag("healthy_charging"),
+            "charge_completed": st.charge_completed,
+            "schedule_cancelled": st.flag("charge_schedule_cancelled"),
         }
 
 
@@ -333,7 +346,120 @@ class LeapmotorInteriorTemp(_Base):
             "climate_on": st.flag("climate_on"),
             "set_temp_left": st.get("climate_temp_left"),
             "set_temp_right": st.get("climate_temp_right"),
+            "recirculation": st.flag("recirculation"),
         }
+
+
+class LeapmotorSunroof(_Base):
+    """天窗开度(信号 1718, 0~10 刻度; 1724 是遮阳帘, 不要混用)。"""
+
+    key = "sunroof"
+    _attr_icon = "mdi:window-open-variant"
+    _attr_state_class = SensorStateClass.MEASUREMENT
+
+    def __init__(self, c: LeapmotorCoordinator) -> None:
+        super().__init__(c, "天窗开度")
+
+    @property
+    def native_value(self) -> float | None:
+        st = self.coordinator.car_state
+        return st.get("sunroof_opening") if st else None
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        st = self.coordinator.car_state
+        if st is None:
+            return {}
+        return {"open": st.sunroof_open, "scale": "0-10"}
+
+
+def _fridge_park_end(value: float | None) -> datetime | None:
+    if value is None or value <= 0:
+        return None
+    try:
+        return datetime.fromtimestamp(value, tz=timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+class LeapmotorFridge(_Base):
+    """车载冰箱状态: 关机/冷藏/保温/故障; 其余参数放属性。"""
+
+    key = "fridge"
+    _attr_device_class = SensorDeviceClass.ENUM
+    _attr_options = ["off", "cool", "warm", "fault"]
+    _attr_icon = "mdi:fridge"
+
+    def __init__(self, c: LeapmotorCoordinator) -> None:
+        super().__init__(c, "车载冰箱")
+
+    @property
+    def native_value(self) -> str | None:
+        st = self.coordinator.car_state
+        if st is None:
+            return None
+        fault = st.get("fridge_fault")
+        if fault is not None and fault > 0:
+            return "fault"
+        on = st.flag("fridge_on")
+        if on is None:
+            return None
+        if not on:
+            return "off"
+        mode = st.get("fridge_mode")
+        if mode is None:
+            return None
+        return "warm" if mode == 1 else "cool"
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        st = self.coordinator.car_state
+        if st is None:
+            return {}
+        end = _fridge_park_end(st.get("fridge_park_end"))
+        return {
+            "mode": st.get("fridge_mode"),            # 0=冷藏, 1=保温
+            "target_temp": st.get("fridge_target_temp"),
+            "style": st.get("fridge_style"),          # 0=标准, 1=急速
+            "fault_code": st.get("fridge_fault"),
+            "park_on": st.flag("fridge_park_on"),
+            "park_hours": st.get("fridge_park_hours"),
+            "park_cycle": st.get("fridge_park_cycle"),  # 0=仅本次, 1=每次
+            "park_end": end.isoformat() if end is not None else None,
+        }
+
+
+class LeapmotorFridgeTemp(_Base):
+    """冰箱制冷目标温度(℃)。"""
+
+    key = "fridge_target_temp"
+    _attr_device_class = SensorDeviceClass.TEMPERATURE
+    _attr_native_unit_of_measurement = UnitOfTemperature.CELSIUS
+    _attr_state_class = SensorStateClass.MEASUREMENT
+
+    def __init__(self, c: LeapmotorCoordinator) -> None:
+        super().__init__(c, "冰箱目标温度")
+
+    @property
+    def native_value(self) -> float | None:
+        st = self.coordinator.car_state
+        return st.get("fridge_target_temp") if st else None
+
+
+class LeapmotorFridgeParkEnd(_Base):
+    """冰箱离车保温截止时间(11260 是秒级时间戳)。"""
+
+    key = "fridge_park_end"
+    _attr_device_class = SensorDeviceClass.TIMESTAMP
+    _attr_icon = "mdi:fridge-outline"
+
+    def __init__(self, c: LeapmotorCoordinator) -> None:
+        super().__init__(c, "冰箱离车保温截止")
+
+    @property
+    def native_value(self) -> datetime | None:
+        st = self.coordinator.car_state
+        return _fridge_park_end(st.get("fridge_park_end")) if st else None
 
 
 class LeapmotorChargeConfig(_Base):

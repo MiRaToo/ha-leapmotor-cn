@@ -352,6 +352,9 @@ def test_s01_parses_named_signal_map_without_t03_route_probe():
                 "acSwitch": False,
                 "acSetting": 23,
                 "driverDoorLockStatus": True,
+                "lbcmDriverDoorStatus": True,
+                "rbcmDriverDoorStatus": False,
+                "acCircleMode": False,
                 "bbcmBackDoorStatus": False,
                 "leftFrontTirePressure": 217,
                 "rightFrontTirePressure": 218,
@@ -375,6 +378,8 @@ def test_s01_parses_named_signal_map_without_t03_route_probe():
     assert state.tire_bar("rr") == 2.11
     assert state.flag("lock_status") is True
     assert state.flag("trunk_open") is False
+    assert state.doors_open == {"driver": True, "passenger": False, "left_rear": None, "right_rear": None}
+    assert state.flag("recirculation") is False
     assert state.longitude == 120.15 and state.latitude == 30.25
     assert state.raw_layout == "named_signal"
     assert cli.last_state_meta["schema"] == "named"

@@ -113,7 +113,7 @@ RENEW_SKEW_SECONDS = 600
 #   门锁 / 开关(后备箱·遮阳帘·方向盘·后视镜·充电) / 空调 / 座椅·充电上限 /
 #   预约时间 / 按钮(寻车·车窗·预热·刷新) / 传感器 / 位置 / 照片 / 原始指令
 PLATFORMS = ["lock", "switch", "climate", "number", "time", "button", "sensor",
-             "device_tracker", "image", "text"]
+             "binary_sensor", "device_tracker", "image", "text"]
 
 # 按钮: (唯一键, 名称, 客户端方法名) —— 内容编码见 api_client 的 CMD_* 说明
 # 开关类的(后备箱/遮阳帘/…)不放这里, 见 switch.py

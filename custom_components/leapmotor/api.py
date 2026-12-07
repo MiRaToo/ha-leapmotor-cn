@@ -790,6 +790,18 @@ SIGNAL_IDS: dict[str, str] = {
     # 实测(真车): 1724 精确跟随「遮阳帘」指令 240 —— 开后 0→100, 关后回 0,
     # 全量差分里只有它变化。EU 表把它叫天窗开度, 在本车就是**遮阳帘开度(%)**。
     "1724": "sunshade_percent",
+    # 天窗: 1718 是**天窗玻璃**开度(0~10 刻度, 24 款 C11 等), 与 1724 的遮阳帘不是一个东西。
+    "1718": "sunroof_opening",
+    # 车载冰箱(CN 车端; 控制指令尚未解出, 这里只做状态展示)
+    "10709": "fridge_on",                     # 冰箱电源 0/1
+    "10708": "fridge_mode",                   # 0=冷藏, 1=保温(50℃)
+    "10707": "fridge_target_temp",            # 制冷目标温度 ℃(-6~15)
+    "10711": "fridge_style",                  # 0=标准, 1=急速
+    "10712": "fridge_fault",                  # 故障码, 0=正常
+    "11190": "fridge_park_on",                # 离车保温开关 0/1
+    "11189": "fridge_park_hours",             # 离车保温时长 h
+    "11191": "fridge_park_cycle",             # 0=仅本次, 1=每次
+    "11260": "fridge_park_end",               # 离车保温截止(秒级时间戳)
     "2189": "park_assist_enabled",            # 自动泊车可用
     "6047": "speed_limit_unit",               # 限速单位
     "6048": "speed_limit_kmh",                # 限速值
@@ -803,13 +815,13 @@ SIGNAL_IDS: dict[str, str] = {
     "100016": "ext_100016",
     "100017": "ext_100017",
     "3636": "sentry_mode",
-    "1255": "raw_1255",
+    "1255": "security_armed",                # 原厂防盗/电子围栏设防 0/1
     "1256": "remote_session",
     "1257": "raw_1257",
-    "1277": "raw_1277",
-    "1278": "raw_1278",
-    "1279": "raw_1279",
-    "1280": "raw_1280",
+    "1277": "door_open_driver",              # 主驾左前门 0=关, 1=开
+    "1278": "door_open_passenger",           # 副驾右前门
+    "1279": "door_open_left_rear",           # 左后门
+    "1280": "door_open_right_rear",          # 右后门
     "1282": "raw_1282",
     # 四窗状态: 0=关, 2=开(目视确认: 发 "2" 后四条一起变 2, 四窗全开)
     # ⚠️ 1693~1696 与"左前/右前/左后/右后"的**对应顺序尚未确认**(只验证了同开同关)
@@ -818,15 +830,14 @@ SIGNAL_IDS: dict[str, str] = {
     "1695": "window_state_3",
     "1696": "window_state_4",
     "1816": "steering_wheel_heating",          # 方向盘加热开关位(0/1) —— 别用 1624 判断开关!
-    "1943": "raw_1943",
+    "1943": "recirculation",                   # 空调循环: 0=外循环, 1=内循环
     "1945": "windshield_defrost",           # 风挡除霜(EU 表 windshieldDefrost)
     "3366": "raw_3366",
-    "3736": "raw_3736",
+    "3736": "charge_completed",              # 充满自动截断标志 0/1
     "6469": "raw_6469",
     "100004": "raw_100004",
     "100010": "raw_100010",
     "11259": "raw_11259",
-    "11260": "raw_11260",
     "11270": "raw_11270",
     "11271": "raw_11271",
     "14742": "raw_14742",
@@ -839,7 +850,10 @@ SIGNAL_IDS: dict[str, str] = {
 _ON_FLAGS = ("climate_on", "battery_heating", "ready", "trunk_open", "parking_brake",
              "healthy_charging", "sentry_mode", "charge_plug", "dc_cable_connected",
              "mirror_heat_left", "mirror_heat_right", "rear_window_heat", "fast_cooling",
-             "fast_heating", "windshield_defrost")
+             "fast_heating", "windshield_defrost", "charge_completed", "security_armed",
+             "charge_schedule_cancelled", "recirculation", "fridge_on", "fridge_park_on",
+             "door_open_driver", "door_open_passenger", "door_open_left_rear",
+             "door_open_right_rear")
 
 
 def _num(value: Any) -> float | None:
@@ -1014,6 +1028,38 @@ class CarState:
         """遮阳帘是否开着(0=全关, >0=开); 车端没上报时 None。"""
         v = self.signals.get("sunshade_percent")
         return None if v is None else v > 0
+
+    @property
+    def doors_open(self) -> dict[str, bool | None]:
+        """四门开闭(driver/passenger/left_rear/right_rear); 0=关, 1=开。"""
+        return {
+            "driver": self.flag("door_open_driver"),
+            "passenger": self.flag("door_open_passenger"),
+            "left_rear": self.flag("door_open_left_rear"),
+            "right_rear": self.flag("door_open_right_rear"),
+        }
+
+    @property
+    def any_door_open(self) -> bool | None:
+        """是否有车门开着; 四门都没上报时 None。"""
+        values = [v for v in self.doors_open.values() if v is not None]
+        return any(values) if values else None
+
+    @property
+    def sunroof_open(self) -> bool | None:
+        """天窗是否开着(1718 是 0~10 刻度, >0 即开); 没上报时 None。"""
+        v = self.signals.get("sunroof_opening")
+        return None if v is None else v > 0
+
+    @property
+    def charge_completed(self) -> bool | None:
+        """是否已充满(3736 充满自动截断标志); 没上报时 None。"""
+        return self.flag("charge_completed")
+
+    @property
+    def security_armed(self) -> bool | None:
+        """原厂防盗是否已设防(1255); 没上报时 None。"""
+        return self.flag("security_armed")
 
     @property
     def locked(self) -> bool | None:
