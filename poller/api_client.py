@@ -1205,7 +1205,7 @@ def parse_car_state(payload: dict) -> CarState:
     return st
 
 
-# T03 的国内 App 使用具名字段分支；只在明确识别为 T03 时归一化，不改其它车型的解析。
+# T03/S01 的国内 App 使用具名字段分支；只在明确识别为 T03 或 S01 时归一化，不改其它车型的解析。
 # 窗口映射使用国内的 644/645/865/866，不能搬用海外的后排座椅信号号。
 _T03_NAMED_SIGNALS = {
     "1204": ("soc",), "1318": ("totalMileage",), "1319": ("speed",),
@@ -1262,6 +1262,12 @@ def _t03_timestamp(*values: Any) -> int:
     return 0
 
 
+def _has_named_car_signals(source: Any) -> bool:
+    return isinstance(source, dict) and any(
+        name in source for names in _T03_NAMED_SIGNALS.values() for name in names
+    )
+
+
 def parse_t03_car_state(payload: Any, vin: str) -> CarState:
     """兼容 T03 数字/具名 signalMap 与具名 data；失败和未知值不产生假车况。"""
     code = _t03_code(payload)
@@ -1282,7 +1288,7 @@ def parse_t03_car_state(payload: Any, vin: str) -> CarState:
         if reported_vin and str(reported_vin).strip().upper() != str(vin).strip().upper():
             return CarState(vin=str(reported_vin), source_vin=str(reported_vin), resp_code=code)
     source_vin = str(source.get("vin") or source_vin)
-    named = any(name in source for names in _T03_NAMED_SIGNALS.values() for name in names)
+    named = _has_named_car_signals(source)
     raw: dict[str, float] = {}
     for sid in (*SIGNAL_IDS, "3724", "3725", "2190", "2191"):
         # 具名帧里的少量数字键可能只是占位(例如 2188=0)，不能压过 expectedMileage。
@@ -2605,16 +2611,23 @@ class LeapmotorClient:
         body: dict[str, Any] = {"vin": vin}
         url = f"{BASE_URL}{EP_SIGNAL_QUERY}"
         resp = self._http("POST", url, self.build_headers(body), body, form=True)
-        if t03:
-            state = parse_t03_car_state(resp, vin)
+        s01 = self._is_s01(vin)
+        data = resp.get("data") if s01 and isinstance(resp, dict) else None
+        s01_named = isinstance(data, dict) and _has_named_car_signals(data.get("signalMap"))
+        # S01 的数字帧继续使用标准解析，保留充电枪等开关信号的布尔值。
+        state = parse_t03_car_state(resp, vin) if t03 or s01_named else parse_car_state(resp)
+        if t03 or s01:
             self._note_t03_state(resp, state, "standard", BASE_URL, True)
-            if state.raw:
-                self._t03_primary_ok.add(vin)
-            return state
-        return parse_car_state(resp)
+        if t03 and state.raw:
+            self._t03_primary_ok.add(vin)
+        return state
 
     def _is_t03(self, vin: str) -> bool:
         return (str(self.session.car_type or "").strip().upper() == "T03"
+                and vin == self.session.car_vin)
+
+    def _is_s01(self, vin: str) -> bool:
+        return (str(self.session.car_type or "").strip().upper() == "S01"
                 and vin == self.session.car_vin)
 
     def _note_t03_state(self, response: Any, state: CarState, strategy: str,
@@ -2622,8 +2635,7 @@ class LeapmotorClient:
         data = response.get("data") if isinstance(response, dict) else None
         source = next((data[key] for key in ("signalMap", "signal")
                        if isinstance(data.get(key), dict) and data[key]), data) if isinstance(data, dict) else None
-        named = isinstance(source, dict) and any(
-            name in source for names in _T03_NAMED_SIGNALS.values() for name in names)
+        named = _has_named_car_signals(source)
         self.last_state_meta = {
             "strategy": strategy, "host": urlsplit(base).hostname,
             "encoding": "form" if form else "json", "code": state.resp_code,

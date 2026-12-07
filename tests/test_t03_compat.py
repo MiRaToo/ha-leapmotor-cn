@@ -46,7 +46,7 @@ def client(car_type="T03", answer=None, route=None):
     return instance
 
 
-@pytest.mark.parametrize("car_type", ["C10", "C01", "C11", "C16", "B05", "B10", "S01", "", None])
+@pytest.mark.parametrize("car_type", ["C10", "C01", "C11", "C16", "B05", "B10", "", None])
 def test_other_models_keep_original_request_and_never_probe(car_type):
     response = {"code": 0, "data": {"vin": VIN, "collectTime": 123,
                                       "signalMap": {"1204": 62, "1318": 73489}}}
@@ -336,3 +336,67 @@ def test_t03_probe_transport_failure_does_not_interrupt_polling():
     run_immediate(coord._refresh_car_data())
     assert coord.state.soc == 51 and "车况未取到" in coord.car_state_problem
     assert cli.try_t03_car_state(VIN, 100) is None
+
+
+def test_s01_parses_named_signal_map_without_t03_route_probe():
+    response = {
+        "code": 0,
+        "data": {
+            "vin": VIN,
+            "signalMap": {
+                "soc": 74,
+                "expectedMileage": 219,
+                "totalMileage": 50000,
+                "chargeState": 0,
+                "indoorTemp": 31,
+                "acSwitch": False,
+                "acSetting": 23,
+                "driverDoorLockStatus": True,
+                "bbcmBackDoorStatus": False,
+                "leftFrontTirePressure": 217,
+                "rightFrontTirePressure": 218,
+                "leftRearTirePressure": 210,
+                "rightRearTirePressure": 211,
+                "longitude": 120.15,
+                "latitude": 30.25,
+                "collectTime": "2026-10-20 08:09:10",
+            },
+        },
+    }
+    cli = client("S01", lambda *_: response)
+    state = cli.get_car_state(VIN)
+    assert state.soc == 74
+    assert state.range_km == 219
+    assert state.get("odometer") == 50000
+    assert state.get("interior_temp") == 31
+    assert state.tire_bar("fl") == 2.17
+    assert state.tire_bar("fr") == 2.18
+    assert state.tire_bar("rl") == 2.10
+    assert state.tire_bar("rr") == 2.11
+    assert state.flag("lock_status") is True
+    assert state.flag("trunk_open") is False
+    assert state.longitude == 120.15 and state.latitude == 30.25
+    assert state.raw_layout == "named_signal"
+    assert cli.last_state_meta["schema"] == "named"
+    assert cli.last_state_meta["recognized_signal_count"] > 0
+    assert cli.try_t03_car_state(VIN, 302010205) is None
+    assert len(cli.calls) == 1
+    assert cli.calls[0][:4] == ("POST", api.BASE_URL + api.EP_SIGNAL_QUERY, {"vin": VIN}, True)
+
+
+def test_s01_keeps_standard_numbered_signals_including_boolean_plug_flags():
+    response = {
+        "code": 0,
+        "data": {
+            "vin": VIN,
+            "collectTime": 1_800_000_000_000,
+            "signalMap": {"1204": 62, "1318": 73489, "1149": 1, "1197": False, "47": True},
+        },
+    }
+    cli = client("S01", lambda *_: response)
+    state = cli.get_car_state(VIN)
+    assert state == api.parse_car_state(response)
+    assert state.soc == 62 and state.get("odometer") == 73489
+    assert state.flag("dc_cable_connected") is False
+    assert state.flag("charge_plug") is True
+    assert cli.last_state_meta["schema"] == "numbered"
