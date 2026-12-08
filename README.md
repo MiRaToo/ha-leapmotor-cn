@@ -60,48 +60,21 @@ T03 车况读取提供[尝试性兼容与验证说明](docs/T03-COMPATIBILITY.md
 
 ## 安装
 
-项目地址（可直接复制）：
+### 1. Marketplace 安装（推荐）
 
-GitHub：
+适用于 Home Assistant Core 2026.11 及更新版本。
 
-```text
-https://github.com/MiRaToo/ha-leapmotor-cn
-```
+1. 打开「设置 → 应用市场（Marketplace）」，搜索 `ha-leapmotor-cn`，打开「零跑汽车」条目并点击「安装」。
+2. 默认下载源为 GitHub。如果加载目录或下载安装包失败，可在应用市场右上角「⋮ → 下载源」中选择「非官方中国中继」（中国社区提供），点击「提交」后重新搜索并安装。只选择你信任的下载源。详见 [Home Assistant 下载源说明](https://www.home-assistant.io/integrations/marketplace/#download-source)。
+3. 安装后按配置向导登录。若系统提示重启，先按提示重启；如果没有弹出向导，前往「设置 → 设备与服务 → 添加集成」，搜索「零跑汽车」。
 
-GitCode 同步仓库：
+### 2. 手动安装
 
-```text
-https://gitcode.com/MiraRato/ha-leapmotor-cn
-```
+没有应用市场，或暂时搜索不到项目时，可手动安装。
 
-### Marketplace / HACS 默认目录（推荐）
-
-本集成已收录到 Home Assistant Marketplace 与 HACS 共用的社区目录，无需添加自定义仓库。请按 Home Assistant Core 版本选择入口：
-
-**2026.11 及更新版本：[Marketplace](https://www.home-assistant.io/integrations/marketplace/#installing-a-repository)**
-
-1. 打开“设置 → Marketplace”，搜索 `ha-leapmotor-cn`，打开对应条目并点击“安装”。
-2. 安装后按弹出的配置向导登录。如果没有弹出向导，前往“设置 → 设备与服务 → 添加集成”，搜索“零跑汽车”。如果系统提示需要重启，先按提示重启。
-
-**2026.10 及更早版本：HACS**
-
-1. 打开 HACS，搜索 `ha-leapmotor-cn`，打开对应条目并点击“下载”。
-2. 下载完成后，重启 Home Assistant。
-3. 前往“设置 → 设备与服务 → 添加集成”，搜索“零跑汽车”并完成登录。
-
-如果暂时搜不到，请等目录同步，或使用下方的手动安装方式。旧版 HACS 用户也可以使用自定义仓库方式。
-
-### HACS 自定义仓库
-
-适用于 2026.10 及更早版本中已安装 HACS 的用户。2026.11 及更新版本请优先使用上方的 Marketplace 默认目录。
-
-1. 在 HACS 的集成页面添加[自定义仓库](https://github.com/MiRaToo/ha-leapmotor-cn)，类型选择“集成”。
-2. 下载“零跑汽车”并重启 Home Assistant。
-3. 前往“设置 → 设备与服务 → 添加集成”，搜索“零跑汽车”并完成登录。
-
-### 手动安装
-
-从上方任一仓库下载代码，将 <code>custom_components/leapmotor</code> 目录复制到 Home Assistant 配置目录下的 <code>custom_components/</code>，重启 Home Assistant，再从“设置 → 设备与服务”添加“零跑汽车”。
+1. 从 [GitHub Releases](https://github.com/MiRaToo/ha-leapmotor-cn/releases/latest) 下载发布版源码压缩包，或从 [GitCode 同步仓库](https://gitcode.com/MiraRato/ha-leapmotor-cn) 下载对应版本的源码并解压。
+2. 将解压后的 `custom_components/leapmotor` 目录复制到 Home Assistant 配置目录下的 `custom_components/`，确保最终路径为 `/config/custom_components/leapmotor/`（以实际配置目录为准）。
+3. 重启 Home Assistant，前往「设置 → 设备与服务 → 添加集成」，搜索「零跑汽车」并完成登录。
 
 安装后会创建车辆设备及对应实体。卡片资源由集成自动注册；在仪表盘中添加相应的自定义卡片即可。详细步骤见[接入指南](docs/SETUP.md)与[部署说明](docs/DEPLOY.md)。
 
