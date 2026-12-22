@@ -58,6 +58,8 @@ class AssetError(RuntimeError):
 MODEL_TYPE_3D = 3
 MODEL_TYPE_2D = 2
 MODEL_TYPE_NONE = 1
+MAX_ZIP_BYTES = 32 * 1024 * 1024        # 解开网关 gzip 后仍执行下载包上限
+MAX_EXTRACTED_BYTES = 128 * 1024 * 1024  # 每个包解压到磁盘的文件总大小
 
 # 素材接口的 `osVersion` 参数: 官方 App 每次请求都带, 填的是自己渲染内核的版本
 # (`WebView.getCurrentWebViewPackage().versionName`, 并与内置内核取较大者)。
@@ -293,6 +295,9 @@ def safe_extract(zip_bytes: bytes, dest: Path) -> int:
     dest.mkdir(parents=True, exist_ok=True)
     count = 0
     with zipfile.ZipFile(BytesIO(zip_bytes)) as zf:
+        if sum(info.file_size for info in zf.infolist()) > MAX_EXTRACTED_BYTES:
+            raise AssetError("素材包解压后超过大小上限")
+        remaining = MAX_EXTRACTED_BYTES
         for info in zf.infolist():
             name = info.filename.replace("\\", "/")
             if name.endswith("/"):
@@ -310,7 +315,11 @@ def safe_extract(zip_bytes: bytes, dest: Path) -> int:
                 continue
             target.parent.mkdir(parents=True, exist_ok=True)
             with zf.open(info) as src, open(target, "wb") as dst:
-                dst.write(src.read())
+                while chunk := src.read(min(64 * 1024, remaining + 1)):
+                    if len(chunk) > remaining:
+                        raise AssetError("素材包解压后超过大小上限")
+                    dst.write(chunk)
+                    remaining -= len(chunk)
             count += 1
     return count
 
@@ -685,10 +694,13 @@ def zip_bytes(blob: bytes, what: str) -> bytes:
         raise AssetError(f"{what}为空(云端返回 0 字节)", detail=f"{what}: 0 字节")
     if blob[:2] == b"\x1f\x8b":                     # gzip magics: 少数网关会套一层
         try:
-            blob = gzip.decompress(blob)
-        except OSError as err:
+            with gzip.GzipFile(fileobj=BytesIO(blob)) as stream:
+                blob = stream.read(MAX_ZIP_BYTES + 1)
+        except (OSError, EOFError) as err:
             raise AssetError(f"{what}解压失败(响应是 gzip 但不是有效数据)",
                              detail=f"{what}: gzip 解压失败: {err}") from err
+    if len(blob) > MAX_ZIP_BYTES:
+        raise AssetError(f"{what}超过大小上限")
     if not blob.startswith(b"PK"):
         head = "".join(chr(b) if 32 <= b < 127 else "." for b in blob[:48])
         raise AssetError(

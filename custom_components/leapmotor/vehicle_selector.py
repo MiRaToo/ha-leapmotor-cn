@@ -14,6 +14,21 @@ class VehicleSelectionError(ValueError):
     """The request does not identify one unambiguous vehicle."""
 
 
+def registered_device(registry: Any, entry: Any) -> Any | None:
+    """A VIN identifies a device only within its own HA config entry."""
+    vin = str(entry.data.get("vin") or entry.data.get("car_vin") or "").strip().upper()
+    if not vin:
+        return None
+    # The config-entry index exists on both the minimum supported HA and
+    # modern HA, where two independent devices can have the same identifier.
+    devices = [
+        device for device in dr.async_entries_for_config_entry(registry, entry.entry_id)
+        if any(domain == DOMAIN and str(value).strip().upper() == vin
+               for domain, value in device.identifiers)
+    ]
+    return devices[0] if len(devices) == 1 else None
+
+
 def coordinators(hass: Any) -> dict[str, Any]:
     return {
         str(entry_id): coordinator
@@ -49,7 +64,7 @@ def resolve_coordinator(hass: Any, msg: dict[str, Any]) -> Any:
     if vin:
         specified = True
         matches = {key for key, entry in entries.items()
-                   if str(entry.data.get("vin") or entry.data.get("car_vin") or "").upper()
+                   if str(entry.data.get("vin") or entry.data.get("car_vin") or "").strip().upper()
                    == vin.upper()}
         selector_matches.append(matches)
         candidates.intersection_update(matches)
@@ -57,13 +72,9 @@ def resolve_coordinator(hass: Any, msg: dict[str, Any]) -> Any:
     device_id = str(msg.get("device_id") or "")
     if device_id:
         specified = True
-        device = dr.async_get(hass).async_get(device_id)
-        device_vins = {
-            str(identifier) for domain, identifier in (device.identifiers if device else set())
-            if domain == DOMAIN
-        }
+        registry = dr.async_get(hass)
         matches = {key for key, entry in entries.items()
-                   if str(entry.data.get("vin") or entry.data.get("car_vin") or "") in device_vins}
+                   if (device := registered_device(registry, entry)) is not None and device.id == device_id}
         selector_matches.append(matches)
         candidates.intersection_update(matches)
 
@@ -76,6 +87,10 @@ def resolve_coordinator(hass: Any, msg: dict[str, Any]) -> Any:
         else:
             entry_key = str(entity.config_entry_id)
             matches = {entry_key} if entry_key in entries else set()
+            if matches and getattr(entity, "device_id", None):
+                device = registered_device(dr.async_get(hass), entries[entry_key])
+                if device is None or device.id != entity.device_id:
+                    matches.clear()
         selector_matches.append(matches)
         candidates.intersection_update(matches)
 
@@ -96,6 +111,8 @@ def resolve_coordinator(hass: Any, msg: dict[str, Any]) -> Any:
 
     key = next(iter(candidates))
     coordinator = loaded.get(key)
-    if coordinator is None:
+    configured_vin = str(entries[key].data.get("vin") or entries[key].data.get("car_vin") or "")
+    if (coordinator is None or coordinator.entry.entry_id != key or not configured_vin.strip()
+            or str(coordinator.vin).strip().upper() != configured_vin.strip().upper()):
         raise VehicleSelectionError("vehicle_unavailable")
     return coordinator

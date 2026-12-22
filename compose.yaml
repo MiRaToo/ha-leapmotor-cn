@@ -1,0 +1,30 @@
+services:
+  leapmore:
+    build:
+      context: .
+    image: leapmore-personal:local
+    ports:
+      - "127.0.0.1:${LEAPMORE_LOCAL_PORT:-7860}:7860"
+    environment:
+      LEAPMORE_ADMIN_TOKEN: ${LEAPMORE_ADMIN_TOKEN:?请先生成管理员令牌}
+      LEAPMORE_DATA_KEY: ${LEAPMORE_DATA_KEY:?请先生成数据密钥}
+      LEAPMORE_SIMULATE: ${LEAPMORE_SIMULATE:-1}
+      LEAPMORE_SCENARIO: ${LEAPMORE_SCENARIO:-demo}
+      LEAPMORE_DATA_DIR: /var/lib/leapmore
+      LEAPMORE_RESTORE_ID: ${LEAPMORE_RESTORE_ID:-}
+      LEAPMORE_PUBLIC_URL: ${LEAPMORE_PUBLIC_URL:-}
+      LEAPMORE_DRIVING_SECONDS: ${LEAPMORE_DRIVING_SECONDS:-6}
+      LEAPMORE_PARKED_SECONDS: ${LEAPMORE_PARKED_SECONDS:-60}
+    volumes:
+      - records:/var/lib/leapmore
+    read_only: true
+    tmpfs:
+      - /tmp:mode=1777,size=32m,noexec,nosuid,nodev
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 90s
+    restart: unless-stopped
+volumes:
+  records: {}

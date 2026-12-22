@@ -39,6 +39,18 @@ def test_gps_keeps_southern_hemisphere_sign():
     assert st.latitude == pytest.approx(-33.86)
 
 
+@pytest.mark.parametrize("raw,expected", [
+    ({"3": 31, "3724": 120}, (None, None)),
+    ({"3": 31, "3725": 32, "3724": 120}, (32, 120)),
+    ({"3": -31, "3725": 31, "3724": 120}, (None, None)),
+    ({"3": -31, "3725": 31, "3724": 120, "2190": -30, "2191": 119}, (-30, 119)),
+    ({"3": 91, "2": 181, "3725": 31, "3724": 120}, (None, None)),
+])
+def test_unpaired_and_invalid_coordinates_are_not_combined(raw, expected):
+    observed = state(raw)
+    assert (observed.latitude, observed.longitude) == expected
+
+
 def test_gps_rejects_out_of_range():
     assert state({"3": 120.0, "2": 27.0}).latitude is None      # 纬度 >90 视为无效
     assert state({"2": 200.0, "3": 27.0}).longitude is None
@@ -632,6 +644,39 @@ def test_fetch_asset_zip_prefix_read_for_probe(monkeypatch):
 
     out = client.fetch_asset_zip("V", "K", max_bytes=64)
     assert len(out) == 64 and client.last_asset_meta["looks_zip"] is True
+
+
+@pytest.mark.parametrize("declared", ["65", None, "1", "malformed"])
+@pytest.mark.parametrize("requested", [0, 65, 1000])
+def test_asset_size_limit_checks_headers_and_actual_bytes(monkeypatch, declared, requested):
+    client = _client_for_asset_test()
+    client.last_asset_meta = {"bytes": 64}
+    response = _FakeResp(b"PK" + b"x" * 128)
+    response.headers = {} if declared is None else {"Content-Length": declared}
+    reads = []
+    original = response.read
+
+    def read(limit):
+        reads.append(limit)
+        return original(limit)
+
+    monkeypatch.setattr(api_client, "MAX_ASSET_BYTES", 64)
+    monkeypatch.setattr(response, "read", read)
+    monkeypatch.setattr(api_client, "_build_opener", lambda _ctx: _FakeOpener(response))
+    with pytest.raises(ValueError, match="大小上限"):
+        client.fetch_asset_zip("V", "K", max_bytes=requested)
+    assert reads == ([] if declared == "65" else [65])
+    assert client.last_asset_meta == {}
+
+
+def test_asset_limit_preserves_exact_size_and_short_probes(monkeypatch):
+    monkeypatch.setattr(api_client, "MAX_ASSET_BYTES", 64)
+    body = b"PK" + b"x" * 62
+    assert api_client.read_asset(_FakeResp(body)) == body
+    assert api_client.read_asset(_FakeResp(body * 2), max_bytes=8) == body[:8]
+    for invalid in (-1, True, "64", 1.5):
+        with pytest.raises(ValueError):
+            api_client.read_asset(_FakeResp(body), max_bytes=invalid)
 
 
 def test_login_http_errors_do_not_log_query_or_echoed_url(monkeypatch, caplog):

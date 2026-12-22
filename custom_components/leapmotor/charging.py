@@ -8,8 +8,10 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 try:  # HA 运行时走包内相对导入
+    from .app_models import stamp, state_times
     from .official_charge import scale_intervals
 except ImportError:  # pytest 以裸模块名导入 charging 时
+    from app_models import stamp, state_times
     from official_charge import scale_intervals
 
 MAX_GAP_SECONDS = 900
@@ -26,6 +28,28 @@ def number(value: Any) -> float | None:
         return n if math.isfinite(n) else None
     except (ValueError, TypeError):
         return None
+
+
+def _sample_time(state: Any, now: float) -> float | None:
+    """优先采用车端原始上报时间，只有未提供时才采用云端采集时间。"""
+    received = int(now * 1000)
+    if getattr(state, "raw", None) or getattr(state, "source_timestamps", None):
+        reported, collected, legacy_fallback = state_times(state, received)
+        # T03 可能把采集时刻填入 raw.sts。若原始上报存在却无效（包括未来时间），
+        # 不能让不断刷新的 collectTime 把这份旧车况变成有效充电样本。
+        if not reported and not legacy_fallback and (
+            state.raw.get("sts") is not None or any(
+                state.source_timestamps.get(key) is not None
+                for key in ("sts", "signalMap.sts", "source.sts", "data.sts")
+            )
+        ):
+            return None
+        at = reported or collected
+    else:
+        # 仅保留规范化信号的旧车况对象没有原始报文。
+        signal = state.get("signal_time")
+        at = stamp(signal if signal is not None else getattr(state, "collect_time", None), received)
+    return at / 1000 if at else None
 
 
 def minute_of(value: str) -> int:
@@ -151,6 +175,7 @@ class ChargeRecorder:
             from homeassistant.helpers.storage import Store
             store = Store(hass, 1, f"leapmotor_{vin}_charges")
         self._store = store
+        self.vin = str(vin or "").strip().upper()
         self.capacity = capacity_kwh
         self.timezone = timezone
         self.tariff = dict(DEFAULT_TARIFF)
@@ -278,6 +303,11 @@ class ChargeRecorder:
         self._publish_history([s for s in self.sessions if s.get("id") == session_id])
         self._save()
 
+    def pause_capture(self) -> None:
+        """Never integrate power across a disabled recording period."""
+        if self.active:
+            self._finish(float(self.active["last_at"]), "采集暂停", partial=True)
+
     def _finish(self, at: float, reason: str, *, partial: bool = False) -> None:
         if self.active:
             self.active.update(ended_at=at, reason=reason, partial=partial or self.active.get("partial", False))
@@ -295,24 +325,23 @@ class ChargeRecorder:
     def process(self, state: Any, *, now: float | None = None) -> None:
         now = time.time() if now is None else now
         self.expire(now)
-        raw_ts = number(getattr(state, "collect_time", None))
-        if not raw_ts or raw_ts <= 0:
+        at = _sample_time(state, now)
+        if at is None or now - at > MAX_GAP_SECONDS:
             # 缺少采样时刻无法区分反复返回的旧帧，不用轮询时刻补造样本。
             if self.active:
-                self._finish(float(self.active["last_at"]), "采样时刻缺失", partial=True)
+                reason = "采样时刻缺失" if at is None else "状态未知"
+                self._finish(float(self.active["last_at"]), reason, partial=True)
             return
-        at = raw_ts / 1000 if raw_ts > 10_000_000_000 else raw_ts
-        if at <= self._seen or at > now + 120:
+        if at <= self._seen:
             return
         self._seen = at
         speed = number(state.get("speed"))
         gear = number(state.get("gear"))
         valid = (state.vehicle_state == "parked" and state.charging is True
-                 and not (speed is not None and speed > 0) and gear not in (1, 3)
-                 and now - at <= MAX_GAP_SECONDS)
+                 and not (speed is not None and speed > 0) and gear not in (1, 3))
         if not valid:
             if self.active:
-                unknown = state.charging is None or state.vehicle_state is None or now - at > MAX_GAP_SECONDS
+                unknown = state.charging is None or state.vehicle_state is None
                 self._finish(float(self.active["last_at"]), "状态未知" if unknown else "停止充电", partial=unknown)
             return
         soc = number(state.soc)
@@ -351,8 +380,8 @@ class ChargeRecorder:
         samples.append([at,power])
         soc_samples.append(soc)
         if len(samples)>1024:
-            samples[:]=samples[::2]+[samples[-1]]
-            soc_samples[:]=soc_samples[::2]+[soc_samples[-1]]
+            samples[:] = samples[:-1:2] + [samples[-1]]
+            soc_samples[:] = soc_samples[:-1:2] + [soc_samples[-1]]
         if power is not None: self.active["peak_kw"]=max(self.active.get("peak_kw") or 0,power)
         previous = self._previous
         if previous:

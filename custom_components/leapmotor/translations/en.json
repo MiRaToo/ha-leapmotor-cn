@@ -78,7 +78,18 @@
           "car3d_bg": "3D car background",
           "car3d_image": "Custom car picture (set = skip 3D)",
           "energy_type": "Energy type (controls whether fuel data is shown)",
-          "amap_web_key": "AMap Web Service API Key (optional)"
+          "amap_web_key": "AMap Web Service API Key (optional)",
+          "leapmore_enabled": "Allow LeapMore access to this vehicle",
+          "leapmore_scopes": "Additional permissions",
+          "leapmore_pair": "Create a one-time pairing code",
+          "leapmore_lan_pair": "Use encrypted LAN pairing over HTTP this time",
+          "leapmore_history_only": "Allow history sync only",
+          "leapmore_history_location": "Allow trip routes with a history-only code",
+          "leapmore_extra_vehicles": "Other vehicles for this pairing",
+          "leapmore_control_devices": "Paired devices allowed to control this vehicle",
+          "leapmore_location_devices": "Paired devices allowed to see location",
+          "leapmore_media_devices": "Paired devices allowed to see vehicle images and media",
+          "leapmore_revoke": "Devices to revoke"
         },
         "description": "Polling: 60 s parked, 6 s driving (same as the official app), and only the vehicle-state frame is fetched each round; mileage/energy/photo are fetched on demand.\n\nBattery capacity is only used to turn SoC delta into kWh for trips.\n\nTrip storage: {usage}. Tracks are kept per month; when the limit is exceeded the OLDEST months' tracks are cleared (trip records themselves are kept forever; 0 = unlimited).",
         "data_description": {
@@ -88,12 +99,48 @@
           "car3d_bg": "auto = follow the dashboard theme; day = always day; night = always night. Only affects the 3D car scene.",
           "car3d_image": "https://… or /local/….png; empty = use the 3D model.",
           "energy_type": "Auto = decide from the car's own signals (fuel range > 0, or total range > EV range). Some BEVs report a bogus fuel percentage - pick \"BEV\" to hide fuel data; if a range-extender car is misdetected, pick \"REEV\".",
-          "amap_web_key": "Web Service key, not a JavaScript key. Stored in HA; used only for manual place searches. Leave empty to disable."
+          "amap_web_key": "Web Service key, not a JavaScript key. Stored in HA; used only for manual place searches. Leave empty to disable.",
+          "leapmore_enabled": "Experimental. Paired devices can read vehicle state. Disabling access revokes their grants for this vehicle. Home Assistant access remains separate.",
+          "leapmore_scopes": "Full pairing starts with all supported permissions selected. Clear any you do not want to share. Removing a permission here also removes it from paired devices. Bluetooth key requests require control and Bluetooth status. Pairing does not issue a key. Vehicle sharing rules and the command PIN still apply.",
+          "leapmore_pair": "Requires an administrator session over HTTPS. Pairing does not restrict the Home Assistant access token itself. Keep WebSocket debug logging disabled.",
+          "leapmore_lan_pair": "Use only on a trusted home network. This creates a LAN code for this pairing and can be combined with history-only access. The phone connects directly to HA’s private IPv4 address without an HA token. Device messages are encrypted. An HTTP admin page can still expose the code and your HA session. Avoid public networks, proxies and public port forwarding.",
+          "leapmore_history_only": "Create a code for history-only pairing. Each selected vehicle must grant mileage access. The phone cannot use this code to view live status or control vehicles. This applies to the current code only.",
+          "leapmore_history_location": "Also selects history-only mode. Only vehicles with location permission include trip routes. By default history sync has no coordinates.",
+          "leapmore_extra_vehicles": "Each selected vehicle keeps its own permissions.",
+          "leapmore_control_devices": "Select or clear full-mode devices, save, then refresh permissions in the app. No new pairing is needed. Selecting a device enables remote control for this vehicle. Clearing it also removes its permission to request Bluetooth keys.",
+          "leapmore_location_devices": "Includes trip routes when mileage is allowed. Refresh permissions in LeapMore after saving. History-only devices are excluded.",
+          "leapmore_media_devices": "Allows vehicle pictures and models. Parking photos also require location permission. Save, then refresh permissions in LeapMore.",
+          "leapmore_revoke": "Remove all LeapMore grants for the selected phones. Revoke lost devices’ Home Assistant sessions separately."
         }
+      },
+      "leapmore_pair": {
+        "title": "Pair LeapMore",
+        "description": "This code grants access to {count} vehicle(s), including remote control for {control_count} and Bluetooth key requests for {key_count}. Copy **{code}** and submit to activate it. In LeapMore, connect to this Home Assistant instance and enter the code within five minutes. This code can be used once. Location is allowed for {location_count} vehicles and media for {media_count}. Pairing never issues a key."
+      },
+      "leapmore_lan_pair": {
+        "title": "Confirm encrypted LAN pairing",
+        "description": "Use only on a trusted home network. An HTTP admin page can expose this code. Anyone with it may obtain the selected access to {count} vehicle(s), including remote control for {control_count} and Bluetooth key requests for {key_count}. Avoid sharing, screenshots and debug logs.\n\nCopy the one-time code `{code}`. Submit to activate it. Within five minutes, enter HA’s private IPv4 address and the code in LeapMore. No HA token is needed. Location is allowed for {location_count} vehicles and media for {media_count}. Pairing never issues a key."
+      },
+      "leapmore_lan_history_pair": {
+        "title": "Confirm encrypted LAN pairing for history only",
+        "description": "This grants history sync for {count} vehicle(s). Live status, manual trip completion and controls are disabled. Use only on a trusted home network. An HTTP admin page can expose this code. Avoid sharing, screenshots and debug logs.\n\nCopy the one-time code `{code}`. Submit to activate it. Within five minutes, enter HA’s private IPv4 address and the code in LeapMore’s history-only mode. No HA token is needed. Trip routes are included for {location_count} vehicles."
+      },
+      "leapmore_history_pair": {
+        "title": "Pair LeapMore for history sync only",
+        "description": "Copy **{code}** and submit to activate it. Within five minutes, enter it in history-only mode in LeapMore. This one-time code grants access to authorized records for {count} vehicle(s). It cannot grant live status, manual trip completion or vehicle control. Trip routes are included for {location_count} vehicles."
       }
     },
     "error": {
-      "invalid_amap_key": "Enter a 32-character hexadecimal Web Service Key."
+      "invalid_amap_key": "Enter a 32-character hexadecimal Web Service Key.",
+      "leapmore_disabled": "Enable LeapMore access before pairing.",
+      "leapmore_bluetooth_key_requirements": "For each Bluetooth key grant, select both Remote control and Bluetooth enrollment status only, or remove the key grant.",
+      "leapmore_lan_admin": "Could not verify the current HA administrator. Reopen the options and submit using an administrator session.",
+      "leapmore_mileage_required": "Allow mileage and history access for this vehicle and every other selected vehicle before creating a history-only code.",
+      "leapmore_unavailable": "LeapMore access is unavailable. Please retry after checking the integration.",
+      "leapmore_scope_disabled": "Enable the corresponding vehicle permission above before granting device access."
+    },
+    "abort": {
+      "leapmore_unavailable": "LeapMore access is unavailable. Please retry after checking the integration."
     }
   },
   "selector": {
@@ -102,6 +149,16 @@
         "auto": "Auto (from car signals)",
         "bev": "BEV (hide fuel data)",
         "reev": "REEV (show fuel data)"
+      }
+    },
+    "leapmore_scopes": {
+      "options": {
+        "location": "Location and destinations",
+        "mileage": "Mileage, history and energy",
+        "media": "Vehicle pictures and model",
+        "control": "Remote control",
+        "bluetooth": "Bluetooth enrollment status only",
+        "bluetooth_key": "Bluetooth key authorization"
       }
     }
   }

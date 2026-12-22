@@ -43,7 +43,7 @@ CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 # CARD_VERSION 与各自 JS 文件头里的同名常量保持一致(改 JS 记得一起升, 好让浏览器拿到新文件)。
 CARD_VERSION = "1.6.21"           # leapmotor-map.js
 TRIPS_CARD_VERSION = "1.6.28"     # leapmotor-trips.js
-CONTROL_CARD_VERSION = "1.9.78"   # leapmotor-control.js
+CONTROL_CARD_VERSION = "1.9.79"   # leapmotor-control.js
 ENERGY_CARD_VERSION = "1.4.18"    # leapmotor-energy.js
 LASTWEEK_CARD_VERSION = "1.1.22"  # leapmotor-lastweek.js
 METRICS_CARD_VERSION = "1.0.9"    # leapmotor-metrics.js
@@ -103,6 +103,11 @@ async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 async def async_setup(hass: HomeAssistant, config: dict) -> bool:
     """注册自带的前端卡片(幂等: 重复 setup 不会重复注册静态路径/资源)。失败不影响集成本体。"""
     data = hass.data.setdefault(DOMAIN, {})
+    try:
+        from .app_ha import async_register as register_app
+        await register_app(hass)
+    except Exception as err:  # Existing HA entities must work even if enrollment storage is unavailable.
+        log.warning("LeapMore 接入暂不可用: %s", type(err).__name__)
     # 只读素材诊断与采集服务属于正式集成能力, 重复 setup 时由注册函数自行保持幂等。
     try:
         from .asset_services import async_register_asset_services
@@ -194,7 +199,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     archive = data.get(_SYNC_ARCHIVE_KEY)
     if archive is None:
         from .sync_archive import SyncArchive
-        archive = SyncArchive(hass.config.path(".storage", "leapmotor_sync_v1.sqlite"))
+        archive = SyncArchive(hass.config.path(".storage", "leapmotor_sync_v1.sqlite"), ha_compat=True)
         data[_SYNC_ARCHIVE_KEY] = archive
         try:
             await hass.async_add_executor_job(archive.run, "open")
@@ -386,7 +391,17 @@ def _register_ws_api(hass: HomeAssistant) -> None:
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
-    ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    coordinator = hass.data.get(DOMAIN, {}).get(entry.entry_id)
+    if coordinator is not None:
+        coordinator.app_unloading = True
+    try:
+        ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    except BaseException:
+        if coordinator is not None:
+            coordinator.app_unloading = False
+        raise
+    if not ok and coordinator is not None:
+        coordinator.app_unloading = False
     if ok:
         coordinator = hass.data.get(DOMAIN, {}).get(entry.entry_id)
         if coordinator is not None:

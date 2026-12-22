@@ -6,8 +6,10 @@
 from __future__ import annotations
 
 import logging
+import secrets
 from dataclasses import asdict
 from typing import Any
+from uuid import uuid4
 
 import voluptuous as vol
 
@@ -16,7 +18,8 @@ from homeassistant.helpers import selector
 from homeassistant.core import HomeAssistant
 from homeassistant.config_entries import ConfigFlowResult
 
-from .api import LeapmotorClient, Session, new_device_id
+from .api import (LeapmotorClient, Session, account_refresh_succeeded, car_exchange_succeeded,
+                  explicit_success, is_auth_error, is_rate_limited, new_device_id)
 from .account_runtime import (AUTH_FIELDS, AUTH_GENERATION_FIELD, account_key, context_key,
                               sync_new_auth)
 from .amap import CONF_AMAP_KEY, validate_key
@@ -59,9 +62,19 @@ from .const import (
 
 log = logging.getLogger(__name__)
 
-RISK_COOLDOWN = 1023      # 环境疑似高风险(冷却中)
 SMS_TOO_OFTEN = 36        # 验证码发送频繁
 SMS_CODE_EXPIRED = 100116  # 验证码已过期(超过 5 分钟)
+
+
+def _sms_error(response: Any) -> str | None:
+    if explicit_success(response, (200,)):
+        return None
+    if isinstance(response, dict):
+        if response.get("code") == SMS_TOO_OFTEN:
+            return "sms_too_often"
+        if response.get("_status") == 429 or is_rate_limited(response):
+            return "risk_cooldown"
+    return "sms_failed"
 
 
 class LeapmotorConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
@@ -114,21 +127,15 @@ class LeapmotorConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 try:
                     resp = await self.hass.async_add_executor_job(client.request_sms_code, phone)
                 except Exception as err:  # noqa: BLE001
-                    log.exception("发送验证码失败")
+                    log.warning("发送验证码失败: %s", type(err).__name__)
                     errors["base"] = "cannot_connect"
-                    resp = {"code": -1, "message": str(err)}
-                code = resp.get("code")
-                if code == 200:
-                    self._phone = phone
-                    self._session = asdict(sess)
-                    return await self.async_step_code()
-                if code == RISK_COOLDOWN:
-                    errors["base"] = "risk_cooldown"
-                elif code == SMS_TOO_OFTEN:
-                    errors["base"] = "sms_too_often"
-                elif not errors:
-                    errors["base"] = "sms_failed"
-                    log.warning("发送验证码返回: %s", str(resp)[:200])
+                else:
+                    error = _sms_error(resp)
+                    if error is None:
+                        self._phone = phone
+                        self._session = asdict(sess)
+                        return await self.async_step_code()
+                    errors["base"] = error
             elif accounts:
                 errors["base"] = "choose_account"
             else:
@@ -171,9 +178,11 @@ class LeapmotorConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             if coordinator is not None:
                 from .account_runtime import async_refresh_account
                 refreshed = await async_refresh_account(coordinator, force=True)
+                # Renewal installs a new client and session together.
+                sess, client = coordinator.session, coordinator.client
             else:
                 response = await self.hass.async_add_executor_job(client.refresh_account_token)
-                refreshed = response.get("code") in (0, 200) and bool(sess.token)
+                refreshed = account_refresh_succeeded(response, sess)
             if refreshed:
                 vehicles = await self.hass.async_add_executor_job(client.get_vehicle_list)
         except Exception as err:  # noqa: BLE001
@@ -307,29 +316,33 @@ class LeapmotorConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             client = LeapmotorClient(sess)
             try:
                 r = await self.hass.async_add_executor_job(client.login, self._phone, code)
-            except Exception:  # noqa: BLE001
-                log.exception("登录失败")
+            except Exception as err:  # noqa: BLE001
+                log.warning("登录失败: %s", type(err).__name__)
                 errors["base"] = "cannot_connect"
                 r = {}
             if not errors:
-                if r.get("code") != 200 or not sess.token:
-                    if r.get("code") == SMS_CODE_EXPIRED:
+                if not explicit_success(r, (200,)) or not sess.token or not sess.account_id:
+                    if isinstance(r, dict) and r.get("code") == SMS_CODE_EXPIRED:
                         # 服务端明确说已过期: 直接进重发菜单, 不让用户重填一遍。
                         log.info("验证码已过期, 进入重新发送菜单")
                         return await self.async_step_code_resend()
-                    errors["base"] = ("risk_cooldown" if r.get("code") == RISK_COOLDOWN
-                                      else "invalid_auth")
-                    log.warning("登录返回: %s", str(r)[:200])
+                    limited = is_rate_limited(r) or isinstance(r, dict) and r.get("_status") == 429
+                    errors["base"] = "risk_cooldown" if limited else "invalid_auth"
                 else:
                     try:
                         r2 = await self.hass.async_add_executor_job(client.car_login)
-                    except Exception:  # noqa: BLE001
-                        log.exception("车端交换失败")
+                    except Exception as err:  # noqa: BLE001
+                        log.warning("车端交换失败: %s", type(err).__name__)
                         errors["base"] = "cannot_connect"
                         r2 = {}
-                    if not errors and not (sess.car_token and sess.sign_param):
-                        errors["base"] = "car_login_failed"
-                        log.warning("车端交换返回: %s", str(r2)[:200])
+                    if not errors and not car_exchange_succeeded(r2, sess):
+                        status = r2.get("_status") if isinstance(r2, dict) else None
+                        if is_rate_limited(r2) or status == 429:
+                            errors["base"] = "risk_cooldown"
+                        elif is_auth_error(r2) or status == 401:
+                            errors["base"] = "invalid_auth"
+                        else:
+                            errors["base"] = "car_login_failed"
             if not errors:
                 sess.seal_key()
                 try:
@@ -393,19 +406,14 @@ class LeapmotorConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         client = LeapmotorClient(sess)
         try:
             resp = await self.hass.async_add_executor_job(client.request_sms_code, self._phone)
-        except Exception:  # noqa: BLE001
-            log.exception("重新发送验证码失败")
+        except Exception as err:  # noqa: BLE001
+            log.warning("重新发送验证码失败: %s", type(err).__name__)
             return self._code_form({"base": "cannot_connect"})
-        status = resp.get("code")
-        if status == 200:
+        error = _sms_error(resp)
+        if error is None:
             log.info("已重新发送验证码")
             return self._code_form(step_id="code_resent")
-        log.warning("重新发送验证码返回: %s", str(resp)[:200])
-        if status == RISK_COOLDOWN:
-            return self._code_form({"base": "risk_cooldown"})
-        if status == SMS_TOO_OFTEN:
-            return self._code_form({"base": "sms_too_often"})
-        return self._code_form({"base": "sms_failed"})
+        return self._code_form({"base": error})
 
     async def async_step_code_resent(self,
                                      user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
@@ -432,12 +440,11 @@ class LeapmotorConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         try:
             client = LeapmotorClient(sess)
             resp = await self.hass.async_add_executor_job(client.request_sms_code, self._phone)
-            if resp.get("code") == 200:
+            err = _sms_error(resp)
+            if err is None:
                 return await self.async_step_code()
-            log.warning("重新认证发送验证码返回: %s", str(resp)[:200])
-            err = "risk_cooldown" if resp.get("code") == RISK_COOLDOWN else "sms_failed"
-        except Exception:  # noqa: BLE001
-            log.exception("重新认证发送验证码失败")
+        except Exception as failure:  # noqa: BLE001
+            log.warning("重新认证发送验证码失败: %s", type(failure).__name__)
             err = "cannot_connect"
         return self.async_show_form(
             step_id="user",
@@ -487,7 +494,21 @@ class LeapmotorOptionsFlow(_OptionsFlowBase):
             return ""
 
     async def async_step_init(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        from .app_ha import (DEVICE_FIELDS, ENABLED, EXTRA, MANAGER, PAIR, PAIR_HISTORY_LOCATION,
+                             PAIR_HISTORY_ONLY, PAIR_LAN, REF, REVOKE, SCOPES_KEY, DeviceEdit, current_lan_admin)
+        from .app_lan import new_invitation
+        from .app_models import AppError, valid_bluetooth_key_scopes
+
         errors = {}
+        submitted = dict(user_input or {})
+        manager = self.hass.data.get(MANAGER)
+        opts = self._entry.options
+        choices = ["location", "mileage", "media", "control", "bluetooth", "bluetooth_key"]
+        first_setup = not opts.get(ENABLED) and not opts.get(REF)
+        defaults = list(opts.get(SCOPES_KEY, []))
+        # Older releases saved the former defaults even when access was never enabled.
+        if first_setup and defaults in ([], ["control"]):
+            defaults = list(choices)
         if user_input is not None:
             try:
                 user_input = {**user_input, CONF_AMAP_KEY: validate_key(user_input.get(CONF_AMAP_KEY))}
@@ -495,13 +516,107 @@ class LeapmotorOptionsFlow(_OptionsFlowBase):
                 errors[CONF_AMAP_KEY] = "invalid_amap_key"
                 user_input = None
         if user_input is not None:
-            result = self.async_create_entry(title="", data=user_input)
-            if _OptionsFlowBase is config_entries.OptionsFlow:
-                # 老版本 HA: 没有自动重载的基类, 这里补一次。
-                # (选项本身每轮都被热读, 重载只是让实体/卡片立刻换到新设置。)
-                self.hass.config_entries.async_schedule_reload(self._entry.entry_id)
-            return result
-        opts = self._entry.options
+            self._extra = user_input.pop(EXTRA, [])
+            self._revoke = user_input.pop(REVOKE, [])
+            self._device_edit = None
+            before = getattr(self, "_editable_devices", {})
+            edits = {}
+            for scope, field_name in DEVICE_FIELDS.items():
+                selected = user_input.pop(field_name, None)
+                if selected is None or not user_input.get(ENABLED):
+                    continue
+                previous = {key for key, row in before.items() if scope in row[1]}
+                if (not isinstance(selected, list) or not all(isinstance(v, str) for v in selected)
+                        or not set(selected) <= before.keys()):
+                    return self.async_abort(reason="leapmore_unavailable")
+                if set(selected) != previous:
+                    edits[scope] = frozenset(selected)
+                    if set(selected) - previous and scope not in user_input.get(SCOPES_KEY, []):
+                        if scope in opts.get(SCOPES_KEY, []):
+                            errors[field_name] = "leapmore_scope_disabled"
+                        else:
+                            user_input[SCOPES_KEY] = [*user_input.get(SCOPES_KEY, []), scope]
+            if edits:
+                try:
+                    self._device_edit = DeviceEdit(await current_lan_admin(self.hass), before, edits)
+                except Exception:
+                    errors["base"] = "leapmore_lan_admin"
+            self._history_location = user_input.pop(PAIR_HISTORY_LOCATION, False) is True
+            self._history_only = user_input.pop(PAIR_HISTORY_ONLY, False) or self._history_location
+            self._lan_pair = user_input.pop(PAIR_LAN, False) is True
+            self._lan_admin = None
+            self._preview_grants = None
+            pair = user_input.pop(PAIR, False) or self._history_only or self._lan_pair
+            self._draft = user_input
+            if "bluetooth_key" in defaults and not valid_bluetooth_key_scopes(user_input.get(SCOPES_KEY, [])):
+                # Unchecking either prerequisite must work in one save, including on first setup.
+                user_input[SCOPES_KEY] = [s for s in user_input[SCOPES_KEY] if s != "bluetooth_key"]
+            if opts.get(REF) or user_input.get(ENABLED):
+                self._draft[REF] = opts.get(REF) or str(uuid4())
+            if (user_input.get(ENABLED) or self._revoke or pair) and not manager:
+                errors["base"] = "leapmore_unavailable"
+            elif pair and not user_input.get(ENABLED):
+                errors[ENABLED] = "leapmore_disabled"
+            elif self._history_location and "location" not in user_input.get(SCOPES_KEY, []):
+                errors[PAIR_HISTORY_LOCATION] = "leapmore_scope_disabled"
+            elif user_input.get(ENABLED) and not valid_bluetooth_key_scopes(user_input.get(SCOPES_KEY, [])):
+                errors[SCOPES_KEY] = "leapmore_bluetooth_key_requirements"
+            elif pair and not errors:
+                try:
+                    self._preview_grants = manager.pairing_grants(
+                        self._entry, self._draft, self._extra, history_only=self._history_only,
+                        history_location=self._history_location)
+                except AppError as exc:
+                    if exc.code == "mileage_required":
+                        field = EXTRA if "mileage" in self._draft.get(SCOPES_KEY, []) else SCOPES_KEY
+                        errors[field] = "leapmore_mileage_required"
+                    elif exc.code == "bluetooth_key_requirements":
+                        errors[EXTRA] = "leapmore_bluetooth_key_requirements"
+                    else:
+                        errors["base"] = "leapmore_unavailable"
+                else:
+                    if self._lan_pair:
+                        try:
+                            self._lan_admin = await current_lan_admin(self.hass)
+                        except Exception:
+                            errors[PAIR_LAN] = "leapmore_lan_admin"
+                    if not errors:
+                        self._code = new_invitation() if self._lan_pair else secrets.token_hex(6).upper()
+                        return await self.async_step_leapmore_pair()
+            elif not errors:
+                return await self._save_options()
+
+        def select_many(options):
+            return selector.SelectSelector(selector.SelectSelectorConfig(
+                options=[{"value": key, "label": value} for key, value in options.items()],
+                multiple=True, mode=selector.SelectSelectorMode.DROPDOWN))
+
+        other_cars = {entry.entry_id: entry.title for entry in self.hass.config_entries.async_entries(DOMAIN)
+                      if entry.entry_id != self._entry.entry_id and entry.options.get(ENABLED)}
+        devices = manager.devices(self._entry.entry_id) if manager else {}
+        self._editable_devices = manager.editable_devices(self._entry) if manager else {}
+        app_fields = {
+            vol.Optional(ENABLED, default=submitted.get(ENABLED, opts.get(ENABLED, False))): selector.BooleanSelector(),
+            vol.Optional(SCOPES_KEY, default=submitted.get(SCOPES_KEY, defaults)): selector.SelectSelector(
+                selector.SelectSelectorConfig(options=choices,
+                                              translation_key="leapmore_scopes", multiple=True,
+                                              mode=selector.SelectSelectorMode.DROPDOWN)),
+            vol.Optional(PAIR, default=submitted.get(PAIR, False)): selector.BooleanSelector(),
+            vol.Optional(PAIR_LAN, default=submitted.get(PAIR_LAN, False)): selector.BooleanSelector(),
+            vol.Optional(PAIR_HISTORY_ONLY, default=submitted.get(PAIR_HISTORY_ONLY, False)): selector.BooleanSelector(),
+            vol.Optional(PAIR_HISTORY_LOCATION, default=submitted.get(PAIR_HISTORY_LOCATION, False)): selector.BooleanSelector(),
+        }
+        if other_cars:
+            app_fields[vol.Optional(EXTRA, default=[key for key in submitted.get(EXTRA, []) if key in other_cars])] = (
+                select_many(other_cars))
+        if self._editable_devices:
+            labels = {key: f"{row[0]} · {key[-6:]}" for key, row in self._editable_devices.items()}
+            for scope, field_name in DEVICE_FIELDS.items():
+                selected = [key for key, row in self._editable_devices.items() if scope in row[1]]
+                app_fields[vol.Optional(field_name, default=selected)] = select_many(labels)
+        if devices:
+            app_fields[vol.Optional(REVOKE, default=[])] = select_many(
+                {key: f"{label} · {key[-6:]}" for key, label in devices.items()})
         return self.async_show_form(
             step_id="init",
             errors=errors,
@@ -616,5 +731,49 @@ class LeapmotorOptionsFlow(_OptionsFlowBase):
                 # 自定义外观图: 填了就不用 3D(卡片直接显示这张图), 留空 = 用 3D 车模
                 vol.Optional(CONF_CAR3D_IMAGE,
                              default=opts.get(CONF_CAR3D_IMAGE, "")): str,
+                **app_fields,
             }),
         )
+
+    async def async_step_leapmore_pair(self, user_input=None) -> ConfigFlowResult:
+        if user_input is not None:
+            code, self._code = self._code, ""
+            return await self._save_options(code=code)
+        if self._lan_pair:
+            step = "leapmore_lan_history_pair" if self._history_only else "leapmore_lan_pair"
+        else:
+            step = "leapmore_history_pair" if self._history_only else "leapmore_pair"
+        placeholders = {"code": self._code, "count": str(1 + len(self._extra))}
+        placeholders["location_count"] = str(sum("location" in grant["scopes"]
+                                                  for grant in self._preview_grants.values()))
+        if not self._history_only:
+            placeholders["media_count"] = str(sum("media" in grant["scopes"]
+                                                   for grant in self._preview_grants.values()))
+            placeholders["control_count"] = str(sum("control" in grant["scopes"]
+                                                    for grant in self._preview_grants.values()))
+            placeholders["key_count"] = str(sum("bluetooth_key" in grant["scopes"]
+                                                for grant in self._preview_grants.values()))
+        return self.async_show_form(
+            step_id=step, data_schema=vol.Schema({}), description_placeholders=placeholders)
+
+    async_step_leapmore_history_pair = async_step_leapmore_pair
+    async_step_leapmore_lan_pair = async_step_leapmore_pair
+    async_step_leapmore_lan_history_pair = async_step_leapmore_pair
+
+    async def _save_options(self, *, code="") -> ConfigFlowResult:
+        from .app_ha import MANAGER
+        manager = self.hass.data.get(MANAGER)
+        if code and not manager:
+            return self.async_abort(reason="leapmore_unavailable")
+        if manager:
+            try:
+                await manager.configure(self._entry, self._draft, code=code, extra=self._extra,
+                                        revoke=self._revoke, history_only=self._history_only,
+                                        device_edit=self._device_edit, history_location=self._history_location,
+                                        lan_admin=self._lan_admin, preview_grants=self._preview_grants)
+            except Exception:
+                return self.async_abort(reason="leapmore_unavailable")
+        result = self.async_create_entry(title="", data=self._draft)
+        if _OptionsFlowBase is config_entries.OptionsFlow:
+            self.hass.config_entries.async_schedule_reload(self._entry.entry_id)
+        return result

@@ -19,6 +19,8 @@ from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .api import (
+    account_refresh_succeeded,
+    car_exchange_succeeded,
     CarState,
     EP_VEHICLE_LIST,
     choose_poll_seconds,
@@ -36,6 +38,7 @@ from .api import (
     StateOverrides,
     Vehicle,
 )
+from .app_models import ArchiveSampleClock, VehicleViews, VIEW_SECONDS
 from .const import (
 
     CHARGE_LIMIT_HOLD_SECONDS,    CONF_BATTERY_KWH,
@@ -136,6 +139,14 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._car_picture_refresh_at = 0.0
         self._car_picture_lock = asyncio.Lock()
         self.state: CarState | None = None      # 最近一帧车况(见 api.CarState)
+        self.app_received_at: int | None = None
+        self._app_pending_frame: asyncio.Event | None = None
+        self._app_quick_task: asyncio.Task | None = None
+        self.app_sample_clock = ArchiveSampleClock()
+        self.app_views = VehicleViews(self._app_view_changed)
+        entry.async_on_unload(self._close_app_views)
+        self.app_lock = asyncio.Lock()
+        self.app_unloading = False
         self.sync_archive = None
         self.sync_vehicle_id = ""
         self.last_result: str = ""
@@ -208,6 +219,30 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # to register this VIN-bound coordinator in the shared account context.
         from .account_runtime import attach
         attach(self)
+
+    @property
+    def app_recording_enabled(self) -> bool | None:
+        disabled = getattr(self.entry, "pref_disable_polling", None)
+        if self.app_unloading or disabled is True or self.update_interval is None:
+            return False
+        return True if disabled is False else None
+
+    @property
+    def app_collecting(self) -> bool | None:
+        """Observe HA's existing timer without scheduling or changing a poll."""
+        enabled = self.app_recording_enabled
+        if enabled is False or not self.last_update_success:
+            return False
+        if not enabled or not self.app_sample_clock.last_sample_at:
+            return None
+        # HA clears this callback while a refresh runs. A missing timer or a
+        # version with a different scheduler cannot prove background activity.
+        if not callable(getattr(self, "_unsub_refresh", None)):
+            return None
+        age = int(time.time() * 1000) - self.app_sample_clock.last_sample_at
+        if 0 <= age <= max(300, 3 * self.update_interval.total_seconds()) * 1000:
+            return True
+        return None
 
     def _apply_options(self) -> None:
         # 行程记录: 电池可用容量会影响耗电/能耗的折算, 选项一改就跟着改。
@@ -312,7 +347,36 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._car_picture_refresh_at = 0.0
 
     # ── 数据刷新 ──
+    @property
+    def app_frame_in_flight(self) -> bool:
+        pending = self._app_pending_frame
+        return pending is not None and not pending.is_set()
+
+    async def async_app_refresh(self) -> None:
+        """Join a scheduled read or use the regular coordinator without slow extras."""
+        pending = self._app_pending_frame
+        if pending is not None and not pending.is_set():
+            await pending.wait()
+            return
+        self._app_quick_task = asyncio.current_task()
+        try:
+            await self.async_refresh()
+        finally:
+            self._app_quick_task = None
+
     async def _async_update_data(self) -> dict[str, Any]:
+        # A phone can ask for a frame while HA is already fetching it. Release
+        # readers as soon as the VIN-checked frame is published, including
+        # failure/cancellation paths so a phone cannot be left hanging.
+        pending = self._app_pending_frame = asyncio.Event()
+        try:
+            return await self._collect_update()
+        finally:
+            pending.set()
+            if self._app_pending_frame is pending:
+                self._app_pending_frame = None
+
+    async def _collect_update(self) -> dict[str, Any]:
         """一轮轮询。分三种结局:
 
         * 正常 → 返回新数据
@@ -568,8 +632,11 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     try:
                         from .account_runtime import async_renew
                         await async_renew(self, force=True, observed_revision=request_revision)
+                    except (ConfigEntryAuthFailed, UpdateFailed):
+                        # Do not probe a different route or retry a rejected session.
+                        raise
                     except Exception as err:  # noqa: BLE001
-                        log.warning("重试前换 token 异常: %s", err)
+                        log.warning("重试前换 token 异常: %s", type(err).__name__)
                 else:
                     log.warning("车况拉取为空(%s), 原样重试一次(不换 token)", why)
         # 保留原来的两次读取和签名续期；只有从未正常读过的 T03 才尝试国内区域路由。
@@ -607,6 +674,7 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             state = None
             why = "响应 VIN 与绑定车辆不符"
         if state is not None and state.raw:
+            received_at = int(time.time() * 1000)
             # Archive the native allowlisted payload before business normalization/recording.
             # Archive errors are fail-open: regular HA state and controls continue normally.
             if sync_archive is not None and sync_archive.ready:
@@ -619,7 +687,7 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         sync_archive.run, "ingest", getattr(self,"sync_vehicle_id",""),
                         getattr(state, "raw_layout", "signal_map"),
                         getattr(state, "native_raw", state.raw), timestamps,
-                        int(time.time() * 1000), getattr(state, "coordinate_system", "unknown"),
+                        received_at, getattr(state, "coordinate_system", "unknown"),
                         int(self.update_interval.total_seconds()) if self.update_interval else None)
                 except Exception as err:  # noqa: BLE001
                     if isinstance(err, ValueError) and str(err) == "vehicle_conflict":
@@ -632,8 +700,17 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         sync_archive.ready = False
                         log.warning("原始同步档案写入失败(不影响车况): %s", type(err).__name__)
             self.state = state
+            self.app_received_at = received_at
+            if self._sync_last_observation_id and (clock := getattr(self, "app_sample_clock", None)):
+                try:
+                    clock.observe(state, received_at)
+                except (AttributeError, TypeError, ValueError, OverflowError):
+                    # Optional phone metadata must never break HA's state or recorders.
+                    pass
             self.car_state_problem = ""
             self._note_reev()
+            if pending := getattr(self, "_app_pending_frame", None):
+                pending.set()
             if getattr(self, "fuel_days", None) is not None:
                 try:
                     self.fuel_days.process(state, reev=self.reev, now=now)
@@ -683,7 +760,11 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         #    (轻量首轮刷新期间一律跳过 —— 见 light_first_refresh 的说明)
         driving = bool(self.state and (
             self.state.vehicle_state == "driving" or (self.state.get("speed") or 0) > 0))
-        if not self.light_first_refresh and not compatibility_limited:
+        # Phone-initiated reads still run archive, trip and charging processing.
+        # Leave photos/energy/config due for HA's next periodic update.
+        quick_task = getattr(self, "_app_quick_task", None)
+        quick = quick_task is not None and quick_task is asyncio.current_task()
+        if not quick and not self.light_first_refresh and not compatibility_limited:
             # 重数据(里程/能耗/配置)有**自己的节奏**(`HEAVY_REFRESH_SECONDS`), 与轮询档位无关:
             # 短停快档/出发提速时轮询会到 6 秒, 但这些数据在 10 分钟内几乎不变 ——
             # 跟着高频拉纯属浪费(它们还会顺带触发 HA 的写库与前端刷新)。
@@ -955,6 +1036,22 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "photo_pending": self._photo_pending,
         }
 
+    def _close_app_views(self) -> None:
+        self.app_views.close()
+
+    def _app_view_changed(self) -> None:
+        """Adjust HA's existing timer only on first entry or last exit."""
+        if self.app_recording_enabled is False:
+            return
+        before = self.update_interval
+        self._adapt_poll_interval()
+        # The interval setter affects future polls. Re-arm only a live timer,
+        # never an in-progress refresh, disabled polling or an unloaded entry.
+        schedule = getattr(self, "_schedule_refresh", None)
+        if (before != self.update_interval and callable(schedule)
+                and callable(getattr(self, "_unsub_refresh", None))):
+            schedule()
+
     def _adapt_poll_interval(self) -> None:
         """轮询档位: 行驶 6s / 出发提速 6s / 短停快档 6s / 限流退避 / 停车(可调, 默认 60s)。
 
@@ -996,10 +1093,13 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         target = choose_poll_seconds(parked=parked, trip=trip, driving=driving,
                                      launch_boost=boost_active, short_stop=short_stop,
                                      rate_limited=rate_limited)
+        viewing = bool(getattr(self, "app_views", None) and self.app_views.active)
+        if viewing and not rate_limited:
+            target = min(target, VIEW_SECONDS)
         want = timedelta_seconds(target)
         if self.update_interval != want:
             self.update_interval = want
-            why = ("限流退避" if rate_limited else "行驶中" if driving
+            why = ("限流退避" if rate_limited else "手机查看车辆" if viewing else "行驶中" if driving
                    else "出发提速" if boost_active else "短停快档" if short_stop
                    else "停车/充电")
             log.debug("轮询间隔 -> %s 秒(%s)", target, why)
@@ -1221,13 +1321,16 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._last_renew = time.time()
         log.info("车端 token 即将过期, 自动重新交换(不需要短信)")
         r = self.client.car_login()
-        if not self.session.car_token or not self.session.sign_param:
-            if is_auth_error(r):
+        if not car_exchange_succeeded(r, self.session):
+            status = r.get("_status") if isinstance(r, dict) else None
+            if is_auth_error(r) or status == 401:
                 raise ConfigEntryAuthFailed(
                     "账号会话已过期, 需要重新登录(发送短信验证码即可)")
-            raise UpdateFailed(f"车端 token 续期失败: {str(r)[:120]}")
-        if self.session.hkdf_key_hex:
-            self.state = None          # 换了密钥, 旧车况作废
+            if is_rate_limited(r) or status == 429:
+                raise UpdateFailed("车端会话续期被限流，请稍后再试")
+            code = r.get("code") if isinstance(r, dict) else None
+            raise UpdateFailed(f"车端会话续期失败 (code={code if type(code) is int else 'unknown'})")
+        self.state = None          # 换了密钥, 旧车况作废
         log.info("车端 token 已续期")
         return True
 
@@ -1247,14 +1350,16 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         try:
             r = self.client.refresh_account_token()
         except Exception as err:  # noqa: BLE001 — 续期失败不影响主流程
-            log.warning("账号 token 免短信续期异常(忽略): %s", err)
+            log.warning("账号 token 免短信续期异常(忽略): %s", type(err).__name__)
             return False
-        if r.get("code") in (0, 200):
+        if account_refresh_succeeded(r, self.session):
             log.info("账号 token 已免短信续期, 剩余 %s 秒",
                      (r.get("data") or {}).get("tokenExpired"))
             return True
-        log.info("账号 token 续期未成功(code=%s msg=%s), 继续走交换",
-                 r.get("code"), r.get("msg") or r.get("message"))
+        if is_rate_limited(r) or isinstance(r, dict) and r.get("_status") == 429:
+            raise UpdateFailed("账号续期被限流，请稍后再试")
+        code = r.get("code") if isinstance(r, dict) else None
+        log.info("账号 token 续期未成功(code=%s), 继续走交换", code if type(code) is int else "unknown")
         return False
 
     @property
@@ -1624,7 +1729,32 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         return bool(self.entry.data.get("reev", False))
 
     # ── 指令 ──
+    async def async_app_vehicles(self) -> list[Vehicle]:
+        """Read fresh grants without changing the HA entity capability cache."""
+        from .account_runtime import async_refresh_account, async_renew
+        from .api import _extract_vehicles
+        from .app_models import check_vehicle_list_transport, cloud_data
+
+        await async_renew(self)
+        revision = self._auth_revision
+        response = await self.hass.async_add_executor_job(self.client.global_call, EP_VEHICLE_LIST)
+        if is_auth_error(response):
+            if await async_refresh_account(self, force=True, observed_revision=revision):
+                response = await self.hass.async_add_executor_job(self.client.global_call, EP_VEHICLE_LIST)
+        elif is_signature_error(response):
+            if await async_renew(self, force=True, observed_revision=revision):
+                response = await self.hass.async_add_executor_job(self.client.global_call, EP_VEHICLE_LIST)
+        if is_rate_limited(response):
+            self._enter_rate_limit("LeapMore 车辆权限读取限流")
+        check_vehicle_list_transport(response)
+        cloud_data(response, self.vin)
+        return _extract_vehicles(response, unique=False)
+
     async def async_call(self, method: str, **kwargs) -> dict:
+        async with self.app_lock:
+            return await self._async_call_serialized(method, **kwargs)
+
+    async def _async_call_serialized(self, method: str, **kwargs) -> dict:
         if method != "set_charge_plan":
             return await self._execute_command(method, **kwargs)
         async with self._charge_plan_lock:
@@ -1662,8 +1792,11 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 from .account_runtime import async_renew
                 renewed = await async_renew(
                     self, force=True, observed_revision=request_revision)
+            except (ConfigEntryAuthFailed, UpdateFailed):
+                self._remember(resp, method)
+                raise
             except Exception as err:  # noqa: BLE001
-                log.warning("重试前换 token 异常: %s", err)
+                log.warning("重试前换 token 异常: %s", type(err).__name__)
             if not renewed:
                 # 没换成新 token, 重试也只会被同样拒收 —— 如实报失败
                 log.warning("车端 token 未能更换, 不再重试")
@@ -1671,6 +1804,8 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self._raise_unless_accepted(method, resp)
                 return resp
             try:
+                # async_renew publishes a replacement client. Discard the old bound method.
+                fn = getattr(self.client, method)
                 resp = await self.hass.async_add_executor_job(
                     functools.partial(fn, **kwargs))
             except Exception as err:  # noqa: BLE001

@@ -36,6 +36,14 @@ def test_collect_service_is_readonly_and_throttled():
     assert "RISK_KEYWORDS" in src and "THROTTLE_S" in src
 
 
+def test_collect_service_keeps_all_downloads_on_limited_readers():
+    tree = ast.parse((PKG / "asset_services.py").read_text(encoding="utf-8"))
+    calls = [node.func.attr for node in ast.walk(tree)
+             if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)]
+    assert "fetch_asset_zip" in calls and "read_asset" in calls
+    assert "read" not in calls
+
+
 def test_services_are_declared_and_registered():
     """HA 服务声明与代码注册的服务名保持一致。"""
     import yaml

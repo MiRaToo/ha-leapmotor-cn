@@ -1,0 +1,452 @@
+"""Device grants, poll scheduling and lifetime management for the standalone service."""
+from __future__ import annotations
+
+import asyncio
+from contextlib import contextmanager, suppress
+from dataclasses import dataclass
+from functools import partial
+import time
+from uuid import uuid4
+
+from .account import Account
+from .backup import snapshot, storage_health
+from .collector import Collector
+from .leap.app_journal import Journal
+from .leap.app_phone_cloud import CloudPhoneProvider
+from .leap.app_models import AppError, Binding, COMMANDS, SCOPES, fields, now_ms, project_vehicle, require, uuid
+from .leap.app_service import AppService
+from .storage import (EDITABLE_SCOPES, Config, Database, ProcessLock, ProtectedArchive, Records,
+                      check_installation, open_database, pairing_scopes)
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _AccessVehicle:
+    """Only a local identity for devices/access, never a live vehicle client."""
+    vin: str
+
+
+class Runtime:
+    def __init__(self, config: Config):
+        self.config = config
+        self.lock = ProcessLock(config.directory)
+        try:
+            check_installation(config)
+            self.db = Database(config)
+            self.account = Account(self.db)
+            self.records = Records(self.db)
+            self.archive = ProtectedArchive(config.directory / "archive.sqlite", config.key)
+            path = config.directory / "commands.sqlite"
+            journal = Journal(path, connect=partial(open_database, key=config.key))
+            self.service = AppService(self.db.instance, path, self.resolve, journal=journal,
+                                      phone_provider=CloudPhoneProvider(), resolve_access=self.resolve_access)
+        except BaseException:
+            self.lock.close()
+            raise
+        self.vehicles = {}
+        self._settings = self.db.read("vehicles", {})
+        self._poll_task = None
+        self._vehicle_jobs: dict[str, asyncio.Task] = {}
+        self._grants_task = None
+        self._latest = None
+        self._wake = asyncio.Event()
+        self._stopping = False
+        self._maintenance = False
+        self._busy = 0
+        self._idle = asyncio.Event()
+        self._idle.set()
+        self._admin = asyncio.Lock()
+        self._next_list = 0.0
+        self.problem = ""
+
+    @contextmanager
+    def activity(self):
+        require(not self._maintenance and not self._stopping, "unavailable")
+        self._busy += 1
+        self._idle.clear()
+        try:
+            yield
+        finally:
+            self._busy -= 1
+            if self._busy == 0:
+                self._idle.set()
+
+    async def export(self, output):
+        require(not self._maintenance and not self._stopping, "unavailable")
+        self._maintenance = True
+        try:
+            # Block new mutations while completing any already submitted command.
+            async with asyncio.timeout(30):
+                await self._idle.wait()
+                await self._drain_vehicle_jobs()
+                if self.service._inflight:
+                    await asyncio.gather(*(asyncio.shield(task) for task in list(self.service._inflight.values())),
+                                         return_exceptions=True)
+                if self._grants_task:
+                    await asyncio.gather(asyncio.shield(self._grants_task), return_exceptions=True)
+            await self._checkpoint()
+            await asyncio.to_thread(snapshot, self.config, output)
+            self.db.write({"last_backup_at": now_ms()})
+        finally:
+            self._maintenance = False
+            self._wake.set()
+
+    async def _limit_grants(self, items):
+        # Only a successfully read list can revoke a vehicle. Transport errors never erase data.
+        # Publish it before any await so an older poll cannot reuse a grant after revocation.
+        # A malformed identity is not evidence that a vehicle was unshared.
+        for car in items:
+            if self._settings.get(car.vin, {}).get("car_id"):
+                require(car.car_id, "unavailable")
+        self._latest = items
+        by_vin = {car.vin: car for car in items}
+        changed = False
+        for vin, options in self._settings.items():
+            car = by_vin.get(vin)
+            valid = car and (not options["car_id"] or options["car_id"] == car.car_id) and options["source"] == car.source
+            collector = self.vehicles.get(options["ref"])
+            if collector and collector.publish_grants(car if valid else None):
+                changed = True
+            if valid:
+                continue
+            if not options.get("removed"):
+                self.db.forget_vehicle(options["ref"])
+                options.update(removed=True, record=False)
+                changed = True
+        if changed:
+            self.db.write({"vehicles": self._settings})
+        for collector in tuple(self.vehicles.values()):
+            # A refresh already inside the poll lock drains its own pending pause.
+            if collector._pending_pause and not collector._poll.locked():
+                async with collector._poll:
+                    await collector.finish_pending_pause()
+        return self._latest
+
+    async def _fetch_grants(self, rejected=None):
+        items = await self.account.vehicles(rejected)
+        return await self._limit_grants(items)
+
+    async def current_grants(self, rejected=None):
+        if rejected is not None:
+            return await self._fetch_grants(rejected)
+        if not self._grants_task or self._grants_task.done():
+            self._grants_task = asyncio.create_task(self._fetch_grants())
+        await asyncio.shield(self._grants_task)
+        return self._latest
+
+    async def start(self, *, polling=True):
+        await asyncio.to_thread(self.archive.run, "open")
+        if not self.db.read("archive_dataset"):
+            info = await asyncio.to_thread(self.archive.run, "info")
+            self.db.write({"archive_dataset": info["dataset_id"]})
+        if self.account.client:
+            try:
+                await self.update_vehicles(await self.current_grants())
+            except Exception as error:
+                self.problem = error.code if isinstance(error, AppError) else "unavailable"
+                self._next_list = time.monotonic() + 90
+        if polling:
+            self._poll_task = asyncio.create_task(self._poll_loop(), name="leapmore-recorder")
+
+    async def update_vehicles(self, items):
+        if items is not self._latest:
+            items = await self._limit_grants(items)
+        self._next_list = time.monotonic() + 3600
+        available = {}
+        for vehicle in items:
+            options = self._settings.get(vehicle.vin)
+            if not options:
+                options = self._settings[vehicle.vin] = {
+                    "ref": uuid4().hex, "record": self.config.simulation, "capacity": 67.0,
+                    "car_id": vehicle.car_id, "source": vehicle.source,
+                }
+                self.db.write({"vehicles": self._settings})
+            if ((options["car_id"] and options["car_id"] != vehicle.car_id)
+                    or options["source"] != vehicle.source):
+                continue
+            if options.pop("removed", None):
+                self.db.write({"vehicles": self._settings})
+            ref = options["ref"]
+            collector = self.vehicles.get(ref)
+            if not collector:
+                collector = Collector(self, vehicle, ref, options)
+                await collector.start()
+            latest = next((car for car in self._latest if car.vin == collector.vin), None)
+            if options.get("removed") or not latest:
+                continue
+            if collector.publish_grants(latest):
+                self.db.write({"vehicles": self._settings})
+                async with collector._poll:
+                    await collector.finish_pending_pause()
+            available[ref] = collector
+        for removed_ref, collector in self.vehicles.items():
+            if removed_ref not in available:
+                async with collector._poll:
+                    await collector.pause("vehicle_unavailable")
+        self.vehicles = available
+        self.problem = "" if available else "vehicle_unavailable"
+        self._wake.set()
+
+    async def resolve(self, token):
+        result = self.db.resolve(token, self.vehicles)
+        # An existing phone is still authorized while startup waits for the network.
+        if not result and not self.vehicles and self.problem in (
+                "unavailable", "upstream_unavailable", "rate_limited", "upstream_auth", "forbidden", "vehicle_unavailable"):
+            raise AppError(self.problem)
+        return result
+
+    async def resolve_access(self, token):
+        # A successful pairing and the admin switch outlive a failed startup lookup.
+        # Never expose these identities to resolve(), even while collectors are offline.
+        identities = {}
+        for vin, options in self._settings.items():
+            if not options.get("removed"):
+                ref = options["ref"]
+                require(ref not in identities, "vehicle_unavailable")
+                identities[ref] = _AccessVehicle(vin)
+        return self.db.resolve(token, identities)
+
+    @property
+    def can_poll(self):
+        return bool(not self._maintenance and not self._stopping and self.account.client
+                    and not self.account.blocked and not self.db.read("reauth"))
+
+    def _schedule_vehicle(self, car, *, repair=False):
+        """One scheduled operation per VIN. A slow sibling must not own the loop."""
+        if self._maintenance or self._stopping or car.ref in self._vehicle_jobs:
+            return
+
+        async def run():
+            if self._maintenance or self._stopping or self.vehicles.get(car.ref) is not car:
+                return
+            if repair:
+                await car.retry_paused_write()
+            else:
+                await car.async_refresh(scheduled=True)
+
+        def finished(task):
+            self._vehicle_jobs.pop(car.ref, None)
+            if not task.cancelled() and task.exception() is not None:
+                # A collector normally sets its own retry delay. Unexpected
+                # errors outside the fetch must not cause a tight wake loop.
+                now = time.monotonic()
+                if repair and car._retry_write_at <= now:
+                    car._retry_write_at = now + 60
+                elif not repair and car._next <= now:
+                    car._next = now + car.interval()
+            self._wake.set()
+
+        task = asyncio.create_task(run(), name="leapmore-vehicle")
+        self._vehicle_jobs[car.ref] = task
+        task.add_done_callback(finished)
+
+    async def _drain_vehicle_jobs(self):
+        # A timed-out backup must not cancel an in-progress recorder transaction.
+        if self._vehicle_jobs:
+            await asyncio.gather(*(asyncio.shield(t) for t in self._vehicle_jobs.values()), return_exceptions=True)
+
+    async def _poll_loop(self):
+        while not self._stopping:
+            self._wake.clear()
+            try:
+                if not self._maintenance:
+                    for c in self.vehicles.values():
+                        if c.interrupted and not c.options["record"] and c._retry_write_at <= time.monotonic():
+                            self._schedule_vehicle(c, repair=True)
+                active = (any(opt["record"] for opt in self._settings.values())
+                          or any(c.app_views.active for c in self.vehicles.values()))
+                if self.can_poll and (active or not self.vehicles):
+                    with self.activity():
+                        if self._next_list <= time.monotonic():
+                            async with self._admin:
+                                if self.account.client:
+                                    await self.update_vehicles(await self.current_grants())
+                        await self.poll_once(wait=False)
+            except Exception as exc:
+                self.problem = exc.code if isinstance(exc, AppError) else "unavailable"
+                self._next_list = time.monotonic() + 120
+            next_poll = min((c._next for c in self.vehicles.values() if c.polling and c.ref not in self._vehicle_jobs),
+                            default=time.monotonic() + 60)
+            if not self.vehicles and self.account.client:
+                next_poll = min(next_poll, self._next_list)
+            delay = 60 if self.account.blocked or self.db.read("reauth") else max(
+                1, min(60, next_poll - time.monotonic()))
+            if not self._stopping:
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(self._wake.wait(), delay)
+
+    async def poll_once(self, *, wait=True):
+        now = time.monotonic()
+        for c in self.vehicles.values():
+            if c.polling and c._next <= now:
+                self._schedule_vehicle(c)
+        if wait:
+            await self._drain_vehicle_jobs()
+
+    async def _checkpoint(self):
+        await self.records.flush()
+        for collector in self.vehicles.values():
+            await collector.checkpoint()
+
+    async def close(self):
+        self._stopping = True
+        for c in self.vehicles.values():
+            c.app_views.close()
+        self._wake.set()
+        try:
+            if self._poll_task:
+                await self._poll_task
+            await self._drain_vehicle_jobs()
+            if self._grants_task:
+                await asyncio.gather(self._grants_task, return_exceptions=True)
+            if self.service._inflight:
+                await asyncio.gather(*list(self.service._inflight.values()), return_exceptions=True)
+            if self.archive.ready:
+                await asyncio.to_thread(self.archive.run, "add_stop_events",
+                                        [c.sync_vehicle_id for c in self.vehicles.values() if c.options["record"]])
+            await self._checkpoint()
+            self.db.write({c.running_key: None for c in self.vehicles.values()})
+        finally:
+            try:
+                await asyncio.to_thread(self.archive.run, "close")
+                self.archive.shutdown()
+                self.db.close()
+            finally:
+                self.lock.close()
+
+    def status(self):
+        vehicles = []
+        for ref, collector in self.vehicles.items():
+            if collector.options.get("removed"):
+                continue
+            try:
+                projection = project_vehicle(Binding(ref, "admin", SCOPES, collector), collector.vehicle)
+            except AppError:
+                continue
+            vehicles.append({
+                "vehicle_ref": ref, "name": projection["nickname"], "model": projection["model"],
+                "suffix": collector.vin[-4:], "shared": projection["shared"],
+                "record": collector.options["record"], "collecting": collector.app_collecting,
+                "capacity": collector.options["capacity"],
+                "grants": projection["grants"],
+                "pairing_scopes": sorted(pairing_scopes(projection)),
+                "control_requires_location": projection["commandRights"] == [str(COMMANDS["navigation"])],
+                "received_at": collector.app_received_at,
+                "interval": collector.interval(), "trips": len(collector.trips.trips),
+                "reported_at": collector.app_reported_at, "last_sample": collector.sampling.get("last_at"),
+                "unchanged": collector.sampling.get("unchanged", 0),
+                "samples": collector.sampling.get("samples", 0),
+                "gap_count": collector.sampling.get("gaps", 0),
+                "gap_reason": collector.sampling.get("gap_reason"),
+                "possible_gap_count": collector.sampling.get("possible_gaps", 0),
+                "last_possible_gap": collector.sampling.get("possible_gap"),
+                "last_gap": [collector.sampling["gap_start"], collector.sampling["gap_end"]]
+                             if collector.sampling.get("gap_end") else None,
+                "charges": len(collector.charges.sessions), "driving": bool(collector.trips.active),
+                "problem": ("archive_unavailable" if collector.interrupted else
+                            collector.car_state_problem or collector.record_problem),
+            })
+        return {"simulated": self.config.simulation, "signed_in": bool(self.account.client),
+                "scenario": self.config.scenario if self.config.simulation else None,
+                "scenario_started_at": int((self.db.read("scenario_start") or 0) * 1000) or None,
+                "problem": "upstream_auth" if self.db.read("reauth") else
+                "rate_limited" if self.account.blocked else self.problem,
+                "archive_ready": self.archive.ready, "storage": storage_health(self.db, now_ms()),
+                "vehicles": vehicles, "devices": self.db.devices(),
+                "public_url": self.config.public_url, "protocol_version": 1}
+
+    async def admin(self, method, params):
+        if method == "status":
+            fields(params)
+            return self.status()
+        if method == "revoke":
+            return self.db.revoke(params)
+        async with self._admin:
+            if method in EDITABLE_SCOPES:
+                fields(params, ("device_id", "vehicle_ref", "enabled"))
+                device_id = uuid(params["device_id"])
+                ref, enabled = params["vehicle_ref"], params["enabled"]
+                require(isinstance(ref, str) and ref and type(enabled) is bool)
+                if enabled:
+                    # Check the pairing before contacting the cloud. Withdrawal also works offline.
+                    self.db.editable_grants(device_id, ref)
+                    require(not self.db.read("reauth"), "upstream_auth")
+                    current = await self.current_grants()
+                    require(ref in self.vehicles, "vehicle_unavailable")
+                    self.vehicles[ref]._current(current)
+                self.db.set_device_scope(device_id, ref, method, enabled, self.vehicles)
+                return self.status()
+            if method == "invite":
+                fields(params, ("grants",), ("purpose",))
+                require("purpose" not in params or params["purpose"] in ("full", "history"))
+                grants = params["grants"]
+                require(isinstance(grants, dict) and 0 < len(grants) <= 32)
+                require(not self.db.read("reauth"), "upstream_auth")
+                current = await self.current_grants()
+                for ref in grants:
+                    require(ref in self.vehicles, "vehicle_unavailable")
+                    self.vehicles[ref]._current(current)
+                return self.db.invite(grants, self.vehicles, history_only=params.get("purpose") == "history",
+                                      history_location=params.get("purpose") != "full")
+            if method == "sms":
+                fields(params, ("phone",))
+                return await self.account.sms(params["phone"])
+            if method == "login":
+                fields(params, ("code",))
+                await self.update_vehicles(await self.account.login(params["code"]))
+                return self.status()
+            if method == "refresh":
+                fields(params)
+                await self.update_vehicles(await self.current_grants())
+                return self.status()
+            if method == "logout":
+                fields(params, ("confirm",))
+                require(params["confirm"] is True and not self.config.simulation)
+                old, self.vehicles = self.vehicles, {}
+                await self.account.logout()
+                for collector in old.values():
+                    collector.app_views.close()
+                    collector.options["record"] = False
+                    async with collector._poll:
+                        await collector.pause("logout")
+                self.db.write({"vehicles": self._settings})
+                return self.status()
+            if method == "record":
+                fields(params, ("vehicle_ref", "record", "capacity"))
+                ref = params["vehicle_ref"]
+                require(isinstance(ref, str) and ref in self.vehicles, "vehicle_unavailable")
+                c = self.vehicles[ref]
+                capacity = params["capacity"]
+                require(type(params["record"]) is bool and type(capacity) in (float, int)
+                        and 1 <= capacity <= 300)
+                if params["record"]:
+                    projection = c._current(await self.current_grants())
+                    require(projection["grants"]["mileage"], "forbidden")
+                async with c._poll:
+                    changed = c.options["record"] != params["record"]
+                    require(not c.options.get("removed"), "vehicle_unavailable")
+                    if changed:
+                        if params["record"]:
+                            require(c._grants_at_issue().get("mileage"), "forbidden")
+                            await c.finish_pending_pause()
+                            await c.resume()
+                            c.record_problem = ""
+                        else:
+                            try:
+                                await c.pause("disabled")
+                            except Exception:
+                                # Let the owner stop polling even if the archive
+                                # is still unavailable. Preserve the pending gap.
+                                if not c.interrupted:
+                                    await c._storage_failure(time.time())
+                    if params["record"]:
+                        require(c._grants_at_issue().get("mileage"), "forbidden")
+                    c.options.update(record=params["record"], capacity=capacity)
+                    self.db.write({"vehicles": self._settings})
+                    c.trips.set_capacity(capacity)
+                    c.charges.capacity = capacity
+                    if changed and not c.interrupted:
+                        await c.event("collector_started" if params["record"] else "collector_stopped")
+                    c._next = 0
+                    self._wake.set()
+                return self.status()
+            raise AppError("unsupported")

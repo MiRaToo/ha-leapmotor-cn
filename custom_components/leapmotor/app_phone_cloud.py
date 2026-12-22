@@ -1,0 +1,185 @@
+"""Vehicle account operations for a paired mobile installation.
+
+The host owns the only cloud login. Use its normal vehicle route, account
+client and identity. No phone-supplied URL, account, device override, PIN,
+stored certificate import, challenge relay or background enrollment.
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+from copy import copy
+from dataclasses import dataclass
+from hashlib import sha256
+import http.client
+import json
+import re
+import ssl
+from urllib.parse import urlencode, urlsplit
+
+from . import api
+from .app_models import AppError, require
+
+
+@dataclass(frozen=True, repr=False)
+class Prepared:
+    address: str | None
+    origin: str
+    identity: tuple
+    phone_public_key: bytes
+
+    @property
+    def installation(self):
+        return sha256(self.phone_public_key).hexdigest()[:32]
+
+
+def _client(coordinator, vehicle):
+    source = coordinator.client
+    session = copy(source.session)
+    require(session.token and session.usable and session.account_id and session.device_id
+            and not coordinator.session_problem, "upstream_auth")
+    require(coordinator.vin == vehicle["vin"] and type(vehicle["carType"]) is str, "vehicle_unavailable")
+    # Use the fresh server-side projection for this VIN, never the host's last selected car.
+    session.car_vin, session.car_type, session.operate_pwd = vehicle["vin"], vehicle["carType"], ""
+    # A request must not mutate the recorder's shared session or routing cache.
+    return api.LeapmotorClient(session, timeout=7)
+
+
+def _identity(client):
+    s = client.session
+    return s.account_id, s.device_id, s.car_vin
+
+
+def _success(response, *, submitted=False):
+    failure = "delivery_unknown" if submitted else "unavailable"
+    require(isinstance(response, dict), failure)
+    codes = [str(response[k]) for k in ("code", "status", "result") if k in response]
+    status = response.get("_status", 200)
+    require(type(status) is int, failure)
+    if status == 429 or any(v in ("429", "1023") for v in codes):
+        raise AppError("rate_limited")
+    if status == 401 or api.is_auth_error(response):
+        raise AppError("upstream_auth")
+    if status == 403 or any(v in ("403", "40") for v in codes):
+        raise AppError("forbidden")
+    require(200 <= status < 300 and codes and all(code in ("200", "0") for code in codes)
+            and response.get("success", True) is True and "_raw" not in response, failure)
+    return response.get("data", response)
+
+
+def _prepare(client, vin, phone_key, discovery=False):
+    # Both direct clients use this configuration to look up a Bluetooth address.
+    data = _success(client.car_call(api.EP_VEHICLE_CONFIG, {
+        "appVersion": client.session.version, "osType": "Android", "vin": vin,
+    }))
+    require(isinstance(data, dict) and data.get("vin", vin) == vin, "vehicle_unavailable")
+    config = data.get("config")
+    section = config.get("4") if isinstance(config, dict) else None
+    raw = section.get("mac") if isinstance(section, dict) else None
+    # CoreBluetooth does not expose a peripheral MAC. Only an explicitly negotiated
+    # iOS first enrollment may use a VIN-confirmed, successful config without a hint.
+    # Mismatched VINs, invalid addresses and failed requests always stop here.
+    if (discovery is True and data.get("vin") == vin and isinstance(config, dict)
+            and ("4" not in config or isinstance(section, dict)) and raw in (None, "")):
+        address = None
+    else:
+        require(type(raw) is str and re.fullmatch(r"(?:[a-fA-F0-9]{12}|(?:[a-fA-F0-9]{2}:){5}[a-fA-F0-9]{2})", raw.strip()),
+                "bluetooth_address")
+        mac = raw.strip().replace(":", "").upper()
+        require(mac not in ("000000000000", "FFFFFFFFFFFF"), "bluetooth_address")
+        address = ":".join(mac[i:i+2] for i in range(0, 12, 2))
+    origin = client._legacy_vehicle_base(vin)
+    parsed = urlsplit(origin)
+    require(parsed.scheme == "https" and not (parsed.path or parsed.username or parsed.password
+            or parsed.fragment or parsed.query) and parsed.port in (None, 443)
+            and re.fullmatch(r"(?:[a-zA-Z0-9-]+\.)+leapmotor\.(?:com|cn)", parsed.hostname or ""), "unavailable")
+    recipient = base64.b64decode(phone_key, validate=True)
+    require(len(recipient) == 91, "forbidden")
+    return Prepared(address, origin, _identity(client), recipient)
+
+
+def _synchronize(client, prepared):
+    """One authenticated request to the assigned service, without redirects or retries."""
+    require(_identity(client) == prepared.identity, "upstream_auth")
+    vin = client.session.car_vin
+    form = client._legacy_params({"vin": vin}, enrollment_public_key=prepared.phone_public_key)
+    require(form["deviceID"] == prepared.installation, "forbidden")
+    headers = {**client._account_headers(), "Content-Type": "application/x-www-form-urlencoded",
+               "XFX-CDN-VRS": "v4", "XFX-CDN-CROSS-NODE": client.session.token}
+    path = api.API_PREFIX + "v3/api/bluetoothkey/combine/syncBluetoothKeys"
+    conn = http.client.HTTPSConnection(urlsplit(prepared.origin).hostname, timeout=9,
+                                       context=ssl.create_default_context())
+    try:
+        conn.request("POST", path, body=urlencode(form).encode(), headers=headers)
+        response = conn.getresponse()
+        require(200 <= response.status < 300 or response.status in (401, 403, 429), "delivery_unknown")
+        if response.status in (401, 403, 429):
+            return _success({"_status": response.status}, submitted=True)
+        raw = response.read(65537)
+        require(len(raw) <= 65536, "delivery_unknown")
+        return json.loads(raw)
+    finally:
+        conn.close()
+
+
+def _activation(reply, prepared):
+    """Validate before sealing, and never forward unrelated upstream fields."""
+    data = _success(reply, submitted=True)
+    require(isinstance(data, dict), "delivery_unknown")
+    grant = data.get("bluetoothKey", reply.get("bluetoothKey", data))
+    account, _, vin = prepared.identity
+    target = prepared.installation
+    require(isinstance(grant, dict) and grant.get("vin") == vin, "delivery_unknown")
+    # Refuse conflicts and device-restricted responses. Do not rebind a
+    # certificate or substitute a handset identifier for the host's login.
+    for row in (reply, data, grant):
+        require(row.get("vin", vin) == vin and str(row.get("accountId", account)) == str(account)
+                and row.get("deviceID", target) == target and row.get("deviceId", target) == target
+                and not any(field in row for field in ("targetDevice", "targetDeviceId", "targetPhone",
+                                                       "boundDeviceId", "hardwareId"))
+                and not row.get("revoked") and not row.get("expired") and not row.get("deviceBound"),
+                "delivery_unknown")
+    material = {}
+    for field in ("ecdhPublicKey", "passwordCard", "plainText", "signResult"):
+        value = grant.get(field)
+        require(type(value) is str and 0 < len(value) <= 4096 and value.isascii() and value.isprintable(),
+                "delivery_unknown")
+        material[field] = value
+    kind = grant.get("keyType", 0)
+    require(type(kind) in (str, int) and str(kind) in ("0", "1"), "delivery_unknown")
+    # These two non-secret identifiers are consumed by the original native
+    # protocol. They are only present in the sealed reply to that phone.
+    require(re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", account), "delivery_unknown")
+    hint = {"address": prepared.address} if prepared.address else {"discovery": "corebluetooth-v1"}
+    return {**material, "keyType": int(kind), **hint,
+            "account": account, "installation": target}
+
+
+class CloudPhoneProvider:
+    corebluetooth = True
+
+    @staticmethod
+    def ready(c):
+        client = c.client
+        if not isinstance(client, api.LeapmotorClient) or c.session_problem:
+            return False
+        s = client.session
+        return bool(s.account_id and s.device_id and s.usable and s.token)
+
+    async def prepare(self, c, vehicle, phone_key, *, discovery=False):
+        try:
+            return await asyncio.to_thread(_prepare, _client(c, vehicle), vehicle["vin"], phone_key, discovery)
+        except AppError:
+            raise
+        except Exception:
+            raise AppError("unavailable") from None
+
+    async def enroll(self, c, vehicle, prepared):
+        try:
+            client = _client(c, vehicle)
+            reply = await asyncio.to_thread(_synchronize, client, prepared)
+            return _activation(reply, prepared)
+        except AppError:
+            raise
+        except Exception:
+            raise AppError("delivery_unknown") from None

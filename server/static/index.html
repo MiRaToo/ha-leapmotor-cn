@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="referrer" content="no-referrer">
+  <meta name="color-scheme" content="light dark">
+  <title>LeapMore · 个人后端</title>
+  <link rel="stylesheet" href="./admin.css">
+  <script defer src="./admin.js"></script>
+</head>
+<body>
+  <header><div class="bar">
+    <div class="brand"><svg aria-hidden="true" viewBox="0 0 36 36"><path d="M9 7v22h19M16 21l6-8 5 6 5-8"/></svg>LeapMore</div>
+    <span class="spacer"></span><span id="mode">个人后端</span>
+    <button id="lock" class="link" hidden>锁定</button>
+  </div></header>
+  <main>
+    <div id="notice" role="status" hidden></div>
+    <section id="entry">
+      <div class="intro">
+        <p class="kicker">LEAPMORE / 个人后端</p>
+        <h1>车况与记录</h1>
+        <p>把采集留给后端。手机配对后，就能查看行程和充电记录，或在授权范围内控车。</p>
+      </div>
+      <form id="unlock" class="panel">
+        <h2>解锁管理台</h2>
+        <label>管理员密文<input id="admin" name="admin" type="password" autocomplete="current-password" required maxlength="128" placeholder="LEAPMORE_ADMIN_TOKEN"></label>
+        <button type="submit">进入管理台</button>
+        <small>请使用部署时设置的管理员密文。不要在这里输入零跑密码或车辆操作密码。</small>
+      </form>
+    </section>
+    <div id="dashboard" hidden>
+      <div class="heading"><div><p class="kicker">我的后端</p><h1>车辆与设备</h1></div>
+        <button id="refresh" class="secondary">更新车辆</button>
+      </div>
+      <div id="connection" class="caption"></div>
+      <section id="test" class="info" hidden>
+        <strong>模拟环境</strong>　这里的车辆、位置和指令全部是测试数据。模拟操作密码为 246810。切换到真实环境后，测试配对不会继续生效。
+      </section>
+      <section id="signin" class="panel" hidden>
+        <h2>在后端登录零跑子账号</h2>
+        <p>主账号留在官方 App。请使用已获车辆共享权限的子账号，并避免在其他设备重复登录。</p>
+        <form id="sms" class="row"><label>手机号码<input id="phone" required type="tel" inputmode="numeric" autocomplete="tel" pattern="1[0-9]{10}" maxlength="11"></label>
+          <button type="submit" class="secondary">发送验证码</button></form>
+        <form id="login" class="row" hidden><label>短信验证码<input id="code" required inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{4,8}" maxlength="8"></label>
+          <button type="submit">完成登录</button></form>
+      </section>
+      <div class="columns">
+        <div>
+          <section class="panel"><h2>后台记录</h2><p>按车设置采集。关闭后仍可在手机查询车况和控车，已有记录保留。</p><div id="vehicles"></div></section>
+          <section class="panel">
+            <h2>已配对的手机</h2>
+            <p>核对设备编号和车辆尾号后，可分别调整控车、位置和媒体，无需重新配对。仅同步记录的手机保留原授权。</p>
+            <p>撤销整部手机后，它将无法访问此后端。已下载的记录和蓝牙钥匙需要在对应设备上单独管理。</p>
+            <div id="devices"></div>
+          </section>
+          <section class="panel">
+            <div class="split"><h2>档案存储</h2><button id="storage-refresh" class="secondary">刷新存储</button></div>
+            <div id="storage" aria-live="polite"></div>
+            <small>可用空间来自文件系统，可能与平台剩余配额不同。请同时核对平台用量。</small>
+          </section>
+        </div>
+        <aside>
+          <section class="panel">
+            <h2>配对新手机</h2>
+            <form id="invite">
+              <fieldset id="cars"><legend>选择车辆</legend></fieldset>
+              <fieldset><legend>配对用途</legend>
+                <label class="option"><input type="checkbox" id="history-purpose">仅允许同步记录</label>
+                <small id="purpose-description">完整连接默认开启每辆车可用的全部权限。取消勾选会对所有选中的车辆生效。</small>
+              </fieldset>
+              <fieldset id="scopes"><legend>允许这部手机访问</legend>
+                <label class="option"><input type="checkbox" checked disabled><span id="base-label">基础车况</span></label>
+                <label class="option"><input type="checkbox" value="mileage" checked>行程、里程与能耗</label>
+                <label class="option"><input type="checkbox" value="location" checked>位置与轨迹</label>
+                <label class="option"><input type="checkbox" value="media" checked>车图与媒体</label>
+                <label class="option"><input type="checkbox" value="control" checked aria-describedby="control-note">远程控车</label>
+                <small id="control-note">只需查看时，请取消「远程控车」。控车仍需车辆授权和操作密码。</small>
+                <label class="option"><input type="checkbox" value="bluetooth" checked>检查蓝牙绑定资格</label>
+                <label class="option"><input type="checkbox" id="bluetooth-key" value="bluetooth_key" checked
+                  aria-describedby="bluetooth-key-note">允许申请蓝牙钥匙</label>
+                <small id="bluetooth-key-note">需有本车门锁权限，并勾选控车和蓝牙资格。配对不会开通钥匙，申请时还需在支持的手机上单独确认。</small>
+              </fieldset>
+              <small id="scope-note" aria-live="polite">授权只在零跑账号已有权限内生效。</small>
+              <button type="submit" id="make-code">生成一次性配对码</button>
+            </form>
+            <div id="ticket" hidden>
+              <h3>在 LeapMore 中配对</h3>
+              <p id="ticket-how">从登录页选择「连接个人后端」。已在手机登录的用户可选择「仅同步记录」。</p>
+              <label>服务地址<input id="address" readonly></label>
+              <label>一次性配对码<input id="invitation" readonly></label>
+              <div class="row">
+                <button type="button" id="copy-link" hidden>复制配对链接</button>
+                <button type="button" id="copy" class="secondary">复制配对码</button>
+                <a id="open-app" hidden>打开 App</a>
+              </div>
+              <small id="link-help" hidden>链接包含一次性配对码。只在自己的手机上使用，粘贴到 LeapMore 的配对码输入框即可填入地址和配对码。</small>
+              <div id="studio-help" class="info" hidden>
+                粘贴链接后，在自己的手机上输入一次<a href="https://modelscope.cn/my/settings/token" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">魔搭只读令牌</a>。配对链接不含令牌。
+                <small>「只读」仅指魔搭平台资源。「完整连接」仍可按授权控车，权限范围与 HA 相同。请勿分享个人令牌。给家人使用可选 HA 或 Docker。</small>
+              </div>
+              <label id="manual-link" hidden>手动复制配对链接<input id="link-value" readonly autocomplete="off"></label>
+              <small id="expiry"></small>
+            </div>
+          </section>
+          <section class="panel" id="account" hidden>
+            <h2>账号管理</h2>
+            <p>退出后停止采集并撤销所有手机授权，历史记录保留在当前实例。</p>
+            <button id="logout" class="secondary danger">退出子账号</button>
+          </section>
+          <section class="panel">
+            <h2>备份与恢复</h2>
+            <p>导出时会短暂停止接收新操作。请单独保管原数据密钥。备份不包含可用的零跑登录和手机授权。</p>
+            <button id="backup" class="secondary">下载加密备份</button>
+            <details>
+              <summary>恢复到新目录</summary>
+              <p>只接受同一环境、相同数据密钥的备份。原目录继续工作。切换后要重新登录、授权手机并开启记录。</p>
+              <form id="restore">
+                <label>加密备份文件<input id="restore-file" type="file" accept=".leapmore-backup" required></label>
+                <button type="submit" class="secondary">校验并导入</button>
+              </form>
+              <div id="restored" hidden>
+                <p>已验证。在原实例停止采样并退出账号后，将以下编号填入部署环境的 LEAPMORE_RESTORE_ID 并重启。清空编号可切回初始目录。</p>
+                <label>恢复编号<input id="restore-id" readonly></label>
+              </div>
+            </details>
+          </section>
+        </aside>
+      </div>
+    </div>
+  </main>
+  <footer>管理密文只在当前页面使用。离开时请锁定管理台。</footer>
+</body>
+</html>

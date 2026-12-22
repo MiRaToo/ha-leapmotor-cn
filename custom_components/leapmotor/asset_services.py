@@ -27,7 +27,6 @@ from io import BytesIO
 from pathlib import Path
 from threading import Lock
 from typing import Any
-from urllib.parse import urlencode
 
 from homeassistant.core import HomeAssistant, ServiceCall, SupportsResponse
 from homeassistant.exceptions import HomeAssistantError
@@ -70,14 +69,7 @@ def _risk_hit(obj: Any) -> bool:
 
 def _fetch_zip(client: Any, vin: str, key: str) -> bytes:
     """按 key 取一个素材包(zip)。key 可以是 h5Key / srcKey / 2D 包的 key。"""
-    params = {"vin": vin, "key": key}
-    url = f"{_api.BASE_URL}{_api.API_PREFIX}v3/api/carpicture/key/package"
-    headers = client.build_headers(params)
-    url += "?" + urlencode(params)
-    req = urllib.request.Request(url, headers=headers, method="GET")
-    ctx = ssl.create_default_context()
-    with _api._build_opener(ctx).open(req, timeout=90) as resp:  # noqa: SLF001
-        return resp.read()
+    return client.fetch_asset_zip(vin, key, timeout=90)
 
 
 def _save_zip_meta(raw: bytes) -> dict:
@@ -140,7 +132,7 @@ def _collect_sync(client: Any, vin: str, dest: Path, want_h5: bool) -> dict:
             req = urllib.request.Request(pic_url, method="GET")
             ctx = ssl.create_default_context()
             with _api._build_opener(ctx).open(req, timeout=90) as resp:  # noqa: SLF001
-                img = resp.read()
+                img = _api.read_asset(resp)
             ext = ".png" if img[:8] == b"\x89PNG\r\n\x1a\n" else ".jpg"
             fn = "carpicture" + ext
             (dest / fn).write_bytes(img)

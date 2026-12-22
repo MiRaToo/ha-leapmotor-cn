@@ -8,6 +8,10 @@
 |---|---|
 | [接入指南](SETUP.md) | 账号准备、登录、会话与常见问题 |
 | [部署说明](DEPLOY.md) | HACS、手动安装与独立进程运行 |
+| [LeapMore 接入 HA](LEAPMORE-HA.md) | 按车授权、设备配对、旧版兼容、缩小权限和撤销 |
+| [LeapMore 独立服务](LEAPMORE-STANDALONE.md) | 无 HA 部署、魔搭与 Docker、模拟验证、备份、迁移和回退 |
+| [LeapMore 车辆协议](LEAPMORE-PROTOCOL.md) | 车辆授权、记录用途、采集状态、回执和增量同步 |
+| [托管可行性](HOSTING-ALTERNATIVES.md) | Cloudflare 和 Vercel 的采样、存储和费用实验 |
 | [仪表盘与卡片](dashboard.md) | 六张卡片、界面风格与配置示例 |
 | [充电记录与电费](charging.md) | 充电记录、分时电价、数据精度与限制 |
 | [预约与车机工具](vehicle-tools.md) | 充电/预热预约、目的地、高德 Key、全景壁纸与本机车衣 |

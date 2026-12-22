@@ -556,8 +556,25 @@ export const CARD_CSS = `${interactionStyles}        /* 配色: 与「零跑·�
         /* ⚠️ 右栏那颗紧凑状态胶囊(.heroRight .pill)的长相**已整行搬进共享控件层**
            (见 src/lib/ui/styles.ts 的「信息胶囊」一节)。原来是"前面写一套 .pill、后面再用
            .heroRight .pill 覆盖一遍"的两层写法 —— 只改前一条根本不生效, 已按方案合并到唯一一处。 */
-        .rangeBig{position:relative;}.rangeBig:has(.liveBig){display:flex;align-items:baseline;column-gap:18px;flex-wrap:wrap;}.rangeBig:has(.liveBig) .powerMeterRow{flex-basis:100%;width:100%;}.liveBig{display:inline-flex;align-items:baseline;gap:4px;white-space:nowrap;}.liveBig b{font-size:36px;font-weight:650;letter-spacing:-.04em;}.liveBig i{font-size:11px;font-style:normal;}.liveBig small{font-size:9px;border-radius:5px;padding:2px 4px;box-shadow:0 1px 5px #0002;}.liveBig.charging{color:#16956a;}.heroTop:has(.liveBig) .heroLeft{flex-basis:100%;}.heroTop:has(.liveBig){flex-wrap:wrap;}.heroTop:has(.liveBig) .heroRight{margin-left:auto;}
-        .heroTop:has(.liveBig){position:relative;display:block;}.heroTop:has(.liveBig) .heroRight{position:absolute;right:0;top:0;margin-left:0;max-width:52%;}.heroTop:has(.liveBig) .heroLeft :is(.vnameRow,.subRow){max-width:calc(100% - 145px);}.heroTop:has(.liveBig) .heroMain{padding-top:10px;}
+        /* 充电 / 行驶时，标题与胶囊共同撑开首行，能源条另占完整一行。
+           胶囊可能因剩余时间或待确认状态换行，不能靠绝对定位和固定留白避让。 */
+        .heroTop:has(.liveBig) { row-gap: 4px; }
+        .heroTop:has(.liveBig) .heroLeft { display: contents; }
+        .heroTop:has(.liveBig) .vnameRow { flex: 1 1 5em; overflow-wrap: anywhere; }
+        .heroTop:has(.liveBig) .heroRight {
+          flex: 0 1 52%; min-width: min-content; max-width: 100%; margin-left: auto;
+        }
+        .heroTop:has(.liveBig) .heroMain { order: 1; flex: 0 0 100%; min-width: 0; margin-top: 0; }
+        .rangeBig { position: relative; }
+        /* 不能沿用单独显示续航时的 max-content，否则两根条和两个数字会按并排总宽撑破卡片。 */
+        .rangeBig:has(.liveBig) { display: flex; min-width: 0; align-items: baseline; column-gap: 18px; flex-wrap: wrap; }
+        .rangeBig:has(.liveBig) .powerMeterRow { flex: 0 0 100%; min-width: 0; }
+        .rangeBig:has(.liveBig) .rn { white-space: nowrap; }
+        .liveBig { display: inline-flex; align-items: baseline; gap: 4px; white-space: nowrap; }
+        .liveBig b { font-size: 36px; font-weight: 650; letter-spacing: -.04em; }
+        .liveBig i { font-size: 11px; font-style: normal; }
+        .liveBig small { font-size: 9px; border-radius: 5px; padding: 2px 4px; box-shadow: 0 1px 5px #0002; }
+        .liveBig.charging { color: #16956a; }
         .heroRight .pill::before { content: ""; width: 5px; height: 5px; border-radius: 50%; background: currentColor; }
         .stage3d .heroMain, .stage3d .heroSub { color: var(--c3-ink); }
         .card.narrow .vname { font-size: 18px; }

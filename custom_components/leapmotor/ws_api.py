@@ -51,7 +51,7 @@ from homeassistant.helpers import entity_registry as er
 
 from . import car3d
 from .const import DOMAIN
-from .vehicle_selector import VehicleSelectionError, coordinators, resolve_coordinator
+from .vehicle_selector import VehicleSelectionError, coordinators, registered_device, resolve_coordinator
 
 log = logging.getLogger(__name__)
 
@@ -103,19 +103,27 @@ def _sync_archive(hass):
 
 
 def _configured_sync_vehicles(hass: HomeAssistant) -> list[dict[str, Any]]:
-    configured = []
+    configured = {}
+    devices = dr.async_get(hass)
     for entry in hass.config_entries.async_entries(DOMAIN):
-        vin = str(entry.data.get("vin") or entry.data.get("car_vin") or "")
+        vin = str(entry.data.get("vin") or entry.data.get("car_vin") or "").strip().upper()
+        if not vin:
+            continue
+        if vin in configured:
+            # The archive is keyed by VIN, not by config entry. Do not bind a
+            # duplicate VIN to whichever entry happened to be enumerated first.
+            configured[vin] = None
+            continue
         coordinator = hass.data.get(DOMAIN, {}).get(entry.entry_id)
-        device = dr.async_get(hass).async_get_device(identifiers={(DOMAIN, vin)})
-        configured.append({
+        device = registered_device(devices, entry)
+        configured[vin] = {
             "vin": vin,
             "name": str(entry.data.get("car_nickname") or ""),
             "entry_id": entry.entry_id,
             "device_id": device.id if device else None,
             "loaded": coordinator is not None,
-        })
-    return configured
+        }
+    return [row for row in configured.values() if row is not None]
 
 
 def _daily_energy_capability(hass: HomeAssistant) -> dict[str, Any] | None:
@@ -352,11 +360,12 @@ async def ws_vehicles(hass: HomeAssistant, connection, msg: dict) -> None:
         data = entry.data
         vin = str(data.get("vin") or data.get("car_vin") or "")
         coordinator = loaded_by_id.get(entry.entry_id)
-        device = devices.async_get_device(identifiers={(DOMAIN, vin)}) if vin else None
-        tracker = next((entity.entity_id for entity in entities.entities.values()
-                        if device is not None and entity.device_id == device.id
-                        and entity.platform == DOMAIN
-                        and entity.entity_id.startswith("device_tracker.")), "")
+        device = registered_device(devices, entry)
+        tracker = ""
+        if device is not None:
+            tracker = next((entity.entity_id for entity in er.async_entries_for_config_entry(entities, entry.entry_id)
+                            if entity.device_id == device.id and entity.config_entry_id == entry.entry_id
+                            and entity.platform == DOMAIN and entity.entity_id.startswith("device_tracker.")), "")
         result.append({
             "entry_id": entry.entry_id,
             "vin": vin,

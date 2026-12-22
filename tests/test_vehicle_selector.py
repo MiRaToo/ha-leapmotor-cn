@@ -1,9 +1,13 @@
 """多车 WebSocket 目标解析：配置条目数量优先于已加载条目。"""
+import __future__
+import ast
+import asyncio
 import importlib
 import sys
 import types
 from pathlib import Path
 from types import SimpleNamespace
+import pytest
 
 
 def _load_module():
@@ -34,6 +38,15 @@ def _load_module():
 mod = _load_module()
 
 
+@pytest.fixture(autouse=True)
+def scoped_registries(monkeypatch):
+    def entries(registry, entry_id):
+        return [item for item in registry.items if entry_id == getattr(item, "config_entry_id", None)
+                or entry_id in getattr(item, "config_entries", ())]
+    monkeypatch.setattr(mod.dr, "async_entries_for_config_entry", entries, raising=False)
+    monkeypatch.setattr(mod.er, "async_entries_for_config_entry", entries, raising=False)
+
+
 class Registry:
     def __init__(self, items=()):
         self.items = list(items)
@@ -41,9 +54,6 @@ class Registry:
 
     def async_get(self, key):
         return self.entities.get(key)
-
-    def async_get_device(self, identifiers):
-        return next((item for item in self.items if item.identifiers & identifiers), None)
 
 
 class Entries:
@@ -102,7 +112,8 @@ def test_all_supplied_selectors_must_identify_the_same_vehicle():
 def test_device_and_entity_registry_select_the_configured_vin():
     a, b = entry("a", "VIN-A"), entry("b", "VIN-B")
     hass, coordinators = setup([a, b])
-    hass.device_registry = Registry([SimpleNamespace(id="dev-b", identifiers={("leapmotor", "VIN-B")})])
+    hass.device_registry = Registry([SimpleNamespace(id="dev-b", identifiers={("leapmotor", "VIN-B")},
+                                                     config_entries={"b"})])
     hass.entity_registry = Registry([SimpleNamespace(
         entity_id="sensor.vehicle_b_battery", platform="leapmotor", config_entry_id="b",
     )])
@@ -119,3 +130,89 @@ def test_explicit_but_unloaded_target_does_not_fall_back():
         assert str(err) == "vehicle_unavailable"
     else:
         raise AssertionError("an explicit unavailable VIN must not resolve to another car")
+
+
+def _vehicle_lists(hass):
+    path = Path(mod.__file__).with_name("ws_api.py")
+    tree = ast.parse(path.read_text(encoding="utf-8-sig"))
+    functions = [node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                 and node.name in ("_configured_sync_vehicles", "ws_vehicles")]
+    for node in functions:
+        node.decorator_list = []
+    namespace = vars(mod).copy()
+    exec(compile(ast.Module(body=functions, type_ignores=[]), str(path), "exec",
+                 flags=__future__.annotations.compiler_flag), namespace)
+    result = {}
+    connection = SimpleNamespace(send_result=lambda _, data: result.update(data))
+    asyncio.run(namespace["ws_vehicles"](hass, connection, {"id": 1}))
+    return result["vehicles"], namespace["_configured_sync_vehicles"](hass)
+
+
+def test_identical_vins_never_mix_devices_or_trackers_between_entries():
+    a, b = entry("a", "VIN-SAME"), entry("b", " vin-same ")
+    hass, coordinators = setup([a, b])
+    hass.device_registry = Registry([
+        SimpleNamespace(id="wrong", identifiers={("leapmotor", "VIN-SAME")}, config_entry_id="other"),
+        SimpleNamespace(id="dev-b", identifiers={("leapmotor", "VIN-SAME")}, config_entry_id="b"),
+        SimpleNamespace(id="dev-a", identifiers={("leapmotor", "VIN-SAME")}, config_entry_id="a"),
+    ])
+    hass.entity_registry = Registry([
+        SimpleNamespace(entity_id="device_tracker.crossed", config_entry_id="b",
+                        platform="leapmotor", device_id="dev-a"),
+        SimpleNamespace(entity_id="device_tracker.b", config_entry_id="b",
+                        platform="leapmotor", device_id="dev-b"),
+        SimpleNamespace(entity_id="device_tracker.a", config_entry_id="a",
+                        platform="leapmotor", device_id="dev-a"),
+    ])
+    listed, archive = _vehicle_lists(hass)
+    assert [(r["entry_id"], r["device_id"], r["tracker_entity_id"]) for r in listed] == [
+        ("a", "dev-a", "device_tracker.a"), ("b", "dev-b", "device_tracker.b")]
+    assert archive == []  # the per-VIN archive cannot identify a unique entry
+    for key in ("a", "b"):
+        assert mod.resolve_coordinator(hass, {"device_id": "dev-" + key}) is coordinators[key]
+        assert mod.resolve_coordinator(hass, {"entity_id": "device_tracker." + key}) is coordinators[key]
+    with pytest.raises(mod.VehicleSelectionError, match="vehicle_conflict"):
+        mod.resolve_coordinator(hass, {"device_id": "dev-b", "entry_id": "a"})
+    for request in ({"vin": "VIN-SAME"}, {"device_id": "wrong"}, {"entity_id": "device_tracker.crossed"}):
+        with pytest.raises(mod.VehicleSelectionError, match="vehicle_unavailable"):
+            mod.resolve_coordinator(hass, request)
+
+
+def test_legacy_composite_device_needs_a_second_selector_with_matching_entry():
+    a, b = entry("a", "VIN-SAME"), entry("b", "VIN-SAME")
+    hass, coordinators = setup([a, b])
+    hass.device_registry = Registry([SimpleNamespace(
+        id="shared-id", identifiers={("leapmotor", "VIN-SAME")}, config_entries={"a", "b"},
+    )])
+    hass.entity_registry = Registry([
+        SimpleNamespace(entity_id="device_tracker." + key, config_entry_id=key,
+                        platform="leapmotor", device_id="shared-id") for key in ("b", "a")
+    ])
+    listed, archive = _vehicle_lists(hass)
+    assert archive == []
+    assert {row["entry_id"]: row["tracker_entity_id"] for row in listed} == {
+        "a": "device_tracker.a", "b": "device_tracker.b"}
+    with pytest.raises(mod.VehicleSelectionError, match="vehicle_unavailable"):
+        mod.resolve_coordinator(hass, {"device_id": "shared-id"})
+    with pytest.raises(mod.VehicleSelectionError, match="vehicle_conflict"):
+        mod.resolve_coordinator(hass, {"entry_id": "b", "entity_id": "device_tracker.a"})
+    assert mod.resolve_coordinator(hass, {"device_id": "shared-id", "entry_id": "a"}) is coordinators["a"]
+
+
+def test_legacy_devices_and_stale_ownership_fail_closed_without_global_lookups():
+    a = entry("a", "VIN-A")
+    hass, coordinators = setup([a])
+    device = SimpleNamespace(id="only", identifiers={("leapmotor", "VIN-A")}, config_entries={"a"})
+    hass.device_registry = Registry([device])
+    rows, archive = _vehicle_lists(hass)
+    assert rows[0]["device_id"] == archive[0]["device_id"] == "only"
+    coordinators["a"].vin = "OTHER"
+    with pytest.raises(mod.VehicleSelectionError, match="vehicle_unavailable"):
+        mod.resolve_coordinator(hass, {"device_id": "only"})
+    coordinators["a"].vin = "VIN-A"
+    duplicate = SimpleNamespace(id="other", identifiers=device.identifiers, config_entries={"a"})
+    hass.device_registry = Registry([device, duplicate])
+    rows, archive = _vehicle_lists(hass)
+    assert rows[0]["device_id"] == "" and archive[0]["device_id"] is None
+    with pytest.raises(mod.VehicleSelectionError, match="vehicle_unavailable"):
+        mod.resolve_coordinator(hass, {"device_id": "only"})
