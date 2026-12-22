@@ -80,10 +80,10 @@ tests/                 pytest; 覆盖签名/指令/解析/信号/会话判定/�
 
 ```bash
 python tools/sync_api.py        # 把 api_client.py 同步进集成
-python -m pytest tests -q       # 全部用例
+python -m pytest tests -q       # 集成与轮询器测试
 ```
 
-> 测试只覆盖本项目自己的部分:协议解析、车况信号、会话续期、指令形状、地图卡逻辑。
+> 完整的本地回归还包含独立服务、加密存储和管理页面。运行方法见第 8 节。
 
 ## 2. 加一个传感器(最常见)
 
@@ -213,14 +213,25 @@ node tools/card-smoke.mjs   # 冒烟测试: 用 jsdom 挂载产物, 验证注册
 
 ## 8. 提交前检查
 
-在仓库根目录执行：
+在完整仓库的根目录，用单独的 Python 3.12 虚拟环境和 Node.js 24 执行以下命令。服务的二进制依赖支持范围见 [requirements.txt](../server/requirements.txt)。
 
 ```bash
+python -m pip install --require-hashes --only-binary=:all: -r server/requirements.txt
+python -m pip install pytest pillow pyyaml
+python -m pip check
 python -m pytest -q
 python tools/sync_api.py --check
+python tools/check_archive_upgrade.py
+npm ci
+node --test server/tests/*.mjs
 npm run build
+git diff --exit-code -- custom_components/leapmotor/www
 npm run smoke
 ```
+
+默认 pytest 同时收集 `tests/` 与 `server/tests/`。跨版归档检查从 Git 历史读取旧版代码，用临时数据库检查两车隔离、旧游标和未完成分页。正常关闭只在时间、空间和行数预算内准备尚未完成的分页。异常退出、超出预算或令牌过期后，旧端需重新请求首页。已提交的采样与增量游标保留。
+
+在已提交的审查版本执行 `python tools/build_identity.py`，保存完整提交、集成与服务目录树、协议版本和关键文件 SHA-256。已有的同版本标签若指向另一个提交，检查会失败。用 `python tools/check_app_contract.py ../LeapMore/app --controls` 对照另一仓库已安装依赖的手机源码，测试仅使用临时模拟服务。
 
 修改前端源码后同步构建产物；卡片版本号在 `src/lib/version.ts` 与集成注册处保持一致。新增服务时补全 `services.yaml`、翻译与字段声明。测试失败或缺少实车验证的行为应写明限制。
 
