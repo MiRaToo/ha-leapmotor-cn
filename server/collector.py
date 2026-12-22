@@ -313,9 +313,9 @@ class Collector:
         """Replays are safe: each (record, observation) and phase is idempotent."""
         require(intent["version"] == 1 and intent["vehicle_id"] == self.sync_vehicle_id, "archive_unavailable")
         if intent["discarded"]:
-            await self.archive("discard_trip_groups", self.sync_vehicle_id, intent["discarded"])
+            await self.archive("discard_trip_groups", self.sync_vehicle_id, intent["discarded"], self.vin)
         for link in intent["links"]:
-            await self.archive("associate_observation", self.sync_vehicle_id, *link)
+            await self.archive("associate_observation", self.sync_vehicle_id, *link, self.vin)
 
     async def _commit_links(self, links, *, accepted_sample=False):
         # Under this VIN's poll lock, at most one delivery can be outstanding.
@@ -495,7 +495,7 @@ class Collector:
         observation = await self.archive(
             "ingest", self.sync_vehicle_id, st.raw_layout, {**st.native_raw, **(
                 {"1182": st.raw["1182"]} if "1182" in st.raw else {})},
-            st.source_timestamps, received, st.coordinate_system, self.interval())
+            st.source_timestamps, received, st.coordinate_system, self.interval(), self.vin)
         self.sampling.update(last_poll_at=received)
         if not stamp or stamp <= self.sampling.get("vehicle_at", 0) or received - stamp > 30 * 60_000:
             # Preserve the raw observation (including same-time corrections) for

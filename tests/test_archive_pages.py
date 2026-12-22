@@ -23,6 +23,24 @@ def opened(path):
         a.shutdown()
 
 
+def test_expected_vin_guards_raw_and_group_writes_before_any_change(tmp_path):
+    with opened(tmp_path / "history.sqlite") as a:
+        one, two = [a.run("ensure_vehicle", vin) for vin in ("ONE", "TWO")]
+        oid = a.run("ingest", two, "signal_map", {"1204": 2}, {"sts": 2}, 2, "gcj02", 6, " two ")
+        a.run("associate_observation", two, "trip", "t", oid, "recording", 2, None, "TWO")
+        cursor = a.run("bootstrap", two)["cursor"]
+        for expected in ("ONE", ""):
+            with pytest.raises(ValueError, match="vehicle_unavailable"):
+                a.run("ingest", two, "signal_map", {"1204": 1}, {"sts": 1}, 1, "gcj02", 6, expected)
+            with pytest.raises(ValueError, match="vehicle_unavailable"):
+                a.run("associate_observation", two, "trip", "t", oid, "completed", 2, 3, expected)
+            with pytest.raises(ValueError, match="vehicle_unavailable"):
+                a.run("discard_trip_groups", two, ["t"], expected)
+        assert not a.run("pull", two, cursor)["changes"]
+        assert a.run("records_page", two)["records"][0]["phase"] == "recording"
+        assert a.run("ingest", one, "signal_map", {"1204": 1}, {"sts": 1}, 1)
+
+
 def test_upgrade_keeps_inflight_materialized_and_seek_snapshots(tmp_path):
     path = tmp_path / "history.sqlite"
     with opened(path) as a:

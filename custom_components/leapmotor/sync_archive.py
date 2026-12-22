@@ -289,8 +289,9 @@ class SyncArchive:
         return getattr(self._local, "reader", self._conn)
 
     def _meta(self, key): return self._c().execute("SELECT v FROM metadata WHERE k=?",(key,)).fetchone()[0]
-    def _require_vehicle(self, vid):
-        if not self._c().execute("SELECT 1 FROM vehicles WHERE vehicle_id=?",(vid,)).fetchone():
+    def _require_vehicle(self, vid, expected_vin=None):
+        row = self._c().execute("SELECT vin FROM vehicles WHERE vehicle_id=?", (vid,)).fetchone()
+        if not row or (expected_vin is not None and row[0] != str(expected_vin).strip().upper()):
             raise ValueError("vehicle_unavailable")
     def info(self):
         rows=self._c().execute("SELECT status FROM migration_status").fetchall()
@@ -485,8 +486,9 @@ class SyncArchive:
             c.execute("INSERT INTO records VALUES(?,?,?,?,0) ON CONFLICT(vehicle_id,kind,record_id) DO UPDATE SET data=excluded.data,deleted=0",(vid,kind,record_id,_json(allowed)))
             self._event(vid,"record.upsert",record_id,allowed)
 
-    def associate_observation(self, vid, kind, record_id, observation_id, phase, started_at_ms, ended_at_ms=None):
-        self._require_vehicle(vid)
+    def associate_observation(self, vid, kind, record_id, observation_id, phase, started_at_ms, ended_at_ms=None,
+                              expected_vin=None):
+        self._require_vehicle(vid, expected_vin)
         if kind not in ("trip","charge"): raise ValueError("invalid_format")
         c=self._c()
         with c:
@@ -610,9 +612,9 @@ class SyncArchive:
         return [self.membership_page(vid, kind, rid, revision, None, limit)
                 for kind, rid, revision in records]
 
-    def discard_trip_groups(self, vid, ids):
+    def discard_trip_groups(self, vid, ids, expected_vin=None):
         """Publish recorder-confirmed discards, preserving the underlying observations."""
-        self._require_vehicle(vid)
+        self._require_vehicle(vid, expected_vin)
         c = self._c()
         with c:
             for rid in ids:
@@ -758,8 +760,10 @@ class SyncArchive:
             self._event(vid,"capture_event.append",eid,data)
         return eid
 
-    def ingest(self, vid, layout, native, timestamps, received, coordinate="unknown", sampling_interval=None):
-        c=self._c(); self._require_vehicle(vid); allowed={str(k):v for k,v in (native or {}).items() if str(k) in _FIELDS}
+    def ingest(self, vid, layout, native, timestamps, received, coordinate="unknown", sampling_interval=None,
+               expected_vin=None):
+        self._require_vehicle(vid, expected_vin)
+        c=self._c(); allowed={str(k):v for k,v in (native or {}).items() if str(k) in _FIELDS}
         key=None
         if _has_reliable_timestamp(timestamps): key=hashlib.sha256(_json([timestamps,layout,coordinate,allowed]).encode()).hexdigest()
         else: key=None
