@@ -8,9 +8,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import pathlib
 import sys
 import time
+from dataclasses import asdict
+from types import SimpleNamespace
 
 import pytest
 
@@ -131,6 +134,72 @@ def test_haversine_sanity():
     assert 1.0 < haversine_km(31.0, 121.0, 31.01, 121.0) < 1.2   # 0.01° 纬度 ≈ 1.11 km
 
 
+def test_summary_is_byte_compatible_and_never_walks_the_track():
+    t = Trip(id="summary", started_at=T0, ended_at=T0 + 30, distance_km=2,
+             points=[[31, 121, 35, T0, 80]], point_count=1, _end_range_candidate=(T0, 255, "live"))
+    expected = asdict(t)
+    expected.pop("points")
+    expected.pop("_end_range_candidate")
+
+    class MustNotTraverse(list):
+        def __iter__(self):
+            pytest.fail("summary copied a track")
+
+    t.points = MustNotTraverse(t.points)
+    assert json.dumps(t.summary()) == json.dumps(expected)
+    rec = recorder()
+    rec.trips = [t]
+    assert rec._dump()["trips"] == rec.list_trips() == [expected]
+
+
+def test_eight_hour_track_balances_gaps_and_keeps_gps_distance_across_restart():
+    rec = recorder()
+    rec._active = Trip(id="long", started_at=T0)
+    source = []
+    for i in range(4800):
+        if i == 3240:
+            dumped = json.loads(json.dumps(rec._dump()))
+            rec = recorder()
+            rec._store.data = dumped
+            asyncio.run(rec.async_load())
+        at = T0 + 6 * i
+        lat, lon = round(31 + i * 1e-4, 6), round(121 + 0.003 * math.sin(i / 13), 6)
+        source.append([lat, lon])
+        st = SimpleNamespace(latitude_wgs=lat, longitude_wgs=lon, soc=80, get=lambda _: 40)
+        rec._add_point(st, at)
+        rec._remember_active(st, at, None)
+        rec._last_moving_ts = at
+        assert len(rec._points) <= 3000 and len(rec._active_samples) <= 3000
+    for points in (rec._points, rec.active_samples()):
+        assert points[0][3] == T0 and points[-1][3] == at
+        assert all(0 < b[3] - a[3] <= 12 for a, b in zip(points, points[1:]))
+    rec._finish(None, at, frozen=True)
+    trip, = rec.trips
+    assert trip.distance_source == "gps"
+    assert trip.distance_km == pytest.approx(track_length_km(source), abs=1e-9)
+    assert trip.distance_km > track_length_km(trip.points)
+    assert "active_unthinned_km" not in rec._dump()
+
+
+def test_track_compaction_preserves_critical_turns_and_real_gap_edges():
+    rec = recorder()
+    rec._active = Trip(id="long", started_at=T0)
+    for i in range(3600):
+        at = T0 + 6 * i + (600 if i >= 150 else 0)
+        lat, lon = 31 + min(i, 21) * 1e-4, 121 + max(0, i - 21) * 1e-4
+        st = SimpleNamespace(latitude_wgs=lat, longitude_wgs=lon, soc=80,
+                             get=lambda _: 0 if i == 77 else 40)
+        rec._add_point(st, at)
+        if 93 <= i <= 101:
+            st.latitude_wgs = st.longitude_wgs = None
+        rec._remember_active(st, at, None)
+    for points in (rec._points, rec.active_samples()):
+        kept = {p[3] - T0 for p in points}
+        assert {0, 21 * 6, 77 * 6, 149 * 6, 150 * 6 + 600} <= kept
+        assert max(b[3] - a[3] for a, b in zip(points, points[1:])) == 606
+    assert {p[3] - T0 for p in rec.active_samples() if p[0] is None} >= {93 * 6, 101 * 6}
+
+
 # ── 状态机 ──
 def test_full_trip_lifecycle():
     rec = recorder()
@@ -207,6 +276,21 @@ def test_stale_frames_do_not_add_points_but_still_end_trip():
         rec.process(frame(T0 + 60 + i * 6, odo=1000.5, soc=79, gear=0, speed=0,
                           sts=T0 * 1000), now=T0 + 60 + i * 6)
     assert rec.active is None, "重复帧仍要喂状态机 → 能收尾"
+
+
+def test_ha_same_time_park_confirms_without_counting_extra_trips_distance_or_energy():
+    rec = recorder()
+    rec.process(frame(T0, odo=1000, soc=80), now=T0)
+    rec.process(frame(T0 + 6, odo=1003, soc=79), now=T0 + 6)
+    parked = frame(T0 + 12, gear=0, speed=0, odo=1003, soc=79)
+    rec.process(parked, now=T0 + 12)
+    duplicate = frame(T0 + 12, gear=0, speed=0, odo=1006, soc=75)
+    for wall in (T0 + 72, T0 + 84, T0 + 96):
+        assert not rec.process(duplicate, now=wall)
+        assert rec.active is None
+    trip, = rec.trips
+    assert (trip.distance_km, trip.end_soc, trip.ended_at) == (3, 79, T0 + 6)
+    assert rec._last_odo == 1003 and rec._last_soc == 79
 
 
 def test_frozen_watchdog_ends_trip_and_rewinds_end_time():

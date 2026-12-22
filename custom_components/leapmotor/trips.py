@@ -40,7 +40,7 @@ import os
 import shutil
 import time
 import uuid
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:                      # 只用于类型标注 —— 让本模块能脱离 HA 运行时被导入
@@ -59,7 +59,8 @@ MIN_TRIP_KM = 0.2                # 短于这个距离的行程丢弃(挪车)
 MIN_EFFICIENCY_KM = 0.5          # 里程太短时不给"百公里能耗"(除出来的数没有意义)
 PARKED_CONFIRM_SECONDS = 60      # 停车确认窗口(至少这么久没动才算行程结束)
 FROZEN_LIMIT_SECONDS = 600       # 10 分钟没有新行驶或泊车证据，按最后移动时刻收尾
-MAX_TRACK_POINTS = 3000          # 单段轨迹点存储上限(6 秒采样 ≈ 5 小时; 超出等距抽稀)
+MAX_TRACK_POINTS = 3000          # 单段轨迹点存储上限(6 秒采样 ≈ 5 小时)
+TRACK_COMPACT_BATCH = 120        # 满后一次腾出约 12 分钟的空间，避免每帧重扫
 # 单帧总里程跳变超过这个值判为毛刺(信号异常/云端串帧), 不记账也不立基线。
 # 依据: 对照 mate 的 `_RECONSTRUCT_MAX_TRIP_KM`(1500 km) —— 一次未观测区间再长,
 # 也不该长到 1500 km; 真跳这么大只能是脏数据。
@@ -224,6 +225,40 @@ def downsample(points: list, max_points: int) -> list:
     return out
 
 
+def _track_priority(a: list, b: list, c: list) -> tuple[float, bool]:
+    """丢掉 b 会留下多长的空窗？间隔相同时优先保留急转、停走和 GPS 信号变化。"""
+    if (len(a) < 4 or len(c) < 4 or not isinstance(a[3], (int, float))
+            or not isinstance(c[3], (int, float)) or not c[3] > a[3]):
+        return math.inf, True  # 旧版点可能没有时间
+    span = c[3] - a[3]
+    if len(b) < 3:
+        return span, True
+    if (b[2] == 0) != (a[2] == 0) or (b[2] == 0) != (c[2] == 0):
+        return span, True
+    if a[0] is None and b[0] is None and c[0] is None:
+        return span, False
+    if not all(isinstance(v, (float, int)) for v in (a[0], a[1], b[0], b[1], c[0], c[1])):
+        return span, True
+    # 局部平面近似，叉积绝对值大于点积表示方向变化超过 45 度。
+    scale = math.cos(math.radians(b[0]))
+    x1, y1 = (b[1] - a[1]) * scale, b[0] - a[0]
+    x2, y2 = (c[1] - b[1]) * scale, c[0] - b[0]
+    return span, abs(x1 * y2 - y1 * x2) > x1 * x2 + y1 * y2
+
+
+def _compact_track(points: list) -> None:
+    """只从密集区挑选不相邻的内点，保留首尾和真实缺口两侧。"""
+    candidates = range(1, len(points) - 1)
+    remove = set()
+    for i in sorted(candidates, key=lambda i: _track_priority(points[i-1], points[i], points[i+1])):
+        if i - 1 in remove or i + 1 in remove:
+            continue
+        remove.add(i)
+        if len(remove) >= TRACK_COMPACT_BATCH:
+            break
+    points[:] = [point for i, point in enumerate(points) if i not in remove]
+
+
 def reconstruction_duration_min(distance_km: float | None,
                                 seconds: float | None) -> float | None:
     """补记行程的时长: 观测区间秒数 → 分钟; **隐含均速不合理时返回 None**。
@@ -350,7 +385,17 @@ class Trip:
 
     def summary(self) -> dict[str, Any]:
         """不含轨迹点的摘要(给列表/属性用)。"""
-        return {k: v for k, v in asdict(self).items() if k not in ("points", "_end_range_candidate")}
+        return {key: getattr(self, key) for key in _SUMMARY_FIELDS}
+
+
+# Only scalar fields are public. Never traverse points or publish internal state.
+_SUMMARY_FIELDS = (
+    "id", "started_at", "ended_at", "distance_km", "duration_min", "start_soc", "end_soc",
+    "start_odo", "end_odo", "energy_kwh", "efficiency", "avg_speed_kmh", "start_lat",
+    "start_lon", "end_lat", "end_lon", "distance_source", "reconstructed", "frozen",
+    "approx_time", "gap_seconds", "point_count", "manually_ended", "track_dropped",
+    "start_range_km", "end_range_km", "start_range_basis", "end_range_basis",
+)
 
 
 class TripRecorder:
@@ -383,6 +428,7 @@ class TripRecorder:
         self.gaps: list[dict[str, Any]] = []          # 无法归属的里程(期间充过电)
         self._active: Trip | None = None
         self._points: list[list[float]] = []
+        self._unthinned_km: float | None = None  # 首次压缩前计算，之后逐点累加
         # Unlike the HA map track, the active ledger retains repeated coordinates
         # and readings without GPS. It holds only the current drive's samples.
         self._active_samples: list[list] = []
@@ -461,6 +507,10 @@ class TripRecorder:
         if self._active:
             saved = data.get("active_samples")
             self._active_samples = list(saved if isinstance(saved, list) else self._points)
+            distance = data.get("active_unthinned_km")
+            if (coords_v == COORDS_VERSION and isinstance(distance, (int, float))
+                    and math.isfinite(distance) and distance >= 0):
+                self._unthinned_km = distance
         # ── 轨迹分片迁移(旧布局把轨迹点存在索引里) + 常驻月预热 ──
         migrated = await self._migrate_to_shards()
         if migrated:
@@ -490,8 +540,11 @@ class TripRecorder:
             "coords_version": COORDS_VERSION,
             # 轨迹分片布局版本: 缺失 = 旧布局(轨迹点在 trips[].points 里), 加载时迁移
             "shard_version": SHARD_VERSION,
-            "active": {**asdict(active), "points": points} if active is not None else None,
-            "active_samples": self._active_samples if active is not None else [],
+            "active": {**active.summary(), "_end_range_candidate": active._end_range_candidate,
+                       "points": list(points)} if active is not None else None,
+            "active_samples": list(self._active_samples) if active is not None else [],
+            **({"active_unthinned_km": self._unthinned_km}
+               if active is not None and self._unthinned_km is not None else {}),
         }
 
     def _save_soon(self, delay: int = 5) -> None:
@@ -685,8 +738,8 @@ class TripRecorder:
         self._last_frame_wall = now
         prev_pos = self._prev_pos                  # 更新前先留下"上一帧的位置"
         lat_now, lon_now = st.latitude_wgs, st.longitude_wgs
-        if lat_now is not None and lon_now is not None:
-            self._prev_pos = (lat_now, lon_now)    # 含重复帧: 它就是"最后已知位置"
+        if not stale and lat_now is not None and lon_now is not None:
+            self._prev_pos = (lat_now, lon_now)
         if frame_ts is not None:
             self._last_frame_ts = frame_ts
             # 帧基准落盘心跳: 重启后云端常先把**同一帧**再回一遍, 落过盘才认得出它是重复帧
@@ -699,8 +752,8 @@ class TripRecorder:
             self._last_fresh_wall = now
         frame_time = (frame_ts / 1000.0) if frame_ts else now
         range_frame = not stale and frame_ts is not None
-        soc = st.soc
-        odo = self._guard_odometer(st.get("odometer"), fresh=not stale, now=now)
+        soc = self._last_soc if stale else st.soc
+        odo = self._last_odo if stale else self._guard_odometer(st.get("odometer"), fresh=True, now=now)
         # 注意: `_last_soc` / `_last_odo` 是"**上一帧**的值", 漏采补记要拿它做对比,
         # 所以只能在函数末尾更新 —— 之前把它提前更新, 导致能耗算成 0、"期间充过电"判不出来。
         prev_soc, prev_odo = self._last_soc, self._last_odo
@@ -761,7 +814,7 @@ class TripRecorder:
             # 直接 `bool(charge_connection)` 会把 1149=5 当成"插着枪", 而 5 其实是**非连接**
             # (真机: 没插枪时 0↔5 交替) —— 那样会把正常停车当成插枪、行程被提前切断。
             if plugged or (now - self._parked_since) >= self._confirm_seconds():
-                self._finish(st, now, frozen=False, odo=odo)
+                self._finish(None if stale else st, now, frozen=False, odo=odo)
         else:
             self._parked_since = None
         self._last_odo = odo if odo is not None else prev_odo
@@ -836,6 +889,7 @@ class TripRecorder:
             start_lon=st.longitude_wgs,
         )
         self._points = []
+        self._unthinned_km = None
         self._active_samples = []
         self._started_wall = now
         self._last_moving_ts = frame_time
@@ -862,9 +916,14 @@ class TripRecorder:
         # [lat, lon, speed], 卡片按长度兼容, 不受影响。
         speed = round(float(st.get("speed") or 0.0), 1)
         ts = round(float(now), 1) if now else None
+        if self._unthinned_km is not None and self._points:
+            last = self._points[-1]
+            self._unthinned_km += haversine_km(last[0], last[1], lat, lon)
         self._points.append([lat, lon, speed, ts, st.soc])
         if len(self._points) > MAX_TRACK_POINTS:
-            self._points = downsample(self._points, MAX_TRACK_POINTS)
+            if self._unthinned_km is None:
+                self._unthinned_km = track_length_km(self._points) or 0.0
+            _compact_track(self._points)
 
     def _remember_active(self, st, frame_time: float, odo: float | None) -> None:
         """Use vehicle report time for the live ledger and never carry GPS forward."""
@@ -880,7 +939,7 @@ class TripRecorder:
             lat = lon = None
         self._active_samples.append([lat, lon, st.get("speed"), frame_time, st.soc, odo])
         if len(self._active_samples) > MAX_TRACK_POINTS:
-            self._active_samples = downsample(self._active_samples, MAX_TRACK_POINTS)
+            _compact_track(self._active_samples)
 
     def active_samples(self) -> list:
         return list(self._active_samples) if self._active is not None else []
@@ -951,8 +1010,9 @@ class TripRecorder:
         odo_delta = None
         if trip.start_odo is not None and trip.end_odo is not None:
             odo_delta = trip.end_odo - trip.start_odo
-        trip.distance_km, trip.distance_source = pick_distance_with_source(
-            odo_delta, track_length_km(trip.points))
+        gps_km = self._unthinned_km if self._unthinned_km is not None else track_length_km(trip.points)
+        self._unthinned_km = None
+        trip.distance_km, trip.distance_source = pick_distance_with_source(odo_delta, gps_km)
         trip.duration_min = (trip.ended_at - trip.started_at) / 60.0
         if trip.start_soc is not None and trip.end_soc is not None:
             energy = (trip.start_soc - trip.end_soc) / 100.0 * self.capacity_kwh
