@@ -371,12 +371,13 @@ class Collector:
         self._retry_write_at = time.monotonic() + 60
         self._record.pending.clear()
         self.sampling = self._saved_sampling.copy()
-        await self._remember_interruption(now)
         # A failed ledger transaction may have advanced the mutable odometer,
-        # track or charge integrator. Reload only committed rows before resuming.
+        # or the ledger committed an outbox that the archive has not applied.
+        # Mark both cases before even the interruption write can be cancelled.
         self._needs_reload = True
+        await self._remember_interruption(now)
         with suppress(Exception):
-            await self._load_recorders()
+            await finish_write(self._load_recorders())
 
     def _seal(self, now):
         previous = self._last_completed()
@@ -386,8 +387,12 @@ class Collector:
 
     async def recover_interruption(self, now):
         marker = self.interrupted
-        if not marker:
-            return
+        if marker:
+            # Keep the poll lock until replay, sealing and the new boundary
+            # commit have all settled, even if a caller leaves mid-recovery.
+            await finish_write(self._recover_interruption(now, marker))
+
+    async def _recover_interruption(self, now, marker):
         try:
             if self._needs_reload:
                 await self._load_recorders()
@@ -397,9 +402,9 @@ class Collector:
                 await self._commit_links(self._links(before, associations["observation"]))
             last = self.sampling.get("last_at") or marker["at"]
             end = max(last, marker["through"], int(now * 1000))
-            links = self._seal(last / 1000)
             reason = marker["reason"]
             await self.archive("record_interruption", self.sync_vehicle_id, marker["id"], marker["at"], reason)
+            links = self._seal(last / 1000)
             if reason == "unclean_shutdown":
                 self.sampling.update(possible_gaps=self.sampling.get("possible_gaps", 0) + 1,
                                      possible_gap=[last, end])
@@ -414,7 +419,7 @@ class Collector:
                                  watermark=max(watermark, self.sampling.get("watermark") or 0))
             del self.sampling["interruption"]
             self._save_health()
-            await finish_write(self._commit_links(links))
+            await self._commit_links(links)
             self.record_problem = self._pending_pause
         except Exception:
             await self._storage_failure(now)

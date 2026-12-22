@@ -213,6 +213,74 @@ def test_call_cancellation_cannot_leave_a_writer_running_after_poll_lock(tmp_pat
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("kind", ["trip", "charge"])
+@pytest.mark.parametrize("cut", ["mark_failure", "record_interruption"])
+def test_cancellation_during_error_handling_keeps_committed_members_and_boundaries(tmp_path, monkeypatch, kind, cut):
+    async def run():
+        async with instance(config(tmp_path)) as (rt, car):
+            started, release = Event(), Event()
+            write, call = rt.db.write, car.archive
+            start = time.time() - 90
+            failed = []
+
+            async def append(step):
+                async with car._poll:
+                    await feed(car, start + step * 6, 1200 + (step * .3 if kind == "trip" else 0),
+                               driving=kind == "trip", charging=kind == "charge", step=step)
+
+            for step in range(5):
+                await append(step)
+            rid = car.trips.active.id if kind == "trip" else car.charges.active["id"]
+
+            def block_marker(values):
+                if cut == "mark_failure" and (values.get(car._health_key) or {}).get("interruption"):
+                    started.set()
+                    assert release.wait(6)
+                write(values)
+
+            async def interrupt(op, *args):
+                if op == "associate_observation" and not failed:
+                    failed.append(args[3])
+                    raise OSError("synthetic failure after committing the sixth sample")
+                if cut == "record_interruption" and op == "record_interruption":
+                    started.set()
+                    assert await asyncio.to_thread(release.wait, 6)
+                return await call(op, *args)
+
+            async def recovery():
+                async with car._poll:
+                    await car.recover_interruption(start + 40)
+
+            with monkeypatch.context() as fault:
+                fault.setattr(rt.db, "write", block_marker)
+                fault.setattr(car, "archive", interrupt)
+                if cut == "mark_failure":
+                    task = asyncio.create_task(append(5))
+                else:
+                    with pytest.raises(OSError):
+                        await append(5)
+                    task = asyncio.create_task(recovery())
+                try:
+                    assert await asyncio.to_thread(started.wait, 4)
+                    task.cancel()
+                    await asyncio.sleep(0)
+                finally:
+                    release.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+
+            await recovery()
+            assert not car.interrupted and not rt.db.read(car._outbox)
+            assert rt.db.read(car._health_key)["gaps"] == 1
+            page = await car.archive("membership_page", car.sync_vehicle_id, kind, rid)
+            assert page["observation_count"] == page["membership_revision"] == 6
+            assert page["observation_ids"][-1] == failed[0]
+            rows = await car.archive("records_page", car.sync_vehicle_id)
+            assert next(r for r in rows["records"] if r["record_id"] == rid)["phase"] == "partial"
+
+    asyncio.run(run())
+
+
 def test_sqlcipher_reader_backup_restore_and_cancelled_maintenance_drain(tmp_path, monkeypatch):
     async def run():
         cfg = config(tmp_path)
