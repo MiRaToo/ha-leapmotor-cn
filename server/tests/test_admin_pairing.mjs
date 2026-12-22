@@ -7,6 +7,35 @@ import { runInNewContext } from 'node:vm';
 
 const read = name => readFileSync(new URL('../static/' + name, import.meta.url), 'utf8');
 
+test('storage estimates use real backup sizes and handle missing, declining and over-limit data', () => {
+  let values;
+  const context = {
+    document: {
+      getElementById: () => ({ addEventListener() {}, replaceChildren(...nodes) {
+        values = nodes.flatMap(n => n.children || [n]).map(n => n.textContent);
+      } }),
+      createElement: () => ({ append(...nodes) { (this.children ??= []).push(...nodes); } }),
+    },
+    window: { addEventListener() {} },
+  };
+  runInNewContext(read('admin.js'), context);
+  const field = label => values[values.indexOf(label) + 1];
+  context.renderStorage({ used_bytes: null, backup_limit_bytes: 2048 });
+  assert.equal(field('单包估算余量'), '未知');
+  assert.equal(field('最近单包大小'), '未知');
+  assert.match(field('备份日均变化'), /至少一天/);
+  context.renderStorage({ used_bytes: 1024, backup_limit_bytes: 2048, last_backup_bytes: 800,
+    backup_change_per_day: -55 });
+  assert.equal(field('最近单包大小'), '800 B');
+  assert.equal(field('单包估算余量'), '1 KiB');
+  assert.equal(field('备份日均变化'), '−55 B');
+  context.renderStorage({ used_bytes: 4096, backup_limit_bytes: 2048, backup_change_per_day: 2048,
+    warnings: ['backup_limit'] });
+  assert.equal(field('单包估算余量'), '0 B');
+  assert.equal(field('备份日均变化'), '+2 KiB');
+  assert.match(values.at(-1), /命令行分卷导出/);
+});
+
 test('dashboard, backup and restore use the dedicated header without credentials in URLs or payloads', async () => {
   const nodes = {}, calls = [];
   const context = {

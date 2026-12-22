@@ -9,7 +9,7 @@ import time
 from uuid import uuid4
 
 from .account import Account
-from .backup import snapshot, storage_health
+from .backup import backup_marker, snapshot, storage_health
 from .collector import Collector
 from .leap.app_journal import Journal
 from .leap.app_phone_cloud import CloudPhoneProvider
@@ -89,7 +89,7 @@ class Runtime:
                     await asyncio.gather(asyncio.shield(self._grants_task), return_exceptions=True)
             await self._checkpoint()
             await finish_write(asyncio.to_thread(snapshot, self.config, output))
-            self.db.write({"last_backup_at": now_ms()})
+            self.db.write(backup_marker(self.db, now_ms(), output.stat().st_size))
         finally:
             self._maintenance = False
             self._maintenance_done.set()

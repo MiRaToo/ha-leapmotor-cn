@@ -26,6 +26,7 @@
 !server/__main__.py
 !server/account.py
 !server/backup.py
+!server/volume_backup.py
 !server/collector.py
 !server/http.py
 !server/runtime.py

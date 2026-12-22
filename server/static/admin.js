@@ -181,22 +181,29 @@ function bytes(value) {
 function renderStorage(storage = {}) {
   const list = node('dl');
   const stamp = value => Number.isSafeInteger(value) && value > 0 ? when(value) : '未知';
+  const left = [storage.backup_limit_bytes, storage.used_bytes].every(n => Number.isSafeInteger(n) && n >= 0)
+    ? Math.max(0, storage.backup_limit_bytes - storage.used_bytes) : null;
+  const change = storage.backup_change_per_day;
   for (const [label, value] of [
     ['加密档案及工作文件', bytes(storage.used_bytes)],
     ['文件系统可用', bytes(storage.free_bytes)],
     ['最近写入账本', stamp(storage.last_ledger_at)],
     ['管理台生成备份', stamp(storage.last_backup_at)],
+    ['最近单包大小', bytes(storage.last_backup_bytes)],
+    ['单包估算余量', bytes(left)],
+    ['备份日均变化', Number.isSafeInteger(change)
+      ? (change > 0 ? '+' : change < 0 ? '−' : '') + bytes(Math.abs(change)) : '需两次相隔至少一天的备份'],
   ]) list.append(node('dt', label), node('dd', value));
   const messages = {
     low_space: '可用空间低于建议预留量。请先检查配额并扩容，避免写入中断。',
-    backup_limit: '当前用量已接近或超过单包上限。实际备份大小可能不同，请尽快核对并安排备份。',
+    backup_limit: '当前用量已接近或超过单包上限。请尽快备份。有数据目录访问权限时，可停机后用命令行分卷导出。',
     backup_missing: '本管理台暂无备份导出记录。请确认已有外部备份，或下载加密备份。',
     backup_due: '管理台上次生成备份已满 7 天。请确认外部备份或重新下载。',
   };
   const reserve = storage.temporary_bytes == null ? '导出前请核对临时空间。' :
     '建议为导出预留至少 ' + bytes(storage.temporary_bytes) + '。';
   $('storage').replaceChildren(list,
-    node('small', '单个备份上限 ' + bytes(storage.backup_limit_bytes) + '。' + reserve),
+    node('small', '单个备份上限 ' + bytes(storage.backup_limit_bytes) + '。余量按工作文件估算，实际包大小可能不同。' + reserve),
     ...(storage.warnings || []).filter(key => Object.hasOwn(messages, key))
       .map(key => node('small', messages[key], key.startsWith('backup_') && key !== 'backup_limit' ? '' : 'warning')));
 }

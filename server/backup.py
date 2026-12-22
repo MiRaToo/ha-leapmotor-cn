@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from argparse import ArgumentParser
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from hashlib import sha256
 import hmac
@@ -22,7 +22,8 @@ MAX_BYTES = 2 * 1024**3
 _CHUNK = 256 * 1024
 _TABLES = {"service.sqlite": "settings", "archive.sqlite": "observations", "commands.sqlite": "commands"}
 _REQUIRED = {"service.sqlite", "archive.sqlite"}
-_REMIND_AFTER_MS = 7 * 86_400_000
+_DAY_MS = 86_400_000
+_REMIND_AFTER_MS = 7 * _DAY_MS
 
 
 def _database_bytes(directory: Path):
@@ -42,6 +43,26 @@ def _database_bytes(directory: Path):
                 return None
             total += item.st_size
     return total
+
+
+def _backup_sizes(database: Database):
+    rows = database.read("backup_sizes")
+    if not isinstance(rows, list) or len(rows) > 8:
+        return []
+    previous = 0
+    for row in rows:
+        if not (isinstance(row, list) and len(row) == 2 and type(row[0]) is int
+                and previous < row[0] <= 8_640_000_000_000_000 and type(row[1]) is int
+                and 0 < row[1] <= MAX_BYTES):
+            return []
+        previous = row[0]
+    return rows
+
+
+def backup_marker(database: Database, stamp: int, size: int):
+    """Keep at most eight successful managed ZIP sizes, one per UTC day."""
+    rows = [row for row in _backup_sizes(database) if row[0] // _DAY_MS < stamp // _DAY_MS]
+    return {"last_backup_at": stamp, "backup_sizes": [*rows[-7:], [stamp, size]]}
 
 
 def storage_health(database: Database, now_ms: int):
@@ -69,9 +90,16 @@ def storage_health(database: Database, now_ms: int):
         warnings.append("backup_missing")
     elif backup and now_ms - backup >= _REMIND_AFTER_MS:
         warnings.append("backup_due")
-    return {"used_bytes": used, "free_bytes": free, "temporary_bytes": temporary,
-            "last_ledger_at": ledger, "last_backup_at": backup,
-            "backup_limit_bytes": MAX_BYTES, "warnings": warnings}
+    result = {"used_bytes": used, "free_bytes": free, "temporary_bytes": temporary,
+              "last_ledger_at": ledger, "last_backup_at": backup,
+              "backup_limit_bytes": MAX_BYTES, "warnings": warnings}
+    sizes = _backup_sizes(database)
+    if sizes and sizes[-1][0] == backup:
+        result["last_backup_bytes"] = sizes[-1][1]
+        span = backup - sizes[0][0]
+        if span >= _DAY_MS:
+            result["backup_change_per_day"] = round((sizes[-1][1] - sizes[0][1]) * _DAY_MS / span)
+    return result
 
 
 class InvalidBackup(ValueError):
@@ -98,7 +126,7 @@ def _offline_identity(db, simulated):
     # A backup is a record migration, never an authorization transfer.
     db.execute("PRAGMA secure_delete=ON")
     with db:
-        db.execute("DELETE FROM settings WHERE name IN ('account','reauth','last_backup_at') "
+        db.execute("DELETE FROM settings WHERE name IN ('account','reauth','last_backup_at','backup_sizes') "
                    "OR name LIKE 'running:%'")
         db.execute("DELETE FROM devices")
         db.execute("DELETE FROM invitations")
@@ -123,6 +151,20 @@ def _copy(source, target):
     return {"size": size, "sha256": digest.hexdigest()}
 
 
+def _database_copy(config: Config, target: Path):
+    """Export one committed database to an encrypted, private working copy."""
+    name = target.name
+    source = config.directory / name
+    _check(not source.is_symlink() and source.is_file())
+    with closing(open_database(source, config.key, existing=True)) as src, closing(open_database(target, config.key)) as dst:
+        src.backup(dst)
+        dst.execute("PRAGMA journal_mode=DELETE")
+        if name == "service.sqlite":
+            _offline_identity(dst, config.simulation)
+        _validate(dst, name)
+    target.chmod(0o600)
+
+
 def snapshot(config: Config, output: Path):
     """Caller owns ProcessLock and has drained all in-flight recorder/command writes."""
     _check(all((config.directory / name).is_file() for name in _REQUIRED))
@@ -135,14 +177,8 @@ def snapshot(config: Config, output: Path):
                 source = config.directory / name
                 if not source.is_file():
                     continue
-                _check(not source.is_symlink())
                 target = Path(tmp) / name
-                with closing(open_database(source, config.key)) as src, closing(open_database(target, config.key)) as dst:
-                    src.backup(dst)
-                    dst.execute("PRAGMA journal_mode=DELETE")
-                    if name == "service.sqlite":
-                        _offline_identity(dst, config.simulation)
-                    _validate(dst, name)
+                _database_copy(config, target)
                 _check(path.stat().st_size + target.stat().st_size <= MAX_BYTES)
                 with target.open("rb") as reader, archive.open(name, "w", force_zip64=True) as writer:
                     manifest["files"][name] = _copy(reader, writer)
@@ -169,17 +205,40 @@ def snapshot(config: Config, output: Path):
                     raise
 
 
-def restore(config: Config, source: Path) -> str:
-    """Validate in a private staging directory and publish as a NEW selectable data set."""
-    _check(0 < source.stat().st_size <= MAX_BYTES)
+@contextmanager
+def _staged_restore(config):
+    """Only publish validated, detached records. Never reuse the source identity."""
     parent = config.base
     parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     ref = secrets.token_hex(12)
     target = parent / ("import-" + ref)
-    with TemporaryDirectory(dir=parent, prefix=".restore-") as tmp, ZipFile(source, "r") as archive:
+    with TemporaryDirectory(dir=parent, prefix=".restore-") as tmp:
         stage = Path(tmp) / "staged"
+        stage.mkdir(mode=0o700)
         directory = stage / config.subdir
-        directory.mkdir(mode=0o700, parents=True)
+        directory.mkdir(mode=0o700)
+        yield directory, ref
+        for name in _TABLES:
+            path = directory / name
+            if not path.is_file() and name not in _REQUIRED:
+                continue
+            path.chmod(0o600)
+            with closing(open_database(path, config.key, existing=True)) as db:
+                _validate(db, name)
+                if name == "service.sqlite":
+                    _offline_identity(db, config.simulation)
+        restored = replace(config, directory=directory)
+        check_installation(restored)
+        with closing(Database(restored)) as db:
+            _check(not db.devices() and not db.read("account") and db.instance)
+        _check(not target.exists())
+        stage.rename(target)
+
+
+def restore(config: Config, source: Path) -> str:
+    """Validate in a private staging directory and publish as a NEW selectable data set."""
+    _check(0 < source.stat().st_size <= MAX_BYTES)
+    with _staged_restore(config) as (directory, ref), ZipFile(source, "r") as archive:
         names = archive.namelist()
         _check(len(names) == len(set(names)) and 4 <= len(names) <= 5)
         _check({"manifest.json", "signature"} <= set(names))
@@ -198,39 +257,37 @@ def restore(config: Config, source: Path) -> str:
             dest = directory / name
             with archive.open(name) as reader, dest.open("xb") as writer:
                 _check(_copy(reader, writer) == metadata)
-            with closing(open_database(dest, config.key)) as db:
-                _validate(db, name)
-                if name == "service.sqlite":
-                    _offline_identity(db, config.simulation)
-        restored = replace(config, directory=directory)
-        check_installation(restored)
-        db = Database(restored)
-        try:
-            _check(not db.devices() and not db.read("account") and db.instance)
-        finally:
-            db.close()
-        _check(not target.exists())
-        stage.rename(target)
     return ref
 
 
 def main():
     os.umask(0o077)
     parser = ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=("export", "import"))
-    parser.add_argument("file", type=Path)
+    parser.add_argument("operation", choices=("export", "import", "export-volumes", "import-volumes"))
+    parser.add_argument("file", type=Path, help="单个备份文件，分卷模式使用目录")
+    parser.add_argument("--part-mib", type=int, help="每个加密分卷的大小上限，默认 256 MiB")
     args = parser.parse_args()
+    if args.part_mib is not None and (args.operation != "export-volumes" or not 1 <= args.part_mib <= 2048):
+        parser.error("--part-mib 仅用于 export-volumes，范围 1 到 2048。")
     try:
         config = Config.from_env()
-        if args.operation == "export":
+        if args.operation in ("export", "export-volumes"):
             lock = ProcessLock(config.directory)
             try:
-                snapshot(config, args.file)
+                if args.operation == "export-volumes":
+                    from .volume_backup import snapshot_volumes
+                    snapshot_volumes(config, args.file, part_bytes=(args.part_mib or 256) * 1024**2)
+                else:
+                    snapshot(config, args.file)
             finally:
                 lock.close()
             print("已导出加密备份。请单独保管原数据密钥。")
         else:
-            ref = restore(config, args.file)
+            if args.operation == "import-volumes":
+                from .volume_backup import restore_volumes
+                ref = restore_volumes(config, args.file)
+            else:
+                ref = restore(config, args.file)
             print("已校验并恢复到新目录。切换之前请先停用旧实例，再配置 LEAPMORE_RESTORE_ID=" + ref)
     except Exception:
         raise SystemExit("未完成备份操作，请检查文件、密钥、运行模式、剩余容量和独占锁。原实例保留。") from None

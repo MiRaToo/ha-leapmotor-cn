@@ -46,6 +46,16 @@ docker compose ps
 
 管理台下载的加密备份含私人档案，请与数据密钥分开保管。恢复需要相同密钥、运行模式和模拟场景。先在「恢复到新目录」上传文件并核验，记下原有恢复编号或空值，停用旧实例后把 `LEAPMORE_RESTORE_ID` 改成新编号再启动。恢复后默认暂停采集，核对车辆与历史后重新登录、配对并逐车启用。回退时停止新实例，恢复旧编号或空值，核对旧设备授权。两个目录的新增记录不会自动合并。
 
+管理台单包上限 2 GiB，余量按当前工作文件估算。成功生成过两次相隔至少 24 小时的备份后，可查看单包大小的日均变化。接近上限时可在空闲时段停机，按月分区并离线分卷。停机期间无法采集。准备仅容器用户（UID 1000）和管理员可访问的宿主机目录，下例使用 `/srv/leapmore-backups`。建议为导出预留约当前用量的 3 倍再加 64 MiB。导入还需为新目录和最大月分区预留空间。
+
+```sh
+docker compose stop leapmore
+docker compose run --rm -v /srv/leapmore-backups:/backup --entrypoint python leapmore -m server.backup export-volumes /backup/new-set --part-mib 256
+docker compose run --rm -v /srv/leapmore-backups:/backup:ro --entrypoint python leapmore -m server.backup import-volumes /backup/new-set
+```
+
+第一条分卷命令要求 `new-set` 尚不存在。第二条在原数据卷内生成独立的恢复目录，演练时可保留原编号并执行 `docker compose up -d` 恢复原服务。单卷可选 1 至 2048 MiB，默认 256 MiB，整套最多 8192 卷。原始采样按北京时间月份分区，所有数据库均可继续切分。请保留整套分卷、清单和签名。恢复要使用支持分卷的命令行工具，管理台和旧版工具仍用单包。
+
 分发和网络服务请保留随附的 [AGPL-3.0 许可证](../LICENSE) 与对应版本源码。
 
 ## 合并诊断
