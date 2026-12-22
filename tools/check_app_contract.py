@@ -38,8 +38,10 @@ assert.deepEqual(restrictVehicle(car, samples.reduced).grants, {
 assert.equal(backendState(samples.reduced, car).odometer, null);
 assert.throws(() => backendRecordingState(samples.reduced, car.id, true));
 
-// Replace only the mobile transport and its local persistence. Exercise the
-// real sync, pagination, member and projection code with the Python replies.
+// Production reads and writes run against an isolated in-memory IndexedDB.
+// An older checkout still returns the whole archive from syncArchive.
+const usesBlocks = fs.existsSync('./src/data/ha/archiveStore.ts');
+if (usesBlocks) await import('fake-indexeddb/auto');
 const replacements = {
   './socket.ts': `export class ArchiveError extends Error {}
     export function usingHASocket() { throw new Error('unexpected legacy request'); }`,
@@ -54,11 +56,30 @@ const replacements = {
     };`,
 };
 registerHooks({ resolve(name, context, next) {
-  if (context.parentURL?.endsWith('/ha/archive.ts') && Object.hasOwn(replacements, name))
+  if ((context.parentURL?.endsWith('/ha/archive.ts') || context.parentURL?.endsWith('/ha/archiveStore.ts'))
+      && Object.hasOwn(replacements, name) && (!usesBlocks || name !== '../localDatabase.ts'))
     return { url: 'data:text/javascript,' + encodeURIComponent(replacements[name]), shortCircuit: true };
   return next(name, context);
 } });
 const { syncArchive, archiveVehicles } = await import('./src/data/ha/archive.ts');
+async function readArchive(snapshot, signal) {
+  if (!usesBlocks) return snapshot;
+  const { archiveReader } = await import('./src/data/ha/archiveStore.ts');
+  const reader = archiveReader(snapshot, signal);
+  const data = { cursor: reader.cursor, records: {}, membership: {}, observations: {}, events: {} };
+  for (const table of ['observations', 'events']) {
+    for await (const block of reader[table]()) Object.assign(data[table], block);
+    assert.equal(Object.keys(data[table]).length, snapshot[table].count);
+  }
+  for await (const group of reader.records()) {
+    for (const { key, record, membership } of group) {
+      data.records[key] = record;
+      if (membership) data.membership[key] = membership;
+    }
+  }
+  await reader.verify();
+  return data;
+}
 for (const sample of samples.archives) {
   const connection = { url: 'https://test.invalid', accountScope: 'test', vehicles: [car] };
   const config = { url: connection.url, backendVehicle: car.id, backendScope: 'test',
@@ -72,13 +93,13 @@ for (const sample of samples.archives) {
   } };
   const vehicles = await archiveVehicles(config, signal);
   assert.deepEqual(vehicles.map(v => v.vin), [car.vin]);
-  const archive = await syncArchive(config, vehicles[0].vehicle_id, signal);
+  const archive = await readArchive(await syncArchive(config, vehicles[0].vehicle_id, signal), signal);
   assert.equal(Object.keys(archive.events).length, 152);
   assert.equal(archive.membership['trip:t'].observation_ids.length, 151);
   const trip = deriveArchive(archive).trips.find(t => t.id === 'archive-t-t');
   assert.ok(trip?.batteryTemperatures.length);
   assert.equal(trip.route.length > 0, !sample.hidden);
-  const updated = await syncArchive(config, vehicles[0].vehicle_id, signal);
+  const updated = await readArchive(await syncArchive(config, vehicles[0].vehicle_id, signal), signal);
   assert.equal(Object.keys(updated.events).length, 153);
   assert.equal(sample.calls.length, 0);
 }
