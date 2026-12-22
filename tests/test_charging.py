@@ -10,7 +10,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "custom_components/leapmotor"))
 from charging import ChargeRecorder, MAX_GAP_SECONDS, validate_tariff, interval_buckets, session_tariff
-from api_client import CarState
+from api_client import CarState, parse_car_state, parse_t03_car_state
 
 ZONE = ZoneInfo("Asia/Hong_Kong")
 
@@ -258,6 +258,106 @@ def test_repeated_old_frames_cannot_keep_charge_running_forever():
     assert v["active"] is False and v["sessions"][0]["partial"] is True
     rec.process(frame(T0+60),now=T0+60+MAX_GAP_SECONDS+1)
     assert rec.active is None and rec.sessions[-1]["reason"]=="遥测中断"
+
+
+def reported_frame(collected, report):
+    return parse_car_state({"code": 0, "data": {
+        "collectTime": int(collected * 1000),
+        "signalMap": {"sts": report, "1204": 40, "1149": 1, "1010": 0,
+                      "1177": 360, "1178": 18},
+    }})
+
+
+def test_old_report_with_advancing_collection_never_starts_a_charge():
+    rec = recorder()
+    for offset in range(0, 3601, 6):
+        feed(rec, reported_frame(T0 + offset, int((T0 - 7200) * 1000)))
+    assert rec.active is None and rec.sessions == []
+    assert rec.revision == 0
+
+
+def test_report_clock_prevents_duplicates_and_backwards_samples_without_losing_slow_reports():
+    rec = recorder()
+    for poll, reported in ((0, 0), (6, 0), (12, -10), (18, 0), (24, 20)):
+        feed(rec, reported_frame(T0 + poll, int(T0 + reported)))  # seconds, not milliseconds
+    assert [p[0] for p in rec.active["power_samples"]] == [T0, T0 + 20]
+    assert rec.active["intervals"] == [[T0, T0 + 20, pytest.approx(.036), "power"]]
+    assert rec.revision == 2
+
+
+def test_legacy_signal_and_c10_source_timestamps_keep_original_report_time():
+    rec = recorder()
+    old = frame(T0 + 5)
+    old.signals["signal_time"] = int(T0 * 1000)
+    feed(rec, old)
+    source = reported_frame(T0 + 65, None)
+    source.source_timestamps["sts"] = datetime.fromtimestamp(T0 + 60, ZONE).isoformat()
+    feed(rec, source)
+    feed(rec, reported_frame(T0 + 120, None))
+    assert [p[0] for p in rec.active["power_samples"]] == [T0, T0 + 60, T0 + 120]
+    assert sum(i[2] for i in rec.active["intervals"]) == pytest.approx(.212)
+
+
+def test_reload_keeps_old_ledger_and_rejects_replayed_report_with_newer_collection():
+    old = recorder()
+    feed(old, frame(T0), frame(T0 + 60), frame(T0 + 120, charging=0))
+    history = old.sessions[0].copy()
+    rec = ChargeRecorder(None, "TEST", 70, store=old._store, timezone=ZONE)
+    asyncio.run(rec.async_load())
+    feed(rec, reported_frame(T0 + 150, int((T0 + 60) * 1000)))
+    assert rec.active is None and rec.sessions == [history]
+    feed(rec, reported_frame(T0 + 180, int((T0 + 170) * 1000)))
+    assert rec.active["started_at"] == T0 + 170 and not rec.active["intervals"]
+    assert rec.sessions == [history]
+
+
+@pytest.mark.parametrize("stale_report", [6, -7200])
+def test_charge_recovery_does_not_bill_frozen_gap(stale_report):
+    rec = recorder()
+    for offset in (0, 6):
+        feed(rec, reported_frame(T0 + offset, int((T0 + offset) * 1000)))
+    gap = MAX_GAP_SECONDS + 12 if stale_report == 6 else 60
+    for offset in range(12, gap, 6):
+        feed(rec, reported_frame(T0 + offset, int((T0 + stale_report) * 1000)))
+    for offset in (gap, gap + 6):
+        feed(rec, reported_frame(T0 + offset, int((T0 + offset) * 1000)))
+    assert rec.sessions[0]["ended_at"] == T0 + 6 and rec.sessions[0]["partial"]
+    assert rec.active["started_at"] == T0 + gap
+    assert sum(i[2] for s in [*rec.sessions, rec.active] for i in s["intervals"]) == pytest.approx(.0216)
+
+
+@pytest.mark.parametrize("bad", ["invalid", float("nan"), int((T0 + 3600) * 1000)])
+def test_invalid_report_cannot_be_masked_by_current_collection(bad):
+    rec = recorder()
+    feed(rec, reported_frame(T0, bad), reported_frame(T0 + 60, bad))
+    assert rec.active is None and rec.sessions == []
+
+
+def test_t03_without_report_uses_collection_but_original_report_beats_synthetic_sts():
+    rec = recorder()
+    for offset in (0, 60, 120):
+        data = {"collectTimeMs": int((T0 + offset) * 1000),
+                "signalMap": {"soc": 42, "chargeState": 1, "gearStatus": 0,
+                              "batteryVoltage": 600, "batteryCurrent": -10}}
+        if offset == 120:
+            data["sts"] = int((T0 + 60) * 1000)
+        state = parse_t03_car_state({"code": 0, "data": data}, "TEST")
+        assert state.raw["sts"] == data["collectTimeMs"]
+        feed(rec, state)
+    assert [p[0] for p in rec.active["power_samples"]] == [T0, T0 + 60]
+    assert rec.active["intervals"] == [[T0, T0 + 60, pytest.approx(.1), "power"]]
+
+
+def test_charge_curve_downsampling_keeps_endpoints_once_and_soc_aligned():
+    rec = recorder()
+    for index in range(1025):
+        feed(rec, frame(T0 + index * 6, soc=40 + index / 100))
+    expected = range(0, 1025, 2)
+    assert [p[0] for p in rec.active["power_samples"]] == [T0 + i * 6 for i in expected]
+    assert rec.active["soc_samples"] == [40 + i / 100 for i in expected]
+    assert len(rec.active["intervals"]) == 1024
+    assert sum(p[2] for p in rec.active["intervals"]) == pytest.approx(10.24)
+
 
 def test_gap_and_unknown_interruption_do_not_bridge_energy():
     rec=recorder()

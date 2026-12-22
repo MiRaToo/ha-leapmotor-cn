@@ -80,7 +80,18 @@
           "car3d_bg": "3D 车模背景",
           "car3d_image": "自定义车辆外观图(填了就不用 3D)",
           "energy_type": "能源类型(决定燃油数据显不显示)",
-          "amap_web_key": "高德 Web 服务 Key（可选）"
+          "amap_web_key": "高德 Web 服务 Key（可选）",
+          "leapmore_enabled": "允许 LeapMore 接入这辆车",
+          "leapmore_scopes": "额外授权",
+          "leapmore_pair": "生成一次性配对码",
+          "leapmore_lan_pair": "本次使用局域网加密配对（HTTP）",
+          "leapmore_history_only": "仅允许同步记录",
+          "leapmore_history_location": "仅同步记录时包含历史轨迹",
+          "leapmore_extra_vehicles": "本次配对同时授权的其他车辆",
+          "leapmore_control_devices": "允许远程控制的已配对设备",
+          "leapmore_location_devices": "允许查看位置的已配对设备",
+          "leapmore_media_devices": "允许查看车图和媒体的已配对设备",
+          "leapmore_revoke": "撤销所选设备的授权"
         },
         "description": "轮询: 停车 60 秒、行驶 6 秒(与官方 App 同节奏), 且每轮只拉**车况帧**一个请求;里程/能耗/驻车照片按需取(照片只在泊车那一刻拍一次)。\n\n行程采样间隔决定轨迹点的时间分辨率(6 秒 ≈ 官方 App 前台节奏);调大可省请求。\n电池可用容量只用于把 ΔSOC 折算成 kWh(行程耗电与百公里能耗)。\n\n行程存储: {usage}。轨迹按月保存, 超出上限时自动清理**最老月份**的轨迹(行程记录本身永久保留;0 = 不限制)。",
         "data_description": {
@@ -90,12 +101,48 @@
           "car3d_bg": "auto = 跟随主题；day = 白天；night = 夜晚。只影响 3D 车模的场景背景。",
           "car3d_image": "可填 https://… 或 /local/….png; 留空 = 用 3D 车模。",
           "energy_type": "自动 = 按车端信号判定(燃油续航 > 0 或油电总续航 > 纯电续航才算增程)。实测个别纯电车会报一个假的油量百分比 —— 这类车选「纯电」即可隐藏燃油数据;增程车若被自动判成纯电,选「增程」即可显示。",
-          "amap_web_key": "申请 Web 服务类型 Key（不是 JS API Key）；仅保存在 HA，手动搜索地点时使用。不填写则禁用，不影响现有地图。"
+          "amap_web_key": "申请 Web 服务类型 Key（不是 JS API Key）；仅保存在 HA，手动搜索地点时使用。不填写则禁用，不影响现有地图。",
+          "leapmore_enabled": "实验功能。配对后可读取车况。关闭即撤销所有设备对这辆车的授权，不影响原有 HA 实体和自动化。",
+          "leapmore_scopes": "完整连接首次默认勾选全部适用权限，可按需取消。取消某项也会收回已配对设备对本车的该项权限。蓝牙钥匙申请需要远程控制和蓝牙资格查询，配对不会自动开通钥匙。实际操作仍受零跑分享范围和操作密码限制。",
+          "leapmore_pair": "需通过 HTTPS 使用 HA 管理员会话。设备授权不会限制 HA 管理员令牌本身的权限。配对和使用期间请关闭 WebSocket 调试日志。",
+          "leapmore_lan_pair": "仅用于可信家庭网络。勾选后本次只生成局域网码，可同时选择仅同步记录。手机直连 HA 的私网 IPv4 地址，无需 HA 令牌。设备消息会加密，但 HTTP 管理页中的配对码和 HA 会话仍有被截获的风险。请勿使用公共网络、代理或公网端口映射。",
+          "leapmore_history_only": "勾选后生成仅记录配对码。所有选中的车辆都需授予里程权限。此码只适用于手机端的仅记录模式，无法用于查看实时车况或控车。此设置只影响本次发码。",
+          "leapmore_history_location": "勾选会同时生成仅记录配对码。仅有定位权限的车辆提供历史轨迹。默认仅同步记录时不传坐标。",
+          "leapmore_extra_vehicles": "仅配对时生效，每辆车沿用各自的授权范围。",
+          "leapmore_control_devices": "只列出这辆车的完整后端设备。勾选或取消后保存，在 App 点「刷新授权」即可生效，无需重新配对。勾选会同时启用本车的远程控制。取消会一并收回该机的蓝牙钥匙申请权限。",
+          "leapmore_location_devices": "允许查看本车位置。已授权里程时也能查看历史轨迹。保存后在 App 刷新授权即可。仅同步记录的设备不在此列表。",
+          "leapmore_media_devices": "允许读取车辆图片和车模。驻车照片还需要位置权限。保存后在 App 刷新授权即可，无需重新配对。",
+          "leapmore_revoke": "撤销所选手机的全部 LeapMore 授权。手机丢失后还需单独撤销其 HA 会话。"
         }
+      },
+      "leapmore_pair": {
+        "title": "配对 LeapMore",
+        "description": "本次授权 {count} 辆车，其中 {control_count} 辆允许远程控制，{key_count} 辆允许手机申请蓝牙钥匙。请核对后复制配对码 **{code}**，点击提交后生效。在 LeapMore 中连接此 HA 实例，5 分钟内输入配对码。配对码仅限使用一次。其中 {location_count} 辆允许定位，{media_count} 辆允许查看车图和媒体。配对不会自动开通蓝牙钥匙。"
+      },
+      "leapmore_lan_pair": {
+        "title": "确认局域网加密配对",
+        "description": "仅在可信家庭网络使用。HTTP 管理页无法保护显示的配对码，获得此码的人可能取得所选 {count} 辆车的授权，其中 {control_count} 辆允许远程控制，{key_count} 辆允许申请蓝牙钥匙。请勿分享、截图或开启调试日志。\n\n复制一次性配对码 `{code}`。提交后 5 分钟内，在 LeapMore 中填写此 HA 的私网 IPv4 地址和配对码，无需 HA 令牌。其中 {location_count} 辆允许定位，{media_count} 辆允许查看车图和媒体。配对不会自动开通蓝牙钥匙。"
+      },
+      "leapmore_lan_history_pair": {
+        "title": "确认局域网加密配对 · 仅同步记录",
+        "description": "本次仅允许同步 {count} 辆车的已授权记录，无法查看实时车况、结束行程或控车。仅在可信家庭网络使用。HTTP 管理页无法保护显示的配对码，请勿分享、截图或开启调试日志。\n\n复制一次性配对码 `{code}`。提交后 5 分钟内，在 LeapMore 的仅记录模式填写此 HA 的私网 IPv4 地址和配对码，无需 HA 令牌。其中 {location_count} 辆车包含历史轨迹。"
+      },
+      "leapmore_history_pair": {
+        "title": "配对 LeapMore · 仅允许同步记录",
+        "description": "复制配对码 **{code}**，提交后 5 分钟内在 LeapMore 的仅记录模式中输入。此码仅限使用一次，可读取 {count} 辆车的已授权记录，无法查看实时车况、结束行程或控车。其中 {location_count} 辆车包含历史轨迹。"
       }
     },
     "error": {
-      "invalid_amap_key": "请输入 32 位十六进制的高德 Web 服务 Key。"
+      "invalid_amap_key": "请输入 32 位十六进制的高德 Web 服务 Key。",
+      "leapmore_disabled": "请先允许 LeapMore 接入这辆车。",
+      "leapmore_bluetooth_key_requirements": "请为申请蓝牙钥匙的每辆车同时选择「远程控制」和「仅查看蓝牙开通状态」，或取消钥匙授权。",
+      "leapmore_lan_admin": "无法确认当前 HA 管理员身份。请在管理员会话中重新打开选项并提交。",
+      "leapmore_mileage_required": "仅记录配对需要为本车和所有选中的车辆开启里程、历史记录与能耗权限。",
+      "leapmore_unavailable": "LeapMore 接入暂不可用，请检查集成后重试。",
+      "leapmore_scope_disabled": "请先在上方授权范围内勾选对应的车辆权限。"
+    },
+    "abort": {
+      "leapmore_unavailable": "LeapMore 接入暂不可用，请检查集成后重试。"
     }
   },
   "selector": {
@@ -114,6 +161,16 @@
         "auto": "自动(按车端信号)",
         "bev": "纯电(不显示燃油数据)",
         "reev": "增程(显示燃油数据)"
+      }
+    },
+    "leapmore_scopes": {
+      "options": {
+        "location": "位置与目的地",
+        "mileage": "里程、历史记录与能耗",
+        "media": "车辆图片与车模",
+        "control": "远程控制",
+        "bluetooth": "仅查看蓝牙开通状态",
+        "bluetooth_key": "蓝牙钥匙授权"
       }
     }
   }

@@ -83,6 +83,33 @@ def test_successful_collection_archives_original_frame(collector):
     assert event["sampling_interval_seconds"] == 6
 
 
+def test_ha_recording_status_only_advances_after_successful_new_observation(collector, monkeypatch):
+    from test_app_service import ArchiveSampleClock, now_ms, recording_status
+    coordinator, archive, _ = collector
+    coordinator.app_sample_clock = ArchiveSampleClock()
+    first = now_ms() - 10_000
+
+    def capture(at):
+        coordinator.client.get_car_state = lambda vin: api.parse_car_state({"code": 0, "data": {
+            "vin": vin, "collectTime": now_ms(), "signalMap": {"1204": 63, "sts": at}}})
+        run(coordinator._refresh_car_data())
+        return recording_status(coordinator)
+
+    assert capture(first)["lastSampleAt"] is None
+    assert capture(first)["lastSampleAt"] is None
+    sample_at = capture(first + 1000)["lastSampleAt"]
+    assert sample_at == coordinator.app_received_at and sample_at > first
+    assert capture(first + 1000)["lastSampleAt"] == sample_at
+    def failed_ingest(*_):
+        raise OSError("storage unavailable")
+
+    monkeypatch.setattr(archive, "ingest", failed_ingest)
+    failed = capture(first + 2000)
+    assert failed["problem"] == "archive_unavailable"
+    assert failed["lastSampleAt"] == sample_at and failed["collecting"] is False
+    assert coordinator.state.raw["sts"] == first + 2000
+
+
 def test_storage_failure_preserves_existing_ha_state_collection(collector, monkeypatch):
     coordinator, archive, vehicle = collector
 

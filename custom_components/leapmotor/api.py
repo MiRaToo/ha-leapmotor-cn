@@ -866,9 +866,51 @@ def _num(value: Any) -> float | None:
         return None
 
 
+def coordinate_pair(raw: dict, signals: dict | None = None) -> tuple[float | None, float | None]:
+    """Choose latitude and longitude from a single source, preserving signed readings."""
+    signals = signals or {}
+    lat = _num(signals.get("latitude", raw.get("3")))
+    lon = _num(signals.get("longitude", raw.get("2")))
+    negative = any(v is not None and v < 0 for v in (lat, lon))
+    pairs = [(lat, lon)]
+    if not negative:
+        # These two backup signals sometimes contain absolute values only.
+        pairs.append((_num(raw.get("3725")), _num(raw.get("3724"))))
+    pairs.append((_num(raw.get("2190")), _num(raw.get("2191"))))
+    for a, b in pairs:
+        if a is None or b is None:
+            continue
+        if -90 <= a <= 90 and -180 <= b <= 180:
+            return a, b
+        break
+    return None, None
+
+
 def _head_snippet(blob: bytes, n: int = 48) -> str:
     """响应体开头一小段的**可打印**形式(诊断用: 一眼看出是 HTML / JSON / 二进制)。"""
     return "".join(chr(b) if 32 <= b < 127 else "." for b in blob[:n])
+
+
+MAX_ASSET_BYTES = 32 * 1024 * 1024
+
+
+def read_asset(response: Any, max_bytes: int = 0) -> bytes:
+    """Probe a prefix or reject an oversized complete asset, even without Content-Length."""
+    if type(max_bytes) is not int or max_bytes < 0:
+        raise ValueError("无效的素材读取上限")
+    prefix = 0 < max_bytes <= MAX_ASSET_BYTES
+    length = (getattr(response, "headers", None) or {}).get("Content-Length")
+    if not prefix and length is not None:
+        try:
+            declared = int(length)
+        except (TypeError, ValueError):
+            declared = None
+        if declared is not None and declared > MAX_ASSET_BYTES:
+            raise ValueError("素材文件超过大小上限")
+    blob = response.read(max_bytes if prefix else MAX_ASSET_BYTES + 1)
+    if len(blob) > MAX_ASSET_BYTES:
+        raise ValueError("素材文件超过大小上限")
+    return blob
 
 
 def _asset_meta(resp: Any, blob: bytes) -> dict:
@@ -918,6 +960,7 @@ class CarState:
     source_timestamps: dict[str, Any] = field(default_factory=dict)
     source_vin: str = ""
     coordinate_system: str = "unknown"
+    seat_folds: dict[str, Any] = field(default_factory=dict)
     # 响应里的业务码(0=成功)。解析函数**不会**因非 0 抛异常(它只回空对象),
     # 所以调用方要拿这个码去判断"是限流/风控还是普通失败"(见 is_rate_limited)。
     resp_code: int | None = None
@@ -935,25 +978,11 @@ class CarState:
 
     @property
     def latitude(self) -> float | None:
-        """纬度(优先带符号信号 3, 回落到 3725、2190)。"""
-        v = self.signals.get("latitude")
-        if v is None:
-            v = self.raw.get("3725")
-        if v is None:
-            v = self.raw.get("2190")
-        v = _num(v)
-        return v if v is not None and -90 <= v <= 90 else None
+        return coordinate_pair(self.raw, self.signals)[0]
 
     @property
     def longitude(self) -> float | None:
-        """经度(优先带符号信号 2, 回落到 3724、2191)。"""
-        v = self.signals.get("longitude")
-        if v is None:
-            v = self.raw.get("3724")
-        if v is None:
-            v = self.raw.get("2191")
-        v = _num(v)
-        return v if v is not None and -180 <= v <= 180 else None
+        return coordinate_pair(self.raw, self.signals)[1]
 
     @property
     def latitude_wgs(self) -> float | None:
@@ -1173,6 +1202,16 @@ class CarState:
         return None
 
 
+# Both paths preserve the original key, value and type for the sync archive.
+_NATIVE_SIGNALS = frozenset({
+    "2", "3", "3724", "3725", "2190", "2191", "100003", "1204", "1318", "1319", "1010",
+    "1177", "1178", "1182", "1149", "1197", "47", "1258", "bcmKeyPositionOn3", "1944",
+    "sts", "collectTime", "collectTimeMs", "longitude", "latitude", "soc", "totalMileage",
+    "speed", "gearStatus", "batteryVoltage", "batteryCurrent", "minSingleTemp", "minBatteryTemp",
+    "chargeState", "vehicleState", "plugStatus", "dcInputFastCharge", "acInputSlowCharge", "socPrecise",
+})
+
+
 def parse_car_state(payload: dict) -> CarState:
     """把 `signal/info/query` 的响应解析成 CarState。"""
     data = (payload or {}).get("data") if isinstance(payload, dict) else None
@@ -1194,16 +1233,13 @@ def parse_car_state(payload: dict) -> CarState:
         resp_code = int(payload.get("code")) if isinstance(payload, dict) else None
     except (TypeError, ValueError):
         resp_code = None
-    native_allow = {"2", "3", "3724", "3725", "2190", "2191", "100003", "1204", "1318", "1319", "1010", "1177", "1178", "1149", "1197", "47", "1258", "bcmKeyPositionOn3", "1944",
-                    "sts", "collectTime", "collectTimeMs", "longitude", "latitude", "soc",
-                    "totalMileage", "speed", "gearStatus", "batteryVoltage", "batteryCurrent",
-                    "chargeState", "vehicleState", "plugStatus", "dcInputFastCharge"}
     st = CarState(
         vin=str(data.get("vin") or ""),
-        collect_time=int(data.get("collectTime") or 0),
+        collect_time=int(data.get("collectTime") or data.get("collectTimeMs") or 0),
+        seat_folds={k: data[k] for k in ("isLeftRearSeatFold", "isRightRearSeatFold") if k in data},
         signals=signals,
         raw={str(k): v for k, v in raw.items()},
-        native_raw={str(k): v for k, v in raw.items() if str(k) in native_allow},
+        native_raw={str(k): v for k, v in raw.items() if str(k) in _NATIVE_SIGNALS},
         raw_layout="signal_map",
         source_timestamps={**{k: data[k] for k in ("collectTime", "collectTimeMs", "sts") if k in data},
                            **{f"signalMap.{k}": raw[k] for k in ("collectTime", "collectTimeMs", "sts") if k in raw}},
@@ -1217,7 +1253,7 @@ def parse_car_state(payload: dict) -> CarState:
 # T03/S01 的国内 App 使用具名字段分支；只在明确识别为 T03 或 S01 时归一化，不改其它车型的解析。
 # 窗口映射使用国内的 644/645/865/866，不能搬用海外的后排座椅信号号。
 _T03_NAMED_SIGNALS = {
-    "1204": ("soc",), "1318": ("totalMileage",), "1319": ("speed",),
+    "1204": ("soc",), "100003": ("socPrecise",), "1318": ("totalMileage",), "1319": ("speed",),
     "3260": ("expectedMileage",), "2188": ("liveRemainingRange",),
     "1010": ("gearStatus",), "1944": ("vehicleState",),
     "2": ("longitude",), "3": ("latitude",),
@@ -1238,11 +1274,13 @@ _T03_NAMED_SIGNALS = {
     "1943": ("acCircleMode",), "1177": ("batteryVoltage",),
     "1178": ("batteryCurrent",), "1200": ("chargeRemainTime",),
     "1182": ("minSingleTemp", "minBatteryTemp"), "1149": ("chargeState",),
-    "1197": ("dcInputFastCharge",),
+    "1197": ("dcInputFastCharge",), "47": ("acInputSlowCharge",),
+    "1816": ("steeringWheelHeating",), "49": ("leftMirrorHeating",), "50": ("rightMirrorHeating",),
 }
 _T03_BOOLEAN_SIGNALS = {
     "1298", "1281", "1277", "1278", "1279", "1280", "1258", "1938", "1943",
     "1693", "1694", "1695", "1696", "2641", "2648", "2655", "2662",
+    "47", "1197", "1816", "49", "50",
 }
 T03_COMPAT_COOLDOWN_SECONDS = 3600
 
@@ -1309,7 +1347,7 @@ def parse_t03_car_state(payload: Any, vin: str) -> CarState:
                     continue
                 value = int(value)
             if sid in _T03_BOOLEAN_SIGNALS and isinstance(value, str):
-                value = {"true": 1, "false": 0}.get(value.lower(), value)
+                value = {"true": 1, "false": 0}.get(value.strip().lower(), value)
             number = _num(value)
             if number is not None and math.isfinite(number):
                 raw[sid] = number
@@ -1327,17 +1365,14 @@ def parse_t03_car_state(payload: Any, vin: str) -> CarState:
     parsed = parse_car_state({"code": 0, "data": {"vin": vin, "collectTime": collected,
                                                   "signalMap": raw}})
     # Retain original T03 keys/values before the numeric aliases above are normalized.
-    native_allow = {"2", "3", "3724", "3725", "2190", "2191", "100003", "1204", "1318", "1319", "1010", "1177", "1178", "1149", "1197", "47", "1258", "bcmKeyPositionOn3", "1944",
-                    "sts", "collectTime", "collectTimeMs", "longitude", "latitude", "soc",
-                    "totalMileage", "speed", "gearStatus", "batteryVoltage", "batteryCurrent",
-                    "chargeState", "vehicleState", "plugStatus", "dcInputFastCharge"}
-    parsed.native_raw = {str(k): v for k, v in source.items() if str(k) in native_allow}
+    parsed.native_raw = {str(k): v for k, v in source.items() if str(k) in _NATIVE_SIGNALS}
     parsed.raw_layout = ("named_signal" if named else "signal_map") if source_key else ("named_data" if named else "signal_map")
     parsed.source_timestamps = {
         **{f"data.{k}": data[k] for k in ("collectTime", "collectTimeMs", "sts") if k in data},
         **{f"source.{k}": source[k] for k in ("collectTime", "collectTimeMs", "sts") if k in source},
     }
     parsed.source_vin=source_vin or vin
+    parsed.seat_folds = {k: source.get(k, data.get(k)) for k in ("isLeftRearSeatFold", "isRightRearSeatFold")}
     parsed.coordinate_system="gcj02"
     return parsed
 
@@ -1405,6 +1440,76 @@ class Session:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
         known = set(cls.__dataclass_fields__)
         return cls(**{k: v for k, v in data.items() if k in known})
+
+
+def explicit_success(response: Any, codes: tuple[int, ...] = (0, 200)) -> bool:
+    """Require an explicit integer business code and a successful HTTP response."""
+    if not isinstance(response, dict) or "_raw" in response:
+        return False
+    code, status = response.get("code"), response.get("_status", 200)
+    result, data = response.get("result"), response.get("data")
+    return (type(code) is int and code in codes and type(status) is int and 200 <= status < 300
+            and response.get("success") is not False and data is not False
+            and not (isinstance(data, dict) and data.get("success") is False)
+            and result is not False and (type(result) is not int or result in (0, 200)))
+
+
+def _failed_response(response: Any, message: str) -> dict:
+    """Keep explicit upstream errors. Never turn an ambiguous reply into success."""
+    if isinstance(response, dict):
+        code = response.get("code")
+        if type(code) is int and code not in (0, 200):
+            return response
+        result = response.get("result")
+        if type(result) is int and result not in (0, 200):
+            return {**response, "code": result}
+        if is_rate_limited(response):
+            return {"code": 1023, "message": message}
+        if is_auth_error(response):
+            return {"code": 401, "message": message}
+        if type(response.get("_status")) is int:
+            return {"code": -1, "_status": response["_status"], "message": message}
+    return {"code": -1, "message": message}
+
+
+def _text(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _car_credentials(response: Any) -> dict:
+    data = response.get("data") if explicit_success(response) else None
+    if not isinstance(data, dict) or not _text(data.get("accessToken")):
+        return {}
+    params = data.get("signParam")
+    if not isinstance(params, dict) or not all(_text(params.get(name)) for name in ("r2", "r3")):
+        return {}
+    return data
+
+
+def car_exchange_succeeded(response: Any, session: Session) -> bool:
+    """An old, usable session by itself says nothing about the latest exchange."""
+    data = _car_credentials(response)
+    return bool(data and session.usable and data["accessToken"] == session.car_token
+                and data["signParam"] == session.sign_param)
+
+
+def account_refresh_succeeded(response: Any, session: Session) -> bool:
+    data = response.get("data") if explicit_success(response) else None
+    return isinstance(data, dict) and _text(data.get("token")) and data["token"] == session.token
+
+
+def _pin_reply(response: Any) -> dict:
+    fields = response if isinstance(response, dict) else {}
+    data, result = fields.get("data"), fields.get("result", 0)
+    denied = (data is False or fields.get("verified") is False
+              or isinstance(data, dict) and any(data.get(name) is False
+                                               for name in ("verified", "success", "result")))
+    if not denied and explicit_success(fields, (0,)) and type(result) is int and result in (0, 200):
+        return response
+    failed = _failed_response(response, "操作密码校验未明确成功")
+    if denied and failed.get("code") == -1:
+        return {**failed, "data": False}
+    return failed
 
 
 # ── 客户端 ──────────────────────────────────────────────────────────
@@ -1554,10 +1659,12 @@ class LeapmotorClient:
         req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
         ctx = ssl.create_default_context()
         opener = _build_opener(ctx)          # IPv4 优先(见文件上方的拨号策略说明)
+        error_status = None
         try:
             with opener.open(req, timeout=self.timeout) as resp:
                 raw = resp.read().decode("utf-8", "replace")
         except urllib.error.HTTPError as e:
+            error_status = e.code
             raw = e.read().decode("utf-8", "replace")
             log.warning("HTTP %s %s", e.code, url.partition("?")[0])
         except Exception as e:  # 网络层异常也给调用方一个可判断的结构
@@ -1565,9 +1672,13 @@ class LeapmotorClient:
             return {"code": -1, "message": f"网络错误: {type(e).__name__}", "data": None}
 
         try:
-            return json.loads(raw)
+            result = json.loads(raw)
         except json.JSONDecodeError:
-            return {"_raw": raw}
+            result = {"_raw": raw}
+        if error_status is not None:
+            # Keep the HTTP failure for consumers that require affirmative acceptance.
+            return {**(result if isinstance(result, dict) else {}), "_status": error_status}
+        return result
 
     # ---- 请求头 + 签名 ----
     def _signed_headers(self) -> dict[str, str]:
@@ -1645,7 +1756,7 @@ class LeapmotorClient:
 
         只读 GET, 一次调用 = 一个请求(素材包 2~11 MB, 所以超时单独给); 3D 车模的
         "查看器包"与"本车模型包"都从这里取, 每个车只下一次(见 car3d.py)。
-        `max_bytes > 0` 只读前这么多字节(探针看响应形状用, 不必下整包)。
+        完整下载最多 32 MiB。`max_bytes` 在此范围内时只读指定长度的前缀，供探针使用。
 
         不是 zip 时**不在这里抛** —— 返回原样并把响应形状记进 `self.last_asset_meta`
         (状态码/内容类型/字节数/头部片段)。实测有车主反馈 "file is not a zip": 云端有时
@@ -1660,8 +1771,9 @@ class LeapmotorClient:
         url = f"{BASE_URL}{API_PREFIX}v3/api/carpicture/key/package?" + urlencode(params)
         req = urllib.request.Request(url, headers=self.build_headers(params), method="GET")
         ctx = ssl.create_default_context()
+        self.last_asset_meta = {}
         with _build_opener(ctx).open(req, timeout=timeout) as resp:
-            blob = resp.read() if max_bytes <= 0 else resp.read(max_bytes)
+            blob = read_asset(resp, max_bytes)
             self.last_asset_meta = _asset_meta(resp, blob)
             ctype = str(self.last_asset_meta.get("content_type") or "")
         if not blob.startswith(b"PK"):
@@ -1729,8 +1841,8 @@ class LeapmotorClient:
         })
         resp = self._http("POST", f"{url}?{query}", self._account_headers(), b"", form=False)
 
-        s = self.session
-        s.phone = phone
+        if not explicit_success(resp, (200,)):
+            return _failed_response(resp, "账号登录未成功")
         data = resp.get("data") if isinstance(resp.get("data"), dict) else {}
         vo: dict = {}
         for key in ("appLoginVO", "appOneLoginVO", "appOtherLoginVO"):
@@ -1743,20 +1855,21 @@ class LeapmotorClient:
             vo = resp["appLoginVO"]
 
         token = vo.get("token") or vo.get("accessToken")
-        if token:
-            s.token = str(token)
+        uid = vo.get("accountId") or vo.get("userId") or vo.get("id")
+        if (not _text(token) or not (_text(uid) or type(uid) is int)
+                or vo.get("success") is False):
+            return _failed_response(resp, "账号登录响应不完整")
         # 账号 token 约 6 小时(响应里的 tokenExpired 是剩余秒数, 实测 21599)
         try:
             ttl = int(float(vo.get("tokenExpired") or vo.get("expiresIn") or 0))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             ttl = 0
-        if ttl > 0:
-            s.account_token_expires_at = int(time.time()) + ttl
-        if vo.get("refreshToken"):
-            s.refresh_token = str(vo["refreshToken"])
-        uid = vo.get("accountId") or vo.get("userId") or vo.get("id")
-        if uid not in (None, ""):
-            s.account_id = s.user_id = str(uid)
+        s = self.session
+        s.phone = phone
+        s.token = token
+        s.account_token_expires_at = int(time.time()) + ttl if ttl > 0 else 0
+        s.refresh_token = vo["refreshToken"] if _text(vo.get("refreshToken")) else ""
+        s.account_id = s.user_id = str(uid)
         return resp
 
     def refresh_account_token(self, phone: str | None = None) -> dict:
@@ -1816,23 +1929,21 @@ class LeapmotorClient:
             headers["XFX-CDN-CROSS-NODE"] = s.token   # 服务端不校验, 仅为与 App 一致
         url = f"{ACCOUNT_BASE}/{EP_ACCOUNT_REFRESH}?{urlencode(params)}"
         resp = self._http("GET", url, headers)
-        data = resp.get("data") if isinstance(resp.get("data"), dict) else {}
-        if resp.get("code") in (0, 200) and data.get("token"):
-            s.token = str(data["token"])
-            if data.get("accountId") not in (None, ""):
-                s.account_id = str(data["accountId"])
-            if data.get("refreshToken"):         # 实测服务端返回同一个 refreshToken
-                s.refresh_token = str(data["refreshToken"])
-            try:
-                ttl = int(float(data.get("tokenExpired") or 0))
-            except (TypeError, ValueError):
-                ttl = 0
-            if ttl > 0:
-                s.account_token_expires_at = int(time.time()) + ttl
-            log.info("账号 token 刷新成功(免短信), %s 秒后过期", ttl or "?")
-        else:
-            log.warning("账号 token 刷新失败: code=%s msg=%s",
-                        resp.get("code"), resp.get("msg") or resp.get("message"))
+        data = resp.get("data") if explicit_success(resp) else None
+        if not isinstance(data, dict) or not _text(data.get("token")):
+            return _failed_response(resp, "账号刷新未成功")
+        try:
+            ttl = int(float(data.get("tokenExpired") or 0))
+        except (TypeError, ValueError, OverflowError):
+            ttl = 0
+        s.token = data["token"]
+        if data.get("accountId") not in (None, ""):
+            s.account_id = str(data["accountId"])
+        if _text(data.get("refreshToken")):
+            s.refresh_token = data["refreshToken"]
+        if ttl > 0:
+            s.account_token_expires_at = int(time.time()) + ttl
+        log.info("账号 token 刷新成功(免短信), %s 秒后过期", ttl or "?")
         return resp
 
     def _exchange_once(self, body: dict, *, with_sign: bool = True, upper: bool = True,
@@ -1869,6 +1980,31 @@ class LeapmotorClient:
             headers["sign"] = digest.upper() if upper else digest
             headers["digest"] = headers["sign"]
         return self._http("POST", url, headers, body, form=False)
+
+    def _accept_car_exchange(self, response: Any) -> dict:
+        """Validate and derive from this reply before updating any live session field."""
+        data = _car_credentials(response)
+        if not data:
+            return _failed_response(response, "车端会话响应不完整")
+        token, params = data["accessToken"], dict(data["signParam"])
+        try:
+            new_key = derive_hkdf_key(token, params)
+        except (TypeError, KeyError, ValueError):
+            return _failed_response(response, "车端会话参数无效")
+        if not isinstance(new_key, str) or len(new_key) != 64:
+            return _failed_response(response, "车端会话参数不完整")
+        session = self.session
+        refresh = data.get("refreshToken")
+        encrypt = data.get("encryptParam")
+        uid = data.get("accountId")
+        # Keep the shared session object. Do not mix fields from separate exchanges.
+        vars(session).update(
+            car_token=token, sign_param=params, hkdf_key_hex=new_key,
+            car_refresh_token=refresh if _text(refresh) else session.car_refresh_token,
+            encrypt_param=dict(encrypt) if isinstance(encrypt, dict) else {},
+            user_id=str(uid) if _text(uid) or type(uid) is int else session.user_id,
+        )
+        return response
 
     def car_login(self, tries: int = 4) -> dict:
         """**车端登录**: 用账号 token 换取车端 JWT 与签名密钥材料。
@@ -1911,22 +2047,8 @@ class LeapmotorClient:
         last: dict = {}
         for with_sign, upper in variants:
             resp = self._exchange_once(body, with_sign=with_sign, upper=upper)
-            last = resp
-            data = resp.get("data") if isinstance(resp.get("data"), dict) else {}
-            if data.get("accessToken"):
-                s.car_token = str(data.get("accessToken") or s.car_token)
-                s.car_refresh_token = str(data.get("refreshToken") or s.car_refresh_token)
-                if isinstance(data.get("signParam"), dict):
-                    s.sign_param = data["signParam"]
-                if isinstance(data.get("encryptParam"), dict):
-                    s.encrypt_param = data["encryptParam"]
-                uid = data.get("accountId")
-                if uid not in (None, ""):
-                    s.user_id = str(uid)
-                s.hkdf_key_hex = ""          # 会话更新, 旧密钥作废
-                s.seal_key()
-                return resp
-            if resp.get("code") not in SIGNATURE_ERROR_CODES:
+            last = self._accept_car_exchange(resp)
+            if last["code"] not in SIGNATURE_ERROR_CODES or "_status" in last:
                 break
         return last
 
@@ -1969,24 +2091,7 @@ class LeapmotorClient:
         body = {"refreshToken": s.car_refresh_token}
         resp = self._exchange_once(body, with_sign=True, upper=True,
                                    path=EP_CAR_REFRESH, host=GLOBAL_BASE)
-        data = resp.get("data") if isinstance(resp.get("data"), dict) else {}
-        if data.get("accessToken"):
-            s.car_token = str(data["accessToken"])
-            s.car_refresh_token = str(data.get("refreshToken") or s.car_refresh_token)
-            if isinstance(data.get("signParam"), dict):
-                s.sign_param = data["signParam"]
-            if isinstance(data.get("encryptParam"), dict):
-                s.encrypt_param = data["encryptParam"]
-            uid = data.get("accountId")
-            if uid not in (None, ""):
-                s.user_id = str(uid)
-            s.hkdf_key_hex = ""              # 会话更新, 旧密钥作废
-            s.seal_key()
-            log.info("车端 token 刷新成功")
-        else:
-            log.warning("车端 token 刷新失败: code=%s message=%s",
-                        resp.get("code"), resp.get("message") or resp.get("msg"))
-        return resp
+        return self._accept_car_exchange(resp)
 
     # ---- 车辆 ----
     def get_vehicle_list(self) -> list[Vehicle]:
@@ -2022,7 +2127,7 @@ class LeapmotorClient:
 
     def remote_control(self, vin: str, cmd_id: int | str,
                        state: dict[str, Any] | None = None,
-                       extra: dict[str, Any] | None = None) -> dict:
+                       extra: dict[str, Any] | None = None, *, before_send=None) -> dict:
         """远程控制指令下发(POST form /v3/api/appremotectl)。
 
         表单必填: cmdid / state / carvin / nonce(缺任一回 `Required String parameter 'x'`)
@@ -2046,12 +2151,17 @@ class LeapmotorClient:
         :param state: 指令内容(JSON 对象); 用下面的 lock()/unlock() 等封装更省事
         :param extra: 额外表单字段(排查用)
         """
+        booking = before_send is not None and cmd_id in (360, 361)
+        base = self._legacy_vehicle_base(vin) if booking else ""
         if self.session.operate_pwd:
             # 先校验密码; 不通过就直接返回(不再下发, 省得又记一次错误)
-            v = self.verify_operate_pwd(vin or self.session.car_vin)
-            if isinstance(v, dict) and v.get("code") not in (0, None):
-                log.warning("操作密码校验未通过: %s", str(v)[:160])
+            v = _pin_reply(self.verify_operate_pwd(vin or self.session.car_vin))
+            if before_send is not None:
+                before_send(dict(v))
+            if v["code"] != 0:
                 return v
+        elif before_send is not None:
+            raise ValueError("PIN required")
         body: dict[str, Any] = {
             "cmdid": str(cmd_id),
             "state": json.dumps(state or {}, ensure_ascii=False, separators=(",", ":")),
@@ -2065,6 +2175,10 @@ class LeapmotorClient:
         if vin:
             self.session.car_vin = vin
         try:
+            if booking:
+                fields = self._legacy_params(body)
+                return self._legacy_response(self._http(
+                    "POST", f"{base}{API_PREFIX}{EP_REMOTE_CTL}", self.build_headers(fields), fields, form=True))
             return self.car_call(EP_REMOTE_CTL, body, method="POST", form=True)
         finally:
             self.session.car_vin = old
@@ -2082,9 +2196,9 @@ class LeapmotorClient:
         所以字段是 **vin + oprpwd**; 密码值必须是加密后的(base64)。
         """
         vin = vin or self.session.car_vin
-        return self.car_call(EP_VERIFY_OPER_PWD,
-                             {"vin": vin, "oprpwd": self._encrypted_pwd()},
-                             method="POST", form=True)
+        return _pin_reply(self.car_call(EP_VERIFY_OPER_PWD,
+                                        {"vin": vin, "oprpwd": self._encrypted_pwd()},
+                                        method="POST", form=True))
 
     def query_command(self, msg_id: str, vin: str = "") -> dict:
         """指令结果查询(GET /v3/api/appremotectl/query?msgID=...)。
@@ -2289,7 +2403,7 @@ class LeapmotorClient:
         """
         return self.remote_control(vin, CMD_SENTRY, {"value": "on" if on else "off"})
 
-    def healthy_charging(self, vin: str = "", on: bool = True) -> dict:
+    def healthy_charging(self, vin: str = "", on: bool = True, *, before_send=None) -> dict:
         """健康充电开关。
 
         ★ 实测: 应该用**专用接口**而不是 cmdId 480 ——
@@ -2302,10 +2416,13 @@ class LeapmotorClient:
         """
         vin = vin or self.session.car_vin
         if self.session.operate_pwd:
-            v = self.verify_operate_pwd(vin)
-            if isinstance(v, dict) and v.get("code") not in (0, None):
-                log.warning("操作密码校验未通过: %s", str(v)[:160])
+            v = _pin_reply(self.verify_operate_pwd(vin))
+            if before_send is not None:
+                before_send(dict(v))
+            if v["code"] != 0:
                 return v
+        elif before_send is not None:
+            raise ValueError("PIN required")
         body: dict[str, Any] = {"carvin": vin, "state": 1 if on else 0}
         if self.session.operate_pwd:
             body["oppwd"] = self._encrypted_pwd()
@@ -2355,10 +2472,16 @@ class LeapmotorClient:
 
     def get_preheat_schedule(self, vin: str = "") -> dict:
         """按 App 的预约读取接口获取电池预热列表；失败时不生成虚假计划。"""
+        return self._get_appointment(vin, "161")
+
+    def get_preparation_schedule(self, vin: str = "") -> dict:
+        return self._get_appointment(vin, "361")
+
+    def _get_appointment(self, vin: str, command: str) -> dict:
         self._require_session()
         vin=vin or self.session.car_vin
         base=self._legacy_vehicle_base(vin)
-        params=self._legacy_params({"carvin":vin,"cmdid":"161"})
+        params=self._legacy_params({"carvin":vin,"cmdid":command})
         url=f"{base}{API_PREFIX}v3/api/appremotectl/getappointment?{urlencode(params)}"
         return self._legacy_response(self._http("GET",url,self.build_headers(params)))
 
@@ -2387,8 +2510,15 @@ class LeapmotorClient:
         if type(code) is not int:return {"code":-1,"message":"云端未返回明确受理结果"}
         return {**response,"code":code}
 
-    def _legacy_params(self, fields: dict) -> dict:
-        fields={**fields,"timespan":str(int(time.time()*1000)),"nonce":str(random.randint(1000000,9999999)),"deviceID":self.session.device_id}
+    def _legacy_params(self, fields: dict, *, enrollment_public_key: bytes | None = None) -> dict:
+        # Only the C10 enrollment request has a separate phone recipient.
+        # The login session and account headers always identify the actual host.
+        device = self.session.device_id
+        if enrollment_public_key is not None:
+            if len(enrollment_public_key) != 91 or set(fields) != {"vin"}:
+                raise ValueError("Unexpected enrollment recipient")
+            device = hashlib.sha256(enrollment_public_key).hexdigest()[:32]
+        fields={**fields,"timespan":str(int(time.time()*1000)),"nonce":str(random.randint(1000000,9999999)),"deviceID":device}
         fields["signStr"]=md5_mid16("".join(str(v) for _,v in sorted({**fields,"token":self.session.token}.items())))
         return fields
 
@@ -2795,7 +2925,7 @@ def is_rate_limited(resp: Any) -> bool:
     try:
         if int(resp.get("code")) in RATE_LIMIT_CODES:
             return True
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         pass
     text = str(resp.get("message") or "")
     return "风控" in text or "频繁" in text
@@ -2822,7 +2952,7 @@ def is_auth_error(resp: Any) -> bool:
     return any(h in text for h in AUTH_ERROR_HINTS)
 
 
-def _extract_vehicles(resp: dict) -> list[Vehicle]:
+def _extract_vehicles(resp: dict, *, unique: bool = True) -> list[Vehicle]:
     """从响应里抽出车辆条目(App 的响应形状多样, 这里做宽容解析)。"""
     out: list[Vehicle] = []
     if not isinstance(resp, dict):
@@ -2843,7 +2973,7 @@ def _extract_vehicles(resp: dict) -> list[Vehicle]:
         existing = (next((vehicle for vehicle in out
                           if str(vehicle.vin).upper() == str(vin).upper()), None)
                     if vin else None)
-        if existing is not None:
+        if unique and existing is not None:
             if source == "owner":
                 existing.source = source
             continue

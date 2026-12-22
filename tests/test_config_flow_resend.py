@@ -13,8 +13,10 @@
 from __future__ import annotations
 
 import asyncio
+from contextvars import ContextVar
 import importlib
 import json
+import re
 import sys
 import types
 from pathlib import Path
@@ -106,6 +108,9 @@ def _install_homeassistant() -> None:
         def __init__(self, *args, **kwargs):
             pass
 
+        def __call__(self, value):
+            return value
+
     class _Mode:
         DROPDOWN = "dropdown"
         BOX = "box"
@@ -173,6 +178,7 @@ class FakeClient:
     def login(self, _phone, _code):
         response = dict(FakeClient.login_response)
         if response.get("code") == 200:
+            self.session.account_id = "synthetic-account"
             self.session.token = "account-token"
             self.session.refresh_token = "refresh-token"
         return response
@@ -209,6 +215,8 @@ def client(flow, monkeypatch):
     monkeypatch.setattr(flow.mod, "LeapmotorClient", FakeClient)
     FakeClient.sms_response = {"code": 200}
     FakeClient.login_response = {"code": 200}
+    FakeClient.car_login_response = {"code": 0, "data": {
+        "accessToken": "car-token", "signParam": {"r2": "r2", "r3": "r3"}}}
     return FakeClient
 
 
@@ -269,6 +277,62 @@ def test_wrong_code_stays_on_form_with_error(flow, client):
     assert result["errors"] == {"base": "invalid_auth"}
 
 
+@pytest.mark.parametrize("response,error", [
+    ({"code": 0, "data": {"accessToken": "car-token"}}, "car_login_failed"),
+    ({"code": 401}, "invalid_auth"), ({"code": 1023}, "risk_cooldown"),
+    ({"code": 0, "_status": 429}, "risk_cooldown"),
+])
+def test_exchange_must_succeed_even_if_client_retained_credentials(flow, client, response, error, caplog):
+    client.car_login_response = {**response, "message": "private-placeholder"}
+    instance = _flow(flow)
+    result = _run(instance.async_step_code({"sms_code": "123456"}))
+    assert result["errors"] == {"base": error}
+    assert not instance._vehicles and "private-placeholder" not in caplog.text
+
+
+def test_failed_http_login_does_not_proceed_to_vehicle_exchange(flow, client, monkeypatch):
+    client.login_response = {"code": 200, "_status": 503}
+    monkeypatch.setattr(client, "car_login", lambda _self: pytest.fail("unexpected exchange"))
+    assert _run(_flow(flow).async_step_code({"sms_code": "123456"}))["errors"] == {"base": "invalid_auth"}
+
+
+@pytest.mark.parametrize("response,error", [
+    ({"code": 200, "_status": 503}, "sms_failed"),
+    ({"code": 200, "_status": 429}, "risk_cooldown"),
+    ({"code": 200, "data": False}, "sms_failed"),
+    ({"code": 36}, "sms_too_often"),
+])
+def test_every_sms_entry_rejects_http_or_business_failures(flow, client, response, error, caplog):
+    client.sms_response = {**response, "message": "private-placeholder"}
+    instance = _flow(flow)
+    entry = SimpleNamespace(data={"phone": "synthetic", "device_id": "synthetic"})
+    instance._get_reauth_entry = lambda: entry
+    assert _run(instance.async_step_user(entry.data))["errors"] == {"base": error}
+    assert _run(instance.async_step_resend())["errors"] == {"base": error}
+    assert _run(instance.async_step_reauth(entry.data))["errors"] == {"base": error}
+    assert "private-placeholder" not in caplog.text
+
+
+def test_saved_account_reads_the_replacement_session_and_client(flow, client, monkeypatch):
+    instance = _flow(flow)
+    runtime = importlib.import_module(f"{PKG}.account_runtime")
+    entry = SimpleNamespace(entry_id="entry", data={"phone": "synthetic", "device_id": "device"})
+    old = flow.mod.Session(token="old", refresh_token="refresh")
+    new = flow.mod.Session(token="fresh", refresh_token="refresh")
+    coordinator = SimpleNamespace(entry=entry, session=old, client=client(old))
+    instance.hass.data[flow.mod.DOMAIN] = {"entry": coordinator}
+
+    async def replace(host, *, force):
+        assert host is coordinator and force
+        host.session, host.client = new, client(new)
+        host.client.get_vehicle_list = lambda: ["synthetic"]
+        return True
+
+    monkeypatch.setattr(runtime, "async_refresh_account", replace)
+    result = _run(instance._saved_account_vehicles(entry, old, coordinator.client))
+    assert result == (new, coordinator.client, ["synthetic"])
+
+
 # ── 菜单里的重发按钮: 不需要任何输入, 成功回到验证码表单 ──
 def test_resend_needs_no_input_and_returns_to_code_form(flow, client):
     instance = _flow(flow)
@@ -321,3 +385,121 @@ def test_translation_files_match_new_flow(flow, name):
     assert set(step["code_resent"]["data"]) == {"sms_code"}
     assert step["code_resent"]["description"].strip()
     assert "勾选" not in step["code"]["description"]
+    options = data["options"]
+    for section in ("data", "data_description"):
+        assert options["step"]["init"][section]["leapmore_history_only"].strip()
+        assert options["step"]["init"][section]["leapmore_lan_pair"].strip()
+    assert "HTTP" in options["step"]["init"]["data_description"]["leapmore_lan_pair"]
+    assert options["error"]["leapmore_lan_admin"].strip()
+    for lan in ("leapmore_lan_pair", "leapmore_lan_history_pair"):
+        description = options["step"][lan]["description"]
+        assert "{code}" in description and "{count}" in description and "HTTP" in description
+    assert options["error"]["leapmore_mileage_required"].strip()
+    assert "C10" not in data["selector"]["leapmore_scopes"]["options"]["bluetooth_key"]
+    assert "C10" not in options["step"]["init"]["data_description"]["leapmore_scopes"]
+    assert options["step"]["init"]["data"]["leapmore_control_devices"]
+    assert options["step"]["init"]["data_description"]["leapmore_control_devices"]
+    assert "C10" not in options["error"]["leapmore_bluetooth_key_requirements"]
+    for kind in ("leapmore_pair", "leapmore_lan_pair"):
+        assert "{key_count}" in options["step"][kind]["description"]
+        assert "{control_count}" in options["step"][kind]["description"]
+    history = options["step"]["leapmore_history_pair"]
+    assert history["title"] != options["step"]["leapmore_pair"]["title"]
+    assert "{code}" in history["description"] and "{count}" in history["description"]
+
+
+@pytest.mark.parametrize("history", [True, False])
+def test_lan_option_needs_same_active_admin_and_explicit_submission(flow, monkeypatch, tmp_path, history):
+    app = importlib.import_module(f"{PKG}.app_ha")
+    http = types.ModuleType("homeassistant.components.http")
+    http.current_request = ContextVar("HA request", default=None)
+    http.KEY_HASS_USER = "verified_user"
+    monkeypatch.setitem(sys.modules, http.__name__, http)
+    admin = SimpleNamespace(id="admin-A", is_admin=True, is_active=True)
+    other = SimpleNamespace(id="admin-B", is_admin=True, is_active=True)
+
+    async def lookup(uid):
+        return {admin.id: admin, other.id: other}.get(uid)
+
+    entry = SimpleNamespace(entry_id="entry", title="synthetic", options={},
+                            data={"vin": "SYNTHETIC", "account_id": "simulation"})
+    hass = FakeHass()
+    hass.auth = SimpleNamespace(async_get_user=lookup)
+    hass.config = SimpleNamespace(path=lambda *parts: tmp_path.joinpath(*parts))
+    hass.config_entries.async_entries = lambda domain: [entry]
+    hass.config_entries.async_schedule_reload = lambda _: None
+    manager = app.Manager(hass, None, None)
+    hass.data[app.MANAGER] = manager
+    options = flow.mod.LeapmotorOptionsFlow(entry)
+    options.hass = hass
+    for name in ("async_show_form", "async_create_entry", "async_abort"):
+        setattr(options, name, types.MethodType(getattr(_ConfigFlow, name), options))
+
+    async def run():
+        form = await options.async_step_init()
+        assert not form["data_schema"]({})[app.PAIR_LAN]
+        assert set(form["data_schema"]({})[app.SCOPES_KEY]) == {"location", "mileage", "media", "control", "bluetooth", "bluetooth_key"}
+        entry.data["car_type"] = "T03"
+        full = (await options.async_step_init())["data_schema"]({})
+        assert set(full[app.SCOPES_KEY]) == {"location", "mileage", "media", "control", "bluetooth", "bluetooth_key"}
+        assert not full[app.ENABLED] and not full[app.PAIR_HISTORY_LOCATION]
+        entry.options = {app.ENABLED: True, app.REF: "saved", app.SCOPES_KEY: []}
+        assert (await options.async_step_init())["data_schema"]({})[app.SCOPES_KEY] == []
+        entry.options = {}
+        entry.data.pop("car_type")
+        # An old installation that explicitly omitted key approval must keep
+        # that choice and still reject newly requested incomplete grants.
+        entry.options = {app.ENABLED: True, app.REF: "saved", app.SCOPES_KEY: ["control", "bluetooth"]}
+        assert (await options.async_step_init())["data_schema"]({})[app.SCOPES_KEY] == ["control", "bluetooth"]
+        for prerequisite in ("bluetooth", "control"):
+            for issue in (True, False):
+                invalid = {app.ENABLED: True, app.PAIR: issue, app.SCOPES_KEY: ["bluetooth_key", prerequisite]}
+                retry = await options.async_step_init(invalid)
+                assert retry["errors"] == {app.SCOPES_KEY: "leapmore_bluetooth_key_requirements"}
+                assert not manager.pending
+        entry.options = {}
+        flags = {app.PAIR_LAN: True, app.PAIR_HISTORY_ONLY: history,
+                 app.SCOPES_KEY: ["mileage", "control", "bluetooth", "bluetooth_key"]}
+        denied = await options.async_step_init(flags)
+        assert denied["errors"] == {app.ENABLED: "leapmore_disabled"}
+        flags[app.ENABLED] = True
+        denied = await options.async_step_init(flags)
+        assert denied["errors"] == {app.PAIR_LAN: "leapmore_lan_admin"}
+        http.current_request.set({http.KEY_HASS_USER: admin})
+        if history:
+            denied = await options.async_step_init({**flags, app.SCOPES_KEY: ["control"]})
+            assert denied["errors"] == {app.SCOPES_KEY: "leapmore_mileage_required"}
+        expected = "leapmore_lan_history_pair" if history else "leapmore_lan_pair"
+        preview = await options.async_step_init(flags)
+        submit = getattr(options, "async_step_" + expected)
+        assert preview["step_id"] == expected and not manager.pending
+        http.current_request.set({http.KEY_HASS_USER: other})
+        assert (await submit({}))["type"] == "abort" and not manager.pending
+        http.current_request.set({http.KEY_HASS_USER: admin})
+        preview = await options.async_step_init(flags)
+        entry.data["account_id"] = "different-owner"
+        assert (await submit({}))["type"] == "abort" and not manager.pending
+        entry.data["account_id"] = "simulation"
+        preview = await options.async_step_init({**flags, app.PAIR: True})
+        assert preview["step_id"] == expected
+        assert preview["description_placeholders"].get("key_count") == (None if history else "1")
+        assert preview["description_placeholders"].get("control_count") == (None if history else "1")
+        code = preview["description_placeholders"]["code"]
+        assert re.fullmatch(r"lmi1\.[a-f0-9]{32}\.[a-f0-9]{64}", code)
+        assert not manager.pending and not manager.lan.journal.path.exists()
+        saved = await submit({})
+        assert saved["type"] == "create_entry" and code not in str(saved)
+        assert not set(saved["data"]) & {app.PAIR_LAN, app.PAIR_HISTORY_ONLY, app.PAIR}
+        assert not options._code and len(manager.pending) == 1
+        invitation = next(iter(manager.pending.values()))
+        assert invitation["approved_by"] == admin.id and invitation["history_only"] is history
+        assert ("control" in invitation["grants"]["entry"]["scopes"]) is not history
+        entry.options = saved["data"]
+        again = await options.async_step_init()
+        assert not again["data_schema"]({})[app.PAIR_LAN]
+        http.current_request.set(None)
+        ordinary = await options.async_step_init({app.PAIR: True, app.ENABLED: True})
+        assert ordinary["step_id"] == "leapmore_pair"
+        assert ordinary["description_placeholders"]["key_count"] == "0"
+        assert re.fullmatch(r"[A-F0-9]{12}", ordinary["description_placeholders"]["code"])
+    _run(run())

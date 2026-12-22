@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 import os
 import sqlite3
 import math
@@ -17,15 +18,18 @@ from typing import Any
 PROTOCOL_VERSION = 1
 FIELD_SCHEMA = "leapmotor.raw.v1"
 _FIELD_NAMES = {"2":"longitude","3":"latitude","3724":"longitude_backup_1","3725":"latitude_backup_1","2191":"longitude_backup_2","2190":"latitude_backup_2",
-           "100003":"soc_precise","1204":"soc","1318":"odometer","1319":"speed","1010":"gear","1944":"vehicle_state","1258":"ready",
+           "minSingleTemp":"battery_min_temp","minBatteryTemp":"battery_min_temp","1182":"battery_min_temp","100003":"soc_precise","1204":"soc","1318":"odometer","1319":"speed","1010":"gear","1944":"vehicle_state","1258":"ready",
            "1149":"charge_connection","1197":"dc_cable_connected","47":"charge_plug","1177":"charging_voltage","1178":"charging_current","bcmKeyPositionOn3":"ready",
            "sts":"signal_time","collectTime":"collect_time","collectTimeMs":"collect_time_ms","signalMap.sts":"signal_time",
            "longitude":"longitude","latitude":"latitude","soc":"soc","totalMileage":"odometer","speed":"speed","gearStatus":"gear",
-           "batteryVoltage":"charging_voltage","batteryCurrent":"charging_current","chargeState":"charge_state","vehicleState":"vehicle_state","plugStatus":"charge_plug","dcInputFastCharge":"dc_charge"}
+           "batteryVoltage":"charging_voltage","batteryCurrent":"charging_current","chargeState":"charge_state","vehicleState":"vehicle_state","plugStatus":"charge_plug","dcInputFastCharge":"dc_charge",
+           "acInputSlowCharge":"ac_charge","socPrecise":"soc_precise"}
 _FIELDS = {key:{"name":name,"unit":("degrees" if "longitude" in name or "latitude" in name else "%" if name.startswith("soc") else "km" if name=="odometer" else "km/h" if name=="speed" else "V" if name=="charging_voltage" else "A" if name=="charging_current" else "ms" if key.startswith("collectTime") else "unknown"),"notes":"Raw value as provided; no unit conversion." if key not in ("2","3","3724","3725","2191","2190","100003","1204","1318","1319","1177","1178","collectTime","collectTimeMs") else ("Vehicle supplied timestamp; original key and value retained." if key in ("sts","collectTime","collectTimeMs","signalMap.sts") else "Raw signal identifier; enum values retained without normalization.")} for key,name in _FIELD_NAMES.items()}
 _FIELDS["1149"]["known_values"] = {"0":"not_connected", "1":"charging", "2":"connected_standby", "3":"connected", "4":"connected", "5":"not_connected"}
 _FIELDS["1149"]["notes"] = "Observed mapping; model differences and contradictory driving frames are possible. Preserve original value."
 _FIELDS["chargeState"]["notes"] = "Named T03 state; do not assume every model shares the same enum."
+for _temperature_key in ("1182", "minSingleTemp", "minBatteryTemp"):
+    _FIELDS[_temperature_key]["unit"] = "°C"
 _TIME_FIELDS = {f"{prefix}{key}": {"name":"provider_time", "unit":"ms" if key in ("collectTime", "collectTimeMs") else "unknown"}
                 for prefix in ("", "signalMap.", "data.", "source.") for key in ("collectTime", "collectTimeMs", "sts")}
 _LEGACY_FIELDS = {"legacy_latitude_wgs84":{"name":"latitude", "unit":"degrees"},
@@ -49,10 +53,53 @@ def _has_reliable_timestamp(values):
                 except ValueError: pass
     return False
 
+def _install_ha_membership_view(c):
+    """Keep the original HA reader and its INSERTs working across a downgrade."""
+    if c.execute("SELECT 1 FROM sqlite_master WHERE type='view' AND name='record_membership_items'").fetchone():
+        if not c.execute("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='insert_legacy_membership' "
+                         "AND tbl_name='record_membership_items'").fetchone():
+            raise sqlite3.OperationalError("unexpected membership view")
+        c.execute("SELECT observation_id FROM record_membership_baselines LIMIT 0")
+        return
+    columns = [(r[1], r[5]) for r in c.execute("PRAGMA table_info(record_membership_items)")]
+    if columns != [("vehicle_id", 1), ("kind", 2), ("record_id", 3), ("membership_revision", 4),
+                   ("ordinal", 5), ("observation_id", 0)]:
+        raise sqlite3.OperationalError("unexpected membership table")
+    # Rename in place, retaining rows, uniqueness constraints and both indexes.
+    # Only the old reader expands the requested revision. It sees either a full
+    # baseline or the baseline followed by the appends up to that revision.
+    c.execute("ALTER TABLE record_membership_items RENAME TO record_membership_baselines")
+    c.execute("""
+        CREATE VIEW record_membership_items AS
+        SELECT * FROM record_membership_baselines
+        UNION ALL
+        SELECT a.vehicle_id,a.kind,a.record_id,a.membership_revision,b.ordinal,b.observation_id
+        FROM record_membership_appends a JOIN record_membership_baselines b USING(vehicle_id,kind,record_id)
+        WHERE b.membership_revision=a.base_revision
+        UNION ALL
+        SELECT a.vehicle_id,a.kind,a.record_id,a.membership_revision,m.observation_count-1,t.observation_id
+        FROM record_membership_appends a JOIN record_membership_appends t USING(vehicle_id,kind,record_id)
+        JOIN record_memberships m USING(vehicle_id,kind,record_id)
+        WHERE t.membership_revision>a.base_revision AND t.membership_revision<=a.membership_revision
+          AND m.membership_revision=t.membership_revision
+    """)
+    c.execute("""
+        CREATE TRIGGER insert_legacy_membership INSTEAD OF INSERT ON record_membership_items
+        BEGIN
+            INSERT INTO record_membership_baselines VALUES
+                (NEW.vehicle_id,NEW.kind,NEW.record_id,NEW.membership_revision,NEW.ordinal,NEW.observation_id);
+        END
+    """)
+
+
 class SyncArchive:
     """One dedicated worker and connection; methods are sync and should run on its executor."""
-    def __init__(self, path: str | Path):
+    def __init__(self, path: str | Path, *, compact_memberships: bool = False, ha_compat: bool = False):
         self.path = str(path)
+        self.compact_memberships = compact_memberships or ha_compat
+        self._ha_compat = ha_compat
+        self._baseline_table = "record_membership_items"
+        self._has_appends = False
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="leapmotor-archive")
         self._conn: sqlite3.Connection | None = None
         self.ready = False
@@ -61,10 +108,14 @@ class SyncArchive:
     def run(self, method: str, *args):
         return self._executor.submit(getattr(self, method), *args).result()
 
+    def _connect(self):
+        connection = sqlite3.connect(self.path, timeout=10)
+        connection.row_factory = sqlite3.Row
+        return connection
+
     def open(self) -> None:
         Path(self.path).parent.mkdir(parents=True, exist_ok=True)
-        c = sqlite3.connect(self.path, timeout=10)
-        c.row_factory = sqlite3.Row
+        c = self._connect()
         c.execute("PRAGMA foreign_keys=ON")
         c.execute("PRAGMA journal_mode=WAL")
         c.executescript("""
@@ -83,6 +134,43 @@ class SyncArchive:
         CREATE TABLE IF NOT EXISTS migration_status(vehicle_id TEXT PRIMARY KEY,status TEXT NOT NULL,updated_at_ms INTEGER NOT NULL);
         CREATE INDEX IF NOT EXISTS observations_vehicle_time ON observations(vehicle_id,received_at_ms,observation_id);
         """)
+        # Standalone opt-in only. Standard HA archives keep their original schema.
+        # A full replacement, deletion or legacy import still creates a dense
+        # baseline. Each subsequent append stores its single new observation.
+        if self.compact_memberships:
+            schema = """
+                CREATE TABLE IF NOT EXISTS record_membership_appends(
+                    vehicle_id TEXT NOT NULL, kind TEXT NOT NULL, record_id TEXT NOT NULL,
+                    membership_revision INTEGER NOT NULL,
+                    base_revision INTEGER NOT NULL CHECK(base_revision >= 0 AND base_revision < membership_revision),
+                    observation_id TEXT NOT NULL,
+                    PRIMARY KEY(vehicle_id, kind, record_id, membership_revision),
+                    FOREIGN KEY(vehicle_id, kind, record_id, membership_revision)
+                        REFERENCES record_memberships(vehicle_id, kind, record_id, membership_revision)
+                        ON DELETE CASCADE
+                ) WITHOUT ROWID;
+                CREATE INDEX IF NOT EXISTS record_observations_ordinal
+                    ON record_observations(vehicle_id, kind, record_id, ordinal);
+            """
+            if self._ha_compat:
+                try:
+                    # No history rewrite. Even a failure after the rename rolls
+                    # the schema back before the first compact append can run.
+                    with c:
+                        c.executescript("BEGIN IMMEDIATE;\n" + schema)
+                        _install_ha_membership_view(c)
+                    self._baseline_table = "record_membership_baselines"
+                except sqlite3.Error as err:
+                    self.compact_memberships = False
+                    self._baseline_table = "record_membership_items"
+                    logging.getLogger(__name__).warning(
+                        "同步档案暂时沿用完整成员清单，紧凑存储初始化失败 (%s)", type(err).__name__)
+            else:
+                c.executescript(schema)
+        # Always honor existing snapshots, even if a later writer opts out.
+        self._has_appends = bool(c.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='record_membership_appends'"
+        ).fetchone())
         # Versioned immutable journal payloads let snapshots store small references,
         # rather than duplicate and reparse the entire raw archive on every page.
         if "kind" not in {row[1] for row in c.execute("PRAGMA table_info(changes)")}:
@@ -165,6 +253,22 @@ class SyncArchive:
             rows.append({"vehicle_id":r["vehicle_id"],"vin":r["vin"],"name":cfg.get("name") or r["display_name"],"entry_id":cfg.get("entry_id") or None,"device_id":cfg.get("device_id") or None,"loaded":bool(cfg.get("loaded")),"archive_ready":self.ready,"migration_status":migration[0] if migration else "pending"})
         return rows
 
+    def app_scope(self, vid, vin):
+        """Resolve a paired archive ID and VIN together, without reading the rest of the fleet."""
+        row = self._c().execute("""
+            SELECT v.vehicle_id, v.vin, v.display_name, m.status FROM vehicles v
+            LEFT JOIN migration_status m ON m.vehicle_id = v.vehicle_id
+            WHERE v.vehicle_id = ? AND v.vin = ?
+        """, (vid, vin)).fetchone()
+        if row is None:
+            raise ValueError("vehicle_unavailable")
+        return {
+            "protocol_version": PROTOCOL_VERSION, "source_id": self._meta("source_id"),
+            "dataset_id": self._meta("dataset_id"), "ready": self.ready, "membership_contract_version": 1,
+            "vehicle": {"vehicle_id": row[0], "vin": row[1], "name": row[2],
+                        "migration_status": row[3] or "pending"},
+        }
+
     def _event(self, vid, op, eid, data):
         if op == "capture_event.append":
             data = {**data, "event_id": eid, "vehicle_id": vid}
@@ -208,13 +312,73 @@ class SyncArchive:
             if not c.execute("SELECT 1 FROM observations WHERE vehicle_id=? AND observation_id=? AND deleted=0",
                              (vid,observation_id)).fetchone():
                 raise ValueError("not_found")
-        snapshot_id=str(uuid.uuid4())
-        c.execute("INSERT INTO record_memberships VALUES(?,?,?,?,?,?,?,?)",
-                  (vid,kind,record_id,revision,coverage,len(ids),snapshot_id,int(time.time()*1000)))
+        snapshot_id=self._membership_header(c, vid, kind, record_id, revision, coverage, len(ids))
         for ordinal,observation_id in enumerate(ids):
-            c.execute("INSERT INTO record_membership_items VALUES(?,?,?,?,?,?)",
+            c.execute(f"INSERT INTO {self._baseline_table} VALUES(?,?,?,?,?,?)",
                       (vid,kind,record_id,revision,ordinal,observation_id))
         return snapshot_id
+
+    @staticmethod
+    def _membership_header(c, vid, kind, record_id, revision, coverage, count):
+        snapshot_id = str(uuid.uuid4())
+        c.execute("INSERT INTO record_memberships VALUES(?,?,?,?,?,?,?,?)",
+                  (vid, kind, record_id, revision, coverage, count, snapshot_id, int(time.time() * 1000)))
+        return snapshot_id
+
+    def _append_membership(self, c, vid, kind, record_id, previous, observation_id):
+        """Append one newly linked, verified observation in the recorder's transaction."""
+        previous_revision = int(previous["membership_revision"]) if previous else 0
+        count = int(previous["observation_count"]) if previous else 0
+        key = (vid, kind, record_id)
+        base = c.execute("""
+            SELECT base_revision FROM record_membership_appends
+            WHERE vehicle_id=? AND kind=? AND record_id=? AND membership_revision=?
+        """, (*key, previous_revision)).fetchone()
+        base_revision = base[0] if base else previous_revision
+        revision = previous_revision + 1
+        self._membership_header(c, *key, revision, "partial", count + 1)
+        c.execute("INSERT INTO record_membership_appends VALUES(?,?,?,?,?,?)",
+                  (*key, revision, base_revision, observation_id))
+
+    def _member_rows(self, c, vid, kind, record_id, membership, offset, size):
+        """Read a stable page with at most two indexed ranges, without replaying a chain."""
+        key = (vid, kind, record_id)
+        revision = membership["membership_revision"]
+        count = membership["observation_count"]
+        if not self._has_appends:
+            return c.execute("""
+                SELECT observation_id FROM record_membership_items
+                WHERE vehicle_id=? AND kind=? AND record_id=? AND membership_revision=?
+                ORDER BY ordinal LIMIT ? OFFSET ?
+            """, (*key, revision, size, offset)).fetchall()
+        base = c.execute("""
+            SELECT base_revision FROM record_membership_appends
+            WHERE vehicle_id=? AND kind=? AND record_id=? AND membership_revision=?
+        """, (*key, revision)).fetchone()
+        base_revision = base[0] if base else revision
+        # Every revision after the baseline added exactly one member. Revision
+        # zero is a virtual empty baseline for a newly started recording.
+        base_count = count - (revision - base_revision)
+        if base_count < 0 or (base_revision == 0 and base_count):
+            raise ValueError("invalid_format")
+        rows = []
+        if offset < base_count:
+            rows = c.execute(f"""
+                SELECT observation_id FROM {self._baseline_table}
+                WHERE vehicle_id=? AND kind=? AND record_id=? AND membership_revision=?
+                  AND ordinal>=? AND ordinal<? ORDER BY ordinal LIMIT ?
+            """, (*key, base_revision, offset, base_count, size)).fetchall()
+        if base and len(rows) < size:
+            after = base_revision + max(offset - base_count, 0)
+            rows.extend(c.execute("""
+                SELECT observation_id FROM record_membership_appends
+                WHERE vehicle_id=? AND kind=? AND record_id=? AND base_revision=?
+                  AND membership_revision>? AND membership_revision<=?
+                ORDER BY membership_revision LIMIT ?
+            """, (*key, base_revision, after, revision, size - len(rows))).fetchall())
+        if len(rows) != min(size, max(count - offset, 0)):
+            raise ValueError("invalid_format")
+        return rows
 
     def _current_membership(self, c, vid, kind, record_id):
         return c.execute("""
@@ -253,6 +417,7 @@ class SyncArchive:
             if old and old["deleted"]:
                 return False
             linked = False
+            ordinal = None
             if observation_id:
                 if not c.execute("SELECT 1 FROM observations WHERE vehicle_id=? AND observation_id=? AND deleted=0",(vid,observation_id)).fetchone(): raise ValueError("not_found")
                 ordinal=c.execute("SELECT COALESCE(MAX(ordinal),-1)+1 FROM record_observations WHERE vehicle_id=? AND kind=? AND record_id=?",(vid,kind,record_id)).fetchone()[0]
@@ -267,7 +432,9 @@ class SyncArchive:
             rev=(int(json.loads(old[0]).get("revision",0))+1) if old else 1
             data={"record_id":record_id,"kind":kind,"phase":phase,"revision":rev,"algorithm_version":"ha-grouping-v1","legacy_source":json.loads(old[0]).get("legacy_source") if old else None,"boundary_hint":boundary}
             membership=self._current_membership(c,vid,kind,record_id)
-            if linked or membership is None:
+            if self.compact_memberships and linked and (membership is not None or ordinal == 0):
+                self._append_membership(c, vid, kind, record_id, membership, observation_id)
+            elif linked or membership is None:
                 ids=[item[0] for item in c.execute("""
                     SELECT ro.observation_id FROM record_observations ro
                     JOIN observations o ON o.vehicle_id=ro.vehicle_id AND o.observation_id=ro.observation_id
@@ -343,10 +510,7 @@ class SyncArchive:
                 raise ValueError("invalid_cursor")
             offset=t["offset"]
         lim=min(max(int(limit),1),200)
-        rows=c.execute("""SELECT observation_id FROM record_membership_items
-                          WHERE vehicle_id=? AND kind=? AND record_id=? AND membership_revision=?
-                          ORDER BY ordinal LIMIT ? OFFSET ?""",
-                       (vid,kind,record_id,membership_revision,lim+1,offset)).fetchall()
+        rows=self._member_rows(c, vid, kind, record_id, membership, offset, lim + 1)
         more=len(rows)>lim; rows=rows[:lim]
         token=self._token({"source_id":self._meta("source_id"),"dataset_id":self._meta("dataset_id"),
                            "vehicle_id":vid,"view":"membership","scope":scope,"kind":kind,
@@ -356,6 +520,11 @@ class SyncArchive:
                 "coverage":membership["coverage"],"observation_count":membership["observation_count"],
                 "snapshot_id":membership["snapshot_id"],"observation_ids":[row[0] for row in rows],
                 "next_page_token":token,"has_more":more}
+
+    def membership_pages(self, vid, records, limit):
+        """Read fixed membership revisions in order, on one archive worker turn."""
+        return [self.membership_page(vid, kind, rid, revision, None, limit)
+                for kind, rid, revision in records]
 
     def discard_trip_groups(self, vid, ids):
         """Publish recorder-confirmed discards, preserving the underlying observations."""
@@ -534,12 +703,14 @@ class SyncArchive:
         if t.get("source_id")!=self._meta("source_id") or t.get("dataset_id")!=self._meta("dataset_id"): raise ValueError("reset_required")
         seq=int(t["seq"]); committed=c.execute("SELECT commit_id FROM changes WHERE vehicle_id=? AND seq=?",(vid,seq)).fetchone()
         if seq and (not committed or committed[0]!=t.get("commit_id")): raise ValueError("reset_required")
-        rows=c.execute("SELECT * FROM changes WHERE vehicle_id=? AND seq>? ORDER BY seq LIMIT ?",(vid,seq,min(max(int(limit),1),200))).fetchall()
-        changes=[]
+        rows=c.execute("SELECT * FROM changes WHERE vehicle_id=? AND seq>? ORDER BY seq LIMIT ?",(vid,seq,min(max(int(limit),1),200)))
+        changes=[]; size=2
         for r in rows:
             item={"seq":r["seq"],"op":r["op"],"entity_id":r["entity_id"],"data":json.loads(r["data"])}
-            if changes and len(_json([*changes,item]).encode("utf-8"))>500*1024: break
-            if not changes and len(_json(item).encode("utf-8"))>500*1024: raise ValueError("invalid_format")
+            item_size=len(_json(item).encode("utf-8"))
+            if changes and size+item_size+1>500*1024: break
+            if not changes and item_size>500*1024: raise ValueError("invalid_format")
+            size += item_size + (1 if changes else 0)
             changes.append(item)
         end=changes[-1]["seq"] if changes else seq; commit=(c.execute("SELECT commit_id FROM changes WHERE vehicle_id=? AND seq=?",(vid,end)).fetchone() or [""])[0]
         token=self._token({"source_id":self._meta("source_id"),"dataset_id":self._meta("dataset_id"),"vehicle_id":vid,"view":"pull","seq":end,"commit_id":commit})
@@ -577,20 +748,48 @@ class SyncArchive:
             SELECT ch.* FROM snapshot_items si JOIN changes ch
               ON ch.vehicle_id=? AND ch.seq=si.seq
             WHERE si.snapshot_id=? AND si.ordinal>=? ORDER BY si.ordinal LIMIT ?
-        """,(vid,sid,offset,lim+1)).fetchall()
-        page=[]; size=0
-        for row in rows[:lim]:
+        """,(vid,sid,offset,lim+1))
+        page=[]; size=0; more=False
+        for row in rows:
+            if len(page) == lim:
+                more = True
+                break
             entity_type="observation" if row["op"].startswith("observation.") else "record" if row["op"].startswith("record.") else "capture_event"
             data=json.loads(row["data"])
             if entity_type=="capture_event":
                 data={**data,"event_id":row["entity_id"],"vehicle_id":vid}
             item={"entity_type":entity_type,"data":data}
             item_size=len(_json(item).encode("utf-8"))+1
+            if page and size+item_size>500*1024:
+                more = True
+                break
             if item_size>500*1024: raise ValueError("invalid_format")
-            if page and size+item_size>500*1024: break
             page.append(item); size+=item_size
-        n=offset+len(page); more=len(page)<len(rows)
+        n=offset+len(page)
         return {"items":page,"next_page_token":self._token({"source_id":self._meta("source_id"),"dataset_id":self._meta("dataset_id"),"vehicle_id":vid,"view":"bootstrap","snapshot_id":sid,"offset":n}) if more else None,"has_more":more,"cursor":None if more else self._token({"source_id":self._meta("source_id"),"dataset_id":self._meta("dataset_id"),"vehicle_id":vid,"view":"pull","seq":head,"commit_id":(c.execute("SELECT commit_id FROM changes WHERE vehicle_id=? AND seq=?",(vid,head)).fetchone() or [""])[0]})}
+
+    def temperature_samples(self, vid, begin, end):
+        """Historical temperature only. Never expose the other signals in a sample."""
+        self._require_vehicle(vid)
+        rows = self._c().execute(
+            "SELECT received_at_ms, signals_raw FROM observations "
+            "WHERE vehicle_id=? AND deleted=0 AND received_at_ms BETWEEN ? AND ? "
+            "ORDER BY received_at_ms", (vid, begin, end))
+        samples = []
+        for stamp, raw in rows:
+            signals = json.loads(raw)
+            for name in ("1182", "minSingleTemp", "minBatteryTemp"):
+                value = signals.get(name)
+                if type(value) not in (int, float, str):
+                    continue
+                try:
+                    temperature = float(value)
+                except (ValueError, OverflowError):
+                    continue
+                if -60 <= temperature <= 100:
+                    samples.append([stamp, temperature])
+                    break
+        return samples
 
     def observations(self, vid, after=None, limit=100, record_id=None, kind=None):
         self._require_vehicle(vid); offset=0

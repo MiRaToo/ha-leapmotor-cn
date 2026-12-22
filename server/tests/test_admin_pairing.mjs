@@ -1,0 +1,423 @@
+// node --test server/tests/test_admin_pairing.mjs
+// Use the shipped form and script with synthetic controls and no HTTP requests.
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { test } from 'node:test';
+import { runInNewContext } from 'node:vm';
+
+const read = name => readFileSync(new URL('../static/' + name, import.meta.url), 'utf8');
+
+test('dashboard, backup and restore use the dedicated header without credentials in URLs or payloads', async () => {
+  const nodes = {}, calls = [];
+  const context = {
+    document: { getElementById: id => nodes[id] ??= { addEventListener(event, fn) { this[event] = fn; } } },
+    window: { addEventListener() {}, isSecureContext: true },
+    setTimeout() {}, clearTimeout() {}, AbortSignal,
+    async fetch(path, options) {
+      calls.push([path, options]);
+      return { ok: true, status: 200, async json() { return { result: {} }; } };
+    },
+  };
+  runInNewContext(read('admin.js'), context);
+  const secret = 'synthetic-admin-credential-for-test';
+  context.render = () => {};
+  context.document.getElementById('admin').value = secret;
+  await nodes.unlock.submit({ preventDefault() {} });
+  assert.equal(nodes.admin.value, '');
+  await context.transfer('backup', '{"confirm":"export"}', 'application/json');
+  await context.transfer('restore', 'synthetic-data', 'application/octet-stream');
+  assert.deepEqual(calls.map(([path]) => path), ['./admin/v1/status', './admin/v1/backup', './admin/v1/restore']);
+  for (const [, options] of calls) {
+    assert.equal(options.headers['X-LeapMore-Authorization'], 'Bearer ' + secret);
+    assert.equal(options.headers.Authorization, undefined);
+    assert.equal(options.body.includes(secret), false);
+    assert.equal(options.credentials, 'omit');
+    assert.equal(options.redirect, 'error');
+  }
+});
+
+function invitationForm({ locked = false } = {}) {
+  const html = read('index.html');
+  const elements = Object.fromEntries([...html.matchAll(/\bid="([^"]+)"/g)].map(([, id]) => [id, {
+    addEventListener(event, fn) { this[event] = fn; }, removeAttribute(name) { delete this[name]; },
+    scrollIntoView() {}, select() { this.selected = true; }, replaceChildren() {}, append() {},
+  }]));
+  const form = html.match(/<fieldset id="scopes">([\s\S]*?)<\/fieldset>/)[1];
+  const choices = [...form.matchAll(/<input\b[^>]*value="([^"]+)"[^>]*>/g)].map(([tag, value]) => ({
+    value, checked: /\bchecked\b/.test(tag), disabled: /\bdisabled\b/.test(tag), parentElement: { textContent: value },
+  }));
+  const byName = name => choices.find(box => box.value === name);
+  const key = elements['bluetooth-key'] = byName('bluetooth_key');
+  const all = ['state', 'mileage', 'location', 'media', 'control', 'bluetooth', 'bluetooth_key'];
+  const cars = ['first', 'second'].map((value, index) => ({
+    value, checked: !index, dataset: Object.fromEntries(all.map(name => [name, 'true'])),
+  }));
+  elements.cars.querySelectorAll = () => cars.filter(car => car.checked);
+  elements.scopes.querySelectorAll = selector => choices.filter(box => !selector.includes(':checked') || box.checked);
+  elements.invite.querySelectorAll = () => [elements.cars, elements.scopes];
+  elements.address.value = '';
+  const context = {
+    document: { getElementById: name => elements[name], createElement: () => ({}), forms: [] },
+    window: { isSecureContext: true, addEventListener(event, fn) { this[event] = fn; } }, AbortSignal,
+    location: { origin: 'https://example.invalid', pathname: '/studio/' }, URL, URLSearchParams,
+    setTimeout() {}, clearTimeout() {},
+  };
+  runInNewContext(read('admin.js'), context);
+  context.renderStorage = () => {};
+  const configure = (public_url = '', signed_in = true, problem = '') =>
+    context.setServiceAddress({ public_url, signed_in, problem });
+  if (!locked) {
+    runInNewContext("admin = 'fixture-admin'", context);
+    configure();
+  }
+  const issue = () => elements.invite.submit({ preventDefault() {}, submitter: elements['make-code'] });
+  return { context, choices, elements, byName, key, all, cars, configure, issue };
+}
+
+test('pairing links stay in the fragment, copy only on request, expire and lock cleanly', async () => {
+  const { context, elements, configure } = invitationForm();
+  const writes = [];
+  let now = Date.now();
+  context.Date = class extends Date { static now() { return now; } };
+  context.navigator = { clipboard: { writeText: async value => writes.push(value) } };
+  context.send = async () => ({ code: 'fixture-pair', expires_at: now + 300_000 });
+  const issue = () => elements.invite.submit({ preventDefault() {}, submitter: elements['make-code'] });
+  const copy = () => elements['copy-link'].click({ preventDefault() {} });
+  configure();
+  elements.address.value = 'https://edited.invalid';
+  await issue();
+  assert.equal(elements['copy-link'].hidden, false);
+  assert.deepEqual(writes, []);
+  await copy();
+  assert.deepEqual(writes, [elements['open-app'].href]);
+  const link = new URL(writes[0]);
+  assert.equal(link.protocol, 'com.leapmore.app:');
+  assert.equal(link.host, 'pair');
+  assert.equal(link.search, '');
+  assert.deepEqual(Object.fromEntries(new URLSearchParams(link.hash.slice(1))), {
+    kind: 'server', url: 'https://example.invalid/studio', code: 'fixture-pair',
+  });
+  now += 300_001;
+  await copy();
+  assert.equal(elements.ticket.hidden, true);
+  assert.equal(writes.length, 1);
+  configure('https://studio.invalid:8443/');
+  await issue();
+  context.navigator.clipboard = {};
+  await copy();
+  assert.ok(elements['link-value'].selected && !elements['manual-link'].hidden);
+  assert.equal(new URLSearchParams(new URL(elements['link-value'].value).hash.slice(1)).get('url'),
+    'https://studio.invalid:8443');
+  context.lock();
+  assert.equal(elements['link-value'].value, '');
+  assert.equal(elements['open-app'].href, undefined);
+  assert.ok(elements['copy-link'].hidden && elements['manual-link'].hidden);
+});
+
+function studioFrame(context) {
+  context.window.top = {};
+  context.document.documentElement = { dataset: { studio: '1' } };
+  context.location = new URL('https://my-c10.ms.show/preview/?t=123&studio_token=synthetic-secret#private');
+}
+
+test('Studio sends just the mobile API origin and pairing code, never the browser URL or credentials', async () => {
+  const { context, elements, issue } = invitationForm({ locked: true });
+  studioFrame(context);
+  const calls = [], writes = [];
+  context.navigator = { clipboard: { writeText: async value => writes.push(value) } };
+  context.fetch = async (path, options) => {
+    calls.push([path, options]);
+    const result = path.endsWith('/status')
+      ? { signed_in: true, simulated: true, vehicles: [], devices: [] }
+      : { code: 'fixture-pair', expires_at: Date.now() + 300_000 };
+    return { ok: true, status: 200, async json() { return { result }; } };
+  };
+  const unlock = async () => {
+    elements.admin.value = 'fixture-admin';
+    await elements.unlock.submit({ preventDefault() {} });
+  };
+  await issue();
+  assert.deepEqual(calls, []);
+  await unlock();
+  const api = 'https://studio-my-c10.api-inference.modelscope.net';
+  assert.equal(elements.address.value, api);
+  await issue();
+  assert.deepEqual(calls.map(([path]) => path), ['./admin/v1/status', './admin/v1/invite']);
+  for (const [, options] of calls) {
+    assert.equal(options.headers['X-LeapMore-Authorization'], 'Bearer fixture-admin');
+    assert.equal(options.headers.Authorization, undefined);
+    assert.equal(options.credentials, 'same-origin');
+    assert.equal(options.redirect, 'error');
+    assert.doesNotMatch(JSON.stringify(options), /studio_token|synthetic-secret|preview/);
+  }
+  assert.equal(elements['studio-help'].hidden, false);
+  assert.deepEqual(writes, []);
+  await elements['copy-link'].click({ preventDefault() {} });
+  const link = new URL(elements['open-app'].href);
+  assert.deepEqual(writes, [link.href]);
+  assert.equal(link.search, '');
+  assert.deepEqual([...new URLSearchParams(link.hash.slice(1))], [
+    ['kind', 'server'], ['url', api], ['code', 'fixture-pair'],
+  ]);
+  context.window.pagehide();
+  assert.ok(elements['studio-help'].hidden && elements.ticket.hidden);
+  assert.equal(elements['open-app'].href, undefined);
+  assert.equal(elements.address.value, '');
+  assert.equal(elements.invitation.value, '');
+  await elements['copy-link'].click({ preventDefault() {} });
+  await issue();
+  assert.equal(calls.length, 2);
+  assert.equal(writes.length, 1);
+});
+
+test('only a genuine Studio HTTPS preview inside a frame derives the API address', async () => {
+  const { context, elements, configure, issue } = invitationForm();
+  context.send = async () => ({ code: 'fixture-pair', expires_at: Date.now() + 300_000 });
+  studioFrame(context);
+  context.location = { pathname: '/', origin: '' };
+  for (const host of ['https://sample.ms.show.invalid', 'https://demo.forged.ms.show',
+    'https://user@demo.ms.show', 'https://-demo.ms.show', 'https://demo-.ms.show',
+    'https://demo.ms.show:8080', 'http://demo.ms.show', 'https://' + 'a'.repeat(57) + '.ms.show']) {
+    context.location.origin = host;
+    configure();
+    await issue();
+    assert.ok(elements['studio-help'].hidden && elements['copy-link'].hidden, host);
+    assert.equal(elements.address.value, '');
+  }
+  for (const slug of ['a', 'a'.repeat(56)]) {
+    context.location.origin = 'https://' + slug + '.ms.show';
+    configure();
+    await issue();
+    assert.equal(elements.address.value, 'https://studio-' + slug + '.api-inference.modelscope.net');
+    assert.equal(elements['studio-help'].hidden, false);
+  }
+  context.document.documentElement.dataset.studio = '0';
+  configure();
+  await issue();
+  assert.ok(elements['copy-link'].hidden);
+  context.window.top = context.window.self;
+  configure();
+  await issue();
+  assert.equal(elements.address.value, context.location.origin);
+  assert.ok(elements['studio-help'].hidden);
+  context.document.documentElement.dataset.studio = '1';
+  configure();
+  await issue();
+  assert.ok(elements['studio-help'].hidden && elements['copy-link'].hidden);
+});
+
+test('explicit Studio public URL wins, unsafe overrides are not copied or displayed', async () => {
+  const { context, elements, configure, issue } = invitationForm();
+  studioFrame(context);
+  context.send = async () => ({ code: 'fixture-pair', expires_at: Date.now() + 300_000 });
+  configure('https://custom.invalid:8443/server/');
+  await issue();
+  const target = new URLSearchParams(new URL(elements['open-app'].href).hash.slice(1));
+  assert.equal(target.get('url'), 'https://custom.invalid:8443/server');
+  assert.ok(elements['studio-help'].hidden);
+  for (const bad of ['https://demo.ms.show/?studio_token=synthetic-secret', 'https://secret@demo.ms.show',
+    'https://example.invalid/#private', 'http://example.invalid']) {
+    configure(bad);
+    await issue();
+    assert.equal(elements.address.value, '');
+    assert.equal(elements['open-app'].href, undefined);
+    assert.ok(elements['copy-link'].hidden && elements['studio-help'].hidden);
+  }
+});
+
+test('signed-out, reauthentication and relocked sessions cannot expose stale invitations', async () => {
+  const { context, elements, configure, issue } = invitationForm();
+  studioFrame(context);
+  let resolveInvitation;
+  context.send = () => new Promise(resolve => { resolveInvitation = resolve; });
+  configure('', false);
+  await issue();
+  configure('', true, 'upstream_auth');
+  await issue();
+  assert.equal(resolveInvitation, undefined);
+  assert.equal(elements.address.value, '');
+  configure();
+  const waiting = issue();
+  context.lock();
+  runInNewContext("admin = 'fixture-admin'", context);
+  configure();
+  resolveInvitation({ code: 'expired-fixture-pair', expires_at: Date.now() + 300_000 });
+  await waiting;
+  assert.ok(elements['studio-help'].hidden && elements.ticket.hidden);
+  assert.equal(elements.invitation.value, '');
+  assert.equal(elements['open-app'].href, undefined);
+  assert.equal(elements['link-value'].value, '');
+});
+
+test('Studio pairing guidance links only to the token settings without a referrer', () => {
+  const template = read('index.html');
+  const help = template.match(/<div id="studio-help"[^>]*hidden>([\s\S]*?)<\/div>/)[1];
+  assert.match(help, /href="https:\/\/modelscope\.cn\/my\/settings\/token".*rel="noopener noreferrer".*referrerpolicy="no-referrer"/);
+  assert.match(help, /只读.*平台资源.*完整连接.*控车.*HA/);
+  assert.match(help, /请勿分享个人令牌/);
+});
+
+test('insecure, embedded or malformed service addresses cannot produce a pairing link', async () => {
+  const { context, elements, configure } = invitationForm();
+  context.send = async () => ({ code: 'fixture-pair', expires_at: Date.now() + 300_000 });
+  for (const address of ['http://127.0.0.1:7860', 'https://bad.invalid:0', 'https://bad.invalid:65536',
+    'https://name@bad.invalid', 'https://@bad.invalid', 'https://bad.invalid/path%2froute',
+    'https://bad.invalid?payload=1', 'https://bad.invalid/#fragment', 'https://embedded.invalid']) {
+    if (address.includes('embedded')) context.window.top = {};
+    configure(address);
+    await elements.invite.submit({ preventDefault() {}, submitter: elements['make-code'] });
+    assert.ok(elements['copy-link'].hidden && elements['open-app'].hidden);
+    assert.equal(elements['open-app'].href, undefined);
+    assert.equal(elements.invitation.value, 'fixture-pair');
+  }
+});
+
+test('full mode selects per-car grants, keeps manual exclusions and isolates history location', async () => {
+  const { context, choices, elements, byName, key, all, cars } = invitationForm();
+  let sent;
+  context.send = async (op, body) => {
+    assert.equal(op, 'invite');
+    sent = JSON.parse(JSON.stringify(body));
+    return { code: 'test', expires_at: Date.now() + 1000 };
+  };
+  const change = (target, checked) => {
+    target.checked = checked;
+    elements.invite.change({ target });
+  };
+  const issue = () => elements.invite.submit({ preventDefault() {}, submitter: elements['make-code'] });
+  assert.ok(choices.every(box => box.checked));
+  change(cars[0], false);
+  assert.ok(elements['make-code'].disabled && choices.every(box => !box.checked));
+  change(cars[0], true);
+  assert.ok(!key.disabled && key.checked);
+  await issue();
+  assert.deepEqual(sent, { purpose: 'full', grants: { first: all } });
+  assert.match(elements['ticket-how'].textContent, /允许远程控车/);
+  assert.match(elements['ticket-how'].textContent, /不会自动开通/);
+  change(cars[1], true);
+  await issue();
+  assert.deepEqual(sent.grants, { first: all, second: all });
+  delete cars[1].dataset.bluetooth_key;
+  delete cars[1].dataset.location;
+  delete cars[1].dataset.mileage;
+  cars[0].dataset.suffix = '0001';
+  change(cars[1], true);
+  assert.ok(key.checked && !key.disabled && byName('location').checked);
+  assert.match(elements['scope-note'].textContent, /location仅限尾号 0001/);
+  await issue();
+  assert.deepEqual(sent.grants.first, all);
+  assert.deepEqual(sent.grants.second, ['state', 'media', 'control', 'bluetooth']);
+  assert.match(elements['ticket-how'].textContent, /已为支持定位的车辆开启位置与轨迹/);
+  cars[1].dataset.controlRequiresLocation = 'true';
+  change(cars[1], true);
+  await issue();
+  assert.deepEqual(sent.grants.first, all);
+  assert.deepEqual(sent.grants.second, ['state', 'media', 'bluetooth']);
+  delete cars[1].dataset.controlRequiresLocation;
+  change(elements['history-purpose'], true);
+  assert.ok(elements['make-code'].disabled);
+  change(cars[1], false);
+  assert.ok(byName('mileage').disabled && byName('mileage').checked);
+  assert.ok(!byName('location').checked && !byName('location').disabled);
+  assert.ok(key.disabled && !key.checked);
+  await issue();
+  assert.deepEqual(sent, { purpose: 'history', grants: { first: ['state', 'mileage'] } });
+  change(elements['history-purpose'], false);
+  assert.ok(choices.every(box => box.checked));
+  change(byName('media'), false);
+  change(byName('control'), false);
+  assert.ok(key.disabled && !key.checked);
+  change(elements['history-purpose'], true);
+  assert.ok(!byName('location').checked);
+  change(byName('location'), true);
+  await issue();
+  assert.deepEqual(sent, { purpose: 'history', grants: { first: ['state', 'mileage', 'location'] } });
+  change(elements['history-purpose'], false);
+  await issue();
+  assert.deepEqual(sent.grants.first, ['state', 'mileage', 'location', 'bluetooth']);
+  assert.match(elements['ticket-how'].textContent, /不授予远程控车/);
+  change(byName('control'), true);
+  assert.ok(!key.disabled && !key.checked);
+  for (const dependency of ['control', 'bluetooth']) {
+    change(key, true);
+    change(byName(dependency), false);
+    assert.ok(key.disabled && !key.checked);
+    change(byName(dependency), true);
+    assert.ok(!key.disabled && !key.checked);
+  }
+  cars[1].dataset.control = 'false';
+  change(cars[1], true);
+  assert.ok(!key.disabled && !key.checked && byName('control').checked);
+  await issue();
+  assert.ok(sent.grants.first.includes('control') && !sent.grants.second.includes('control'));
+  change(cars[1], false);
+  assert.ok(byName('control').checked && !key.checked && !byName('media').checked);
+  cars[0].dataset.controlRequiresLocation = 'true';
+  change(byName('location'), false);
+  assert.ok(byName('control').disabled && !byName('location').checked);
+  change(byName('location'), true);
+  assert.ok(!byName('control').disabled && byName('control').checked);
+  delete cars[0].dataset.control;
+  change(cars[0], true);
+  assert.ok(byName('control').disabled && !byName('control').checked);
+});
+
+test('the per-car action requires confirmation, never edits a history phone and permits offline withdrawal', async () => {
+  const element = tag => ({
+    tag, children: [], addEventListener(event, fn) { this[event] = fn; },
+    append(...nodes) { this.children.push(...nodes); }, replaceChildren() { this.children.length = 0; },
+    setAttribute(name, value) { this[name] = value; },
+  });
+  const nodes = {};
+  const context = {
+    document: { createElement: element, getElementById: id => nodes[id] ??= element(id) },
+    window: { addEventListener() {} },
+  };
+  runInNewContext(read('admin.js'), context);
+  const actions = [], warnings = [], rendered = [];
+  let confirmed = false;
+  context.confirm = message => { warnings.push(message); return confirmed; };
+  context.send = async (op, params) => { actions.push([op, JSON.parse(JSON.stringify(params))]); return 'updated'; };
+  context.render = reply => rendered.push(reply);
+  context.renderDevices({
+    vehicles: [
+      { name: 'A', suffix: '1010', vehicle_ref: 'a', grants: { control: true, location: true },
+        pairing_scopes: ['state', 'location', 'media', 'control'] },
+      { name: 'B', suffix: '2020', vehicle_ref: 'b', grants: { control: false, location: false },
+        pairing_scopes: ['state', 'media'] },
+      { name: 'C', suffix: '3030', vehicle_ref: 'c', grants: { control: true, location: true },
+        pairing_scopes: ['state', 'location', 'media', 'control'], control_requires_location: true },
+    ],
+    devices: [
+      { device_id: 'first', label: '手机甲', history_only: false,
+        grants: { a: ['state'], b: ['state'], c: ['state'],
+          offline: ['state', 'control', 'bluetooth', 'bluetooth_key', 'location', 'media'] } },
+      { device_id: 'second', label: '手机乙', history_only: true, grants: { a: ['state', 'mileage'] } },
+    ],
+  });
+  const [first, second] = nodes.devices.children;
+  const [, available, restricted, needsLocation, offline] = first.children;
+  const action = (row, scope) => row.children[1].children.find(button => button['data-scope'] === scope);
+  assert.ok(action(needsLocation, 'control').disabled && !action(needsLocation, 'location').disabled);
+  assert.ok(action(restricted, 'location').disabled && !action(restricted, 'media').disabled);
+  assert.equal(second.children[1].children.length, 1);
+  const expected = [];
+  for (const [scope, label] of [['control', '控车'], ['location', '位置'], ['media', '媒体']]) {
+    assert.equal(action(available, scope).textContent, '开启' + label);
+    assert.match(action(available, scope)['aria-label'], /手机甲.*1010/);
+    assert.equal(action(offline, scope).textContent, '收回' + label);
+    const click = row => action(row, scope).click({ preventDefault() {} });
+    confirmed = false;
+    await click(available);
+    assert.equal(actions.length, expected.length);
+    confirmed = true;
+    await click(available);
+    if (scope !== 'media') await click(restricted);
+    await click(offline);
+    expected.push([scope, { device_id: 'first', vehicle_ref: 'a', enabled: true }],
+      [scope, { device_id: 'first', vehicle_ref: 'offline', enabled: false }]);
+    assert.deepEqual(actions, expected);
+    assert.match(warnings.at(-1), scope === 'control' ? /蓝牙钥匙.*重新配对/ : /停车照片/);
+  }
+  assert.deepEqual(rendered, Array(6).fill('updated'));
+});

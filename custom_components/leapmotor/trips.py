@@ -336,6 +336,7 @@ class Trip:
     gap_seconds: float | None = None         # 补记时: 里程是在多长的未观测区间里涨起来的
     points: list = field(default_factory=list)   # [[lat, lon, speed, ts], ...] —— **仅内存**: 所属月份在缓存里时挂回
     point_count: int = 0                     # 轨迹点数(**持久**字段): 索引判断"有没有轨迹"用它, 不再数 points
+    manually_ended: bool = False
     track_dropped: bool = False              # True = 这段曾有轨迹, 因"轨迹存储上限"被清理过
     start_range_km: float | None = None
     end_range_km: float | None = None
@@ -382,6 +383,10 @@ class TripRecorder:
         self.gaps: list[dict[str, Any]] = []          # 无法归属的里程(期间充过电)
         self._active: Trip | None = None
         self._points: list[list[float]] = []
+        # Unlike the HA map track, the active ledger retains repeated coordinates
+        # and readings without GPS. It holds only the current drive's samples.
+        self._active_samples: list[list] = []
+        self._manual_end_ts: float | None = None
         self._last_frame_ts: float | None = None      # 车端时间戳(sts), 判重复帧
         self._last_moving_ts: float = 0.0             # 最后一次"确实在动"的帧时刻
         self._last_frame_wall: float = 0.0            # 最近一次收到帧的墙钟时间
@@ -425,6 +430,7 @@ class TripRecorder:
         # 重复帧误当新帧(基准前移), 补记的起点被推到重启时刻; 接回来才能认出
         # "这不是新观测", 补记区间也才是真正的观测区间。旧存储里没有这两个键 → None/0。
         self._last_frame_ts = data.get("last_frame_ts")
+        self._manual_end_ts = data.get("manual_end_ts")
         self._last_fresh_wall = float(data.get("last_fresh_wall") or 0.0)
         self._last_moving_ts = float(data.get("last_moving_ts") or 0.0)
         self._last_saved_frame_ts = self._last_frame_ts
@@ -450,6 +456,9 @@ class TripRecorder:
             except Exception as err:  # noqa: BLE001 — 迁移失败也不能拖垮加载
                 log.warning("行程记录: 坐标空间迁移失败(保留旧值): %s", err)
             self._save_soon(delay=1)      # 回写(含版本标记), 免得每次启动都重做
+        if self._active:
+            saved = data.get("active_samples")
+            self._active_samples = list(saved if isinstance(saved, list) else self._points)
         # ── 轨迹分片迁移(旧布局把轨迹点存在索引里) + 常驻月预热 ──
         migrated = await self._migrate_to_shards()
         if migrated:
@@ -470,6 +479,7 @@ class TripRecorder:
             "last_odo": self._last_odo,
             "last_soc": self._last_soc,
             "last_frame_ts": self._last_frame_ts,
+            "manual_end_ts": self._manual_end_ts,
             "last_fresh_wall": self._last_fresh_wall or None,
             # 用"最后确实在动"的帧时刻: 重启后又遇冻结收尾时, 结束时刻要能回拨到它
             "last_moving_ts": last_moving_ts or None,
@@ -478,6 +488,7 @@ class TripRecorder:
             # 轨迹分片布局版本: 缺失 = 旧布局(轨迹点在 trips[].points 里), 加载时迁移
             "shard_version": SHARD_VERSION,
             "active": {**asdict(active), "points": points} if active is not None else None,
+            "active_samples": self._active_samples if active is not None else [],
         }
 
     def _save_soon(self, delay: int = 5) -> None:
@@ -641,6 +652,16 @@ class TripRecorder:
                 frame_received: bool = True) -> None:
         """处理一帧车况(速度/挡位/里程/SOC/位置)。异常不该影响轮询, 由调用方兜底。"""
         now = now or time.time()
+        frame_ts = st.get("signal_time")
+        driving = bool(st.vehicle_state == "driving" or (st.get("speed") or 0) > 1)
+        if self._manual_end_ts is not None:
+            # A stale cloud response, including an older queued response after
+            # restart, must never resurrect a recording that the phone closed.
+            timed = frame_ts is not None and math.isfinite(frame_ts) and frame_ts > 0
+            if (not frame_received or (timed and frame_ts <= self._manual_end_ts)
+                    or (not timed and driving)):
+                return
+            self._manual_end_ts = None
         # 补记的起点=最后一次**非重复帧**的墙钟(重复帧的数据是旧的, 不能当观测边界)
         prev_seen_wall = self._last_fresh_wall or None
         self._last_seen_wall = now
@@ -649,7 +670,6 @@ class TripRecorder:
         lat_now, lon_now = st.latitude_wgs, st.longitude_wgs
         if lat_now is not None and lon_now is not None:
             self._prev_pos = (lat_now, lon_now)    # 含重复帧: 它就是"最后已知位置"
-        frame_ts = st.get("signal_time")                     # sts(车端上报时刻, ms)
         previous_frame_ts = self._last_frame_ts
         stale = frame_ts is not None and frame_ts == previous_frame_ts
         if frame_ts is not None:
@@ -666,7 +686,6 @@ class TripRecorder:
         # 续航只关联到有可信车端时间的实收帧；状态机仍按原规则处理缓存帧和墙钟回退。
         range_frame = (frame_received and not stale and frame_ts is not None
                        and math.isfinite(frame_ts) and frame_ts > 0)
-        driving = bool(st.vehicle_state == "driving" or (st.get("speed") or 0) > 1)
         soc = st.soc
         odo = self._guard_odometer(st.get("odometer"), fresh=not stale, now=now)
         # 注意: `_last_soc` / `_last_odo` 是"**上一帧**的值", 漏采补记要拿它做对比,
@@ -691,6 +710,8 @@ class TripRecorder:
                     self._active._end_range_candidate = (frame_time, km, basis)
                 if not stale:
                     self._add_point(st, now)
+                if range_frame:
+                    self._remember_active(st, frame_time, odo)
                 self._last_moving_ts = frame_time
                 self._save_soon()
             else:
@@ -705,6 +726,8 @@ class TripRecorder:
         # ── 行程进行中 ──
         if not stale:
             self._remember_frame(frame_time, st)
+        if range_frame:
+            self._remember_active(st, frame_time, odo)
         if driving:
             self._parked_since = None
             previous_moving_ts = self._last_moving_ts
@@ -805,6 +828,7 @@ class TripRecorder:
             start_lon=st.longitude_wgs,
         )
         self._points = []
+        self._active_samples = []
         self._started_wall = now
         self._last_moving_ts = frame_time
         self._last_fresh_wall = now
@@ -833,6 +857,66 @@ class TripRecorder:
         if len(self._points) > MAX_TRACK_POINTS:
             self._points = downsample(self._points, MAX_TRACK_POINTS)
 
+    def _remember_active(self, st, frame_time: float, odo: float | None) -> None:
+        """Use vehicle report time for the live ledger and never carry GPS forward."""
+        if frame_time < self._active.started_at:
+            return
+        if self._active_samples:
+            last = self._active_samples[-1]
+            if len(last) >= 4 and isinstance(last[3], (float, int)) and frame_time <= last[3]:
+                return
+        lat, lon = st.latitude_wgs, st.longitude_wgs
+        if (lat is None or lon is None or not (-90 <= lat <= 90 and -180 <= lon <= 180)
+                or (lat == 0 and lon == 0)):
+            lat = lon = None
+        self._active_samples.append([lat, lon, st.get("speed"), frame_time, st.soc, odo])
+        if len(self._active_samples) > MAX_TRACK_POINTS:
+            self._active_samples = downsample(self._active_samples, MAX_TRACK_POINTS)
+
+    def active_samples(self) -> list:
+        return list(self._active_samples) if self._active is not None else []
+
+    def can_finish_current(self, st) -> bool:
+        """Never complete the current drive with a different car's cached data."""
+        if self._active is None or st is None or getattr(st, "resp_code", None) != 0:
+            return False
+        vin = self.vin.strip().upper()
+        if not vin or str(getattr(st, "vin", "")).strip().upper() != vin:
+            return False
+        if str(getattr(st, "source_vin", "") or vin).strip().upper() != vin:
+            return False
+        stamp = st.get("signal_time")
+        return not self._last_frame_ts or (stamp is not None and stamp >= self._last_frame_ts)
+
+    def finish_current(self, trip_id: str, st, now: float) -> bool:
+        """Close exactly the indicated recording. A retry cannot close a new drive."""
+        current = self._active
+        if current is None or current.id != trip_id or not self.can_finish_current(st):
+            return False
+        self._manual_end_ts = st.get("signal_time") or 0.0
+        current.manually_ended = True
+        self._finish(st, now, frozen=False, odo=self._last_odo)
+        return True
+
+    async def async_persist_finished(self, trip_id: str) -> None:
+        """Flush the completed track before its index when a phone requested the end."""
+        trip = self.get(trip_id)
+        if not trip or not trip.manually_ended:
+            return
+        if trip.point_count:
+            month = self._trip_month(trip)
+            await self._shard_store(month).async_save(self._shard_dump(month))
+        await self._store.async_save(self._dump())
+
+    def pause_capture(self, now: float) -> None:
+        """Seal an interrupted drive at the last observed sample. Don't bridge an opt-out."""
+        if self._active is not None:
+            self._finish(None, now, frozen=True)
+        self._last_odo = self._last_soc = self._prev_frame_time = self._prev_pos = None
+        self._parked_since = self._last_frame_ts = self._manual_end_ts = None
+        self._last_fresh_wall = self._last_moving_ts = self._last_seen_wall = 0.0
+        self._save_soon()
+
     def _finish(self, st, now: float, frozen: bool, odo: float | None = None) -> None:
         trip, self._active = self._active, None
         self._parked_since = None
@@ -842,13 +926,14 @@ class TripRecorder:
         candidate, trip._end_range_candidate = trip._end_range_candidate, None
         if candidate is not None and candidate[0] == trip.ended_at:
             _, trip.end_range_km, trip.end_range_basis = candidate
-        trip.end_soc = st.soc if st.soc is not None else self._last_soc
+        trip.end_soc = st.soc if st is not None and st.soc is not None else self._last_soc
         trip.end_odo = odo if odo is not None else self._last_odo   # 毛刺帧被过滤时用最后可信值, 不碰原始信号
-        trip.end_lat = st.latitude_wgs
-        trip.end_lon = st.longitude_wgs
+        trip.end_lat = st.latitude_wgs if st is not None else None
+        trip.end_lon = st.longitude_wgs if st is not None else None
         trip.frozen = frozen
         trip.points = self._points
         self._points = []
+        self._active_samples = []
 
         odo_delta = None
         if trip.start_odo is not None and trip.end_odo is not None:
@@ -865,7 +950,7 @@ class TripRecorder:
         if (trip.distance_km and trip.distance_km >= MIN_EFFICIENCY_KM and trip.energy_kwh):
             trip.efficiency = trip.energy_kwh / trip.distance_km * 100.0
 
-        if trip.distance_km is not None and trip.distance_km < MIN_TRIP_KM:
+        if not trip.manually_ended and trip.distance_km is not None and trip.distance_km < MIN_TRIP_KM:
             self.discarded_trip_ids.add(trip.id)
             log.info("行程 %s 只有 %.2f km(< %.1f km), 丢弃(挪车)", trip.id,
                      trip.distance_km, MIN_TRIP_KM)

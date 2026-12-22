@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="referrer" content="no-referrer">
+  <meta http-equiv="x-dns-prefetch-control" content="off">
+  <title>LeapMore · 复制个人后端</title>
+  <style>
+    :root { color-scheme: light; font: 16px/1.6 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",system-ui,sans-serif;
+      --ink:#162c39; --dim:#4b6170; --sea:#006b60; --line:#d8e4e6; --pale:#e6f5ef }
+    * { box-sizing:border-box } [hidden] { display:none!important }
+    body,h1,h2,h3,p { margin:0 } body { color:var(--ink); background:#f3f7f8 }
+    body { padding:clamp(16px,4vw,48px) 16px }
+    main { margin:auto; max-width:924px }
+    header,aside,.row,.secret,.brand { display:flex; align-items:center }
+    header { justify-content:space-between; gap:10px; margin:0 2px 20px }
+    .brand { font-weight:750; font-size:21px; letter-spacing:-.03em; gap:9px }
+    svg { height:32px; width:32px; flex-shrink:0 }
+    .badge { font-size:13px; background:var(--pale); color:#075949; border-radius:24px; padding:5px 12px }
+    article,aside { background:white; border:1px solid var(--line); border-radius:20px; overflow:hidden }
+    .intro { padding:clamp(20px,4vw,36px); background:linear-gradient(115deg,#0f3547,#07584e); color:white }
+    h1 { font-size:clamp(25px,4vw,36px); letter-spacing:-.035em; line-height:1.35 }
+    .intro p { color:#d4ebe9; margin-top:9px; max-width:640px; font-size:15px }
+    .steps { display:grid; grid-template-columns:1.1fr 1fr }
+    section { padding:clamp(20px,3.75vw,34px); min-width:0 }
+    section + section { border-left:1px solid var(--line) }
+    h2 { font-size:18px; line-height:1.5; display:flex; gap:9px; align-items:center; margin-bottom:9px }
+    h2 span { display:inline-grid; place-content:center; color:var(--sea); background:var(--pale); border-radius:8px; width:27px; height:27px; font:700 15px system-ui }
+    p { color:var(--dim); font-size:14px } strong { color:var(--ink) }
+    .row { gap:8px; margin-top:18px; flex-wrap:wrap }
+    button,a { font:inherit; font-size:14px; font-weight:600; color:var(--sea); cursor:pointer }
+    a { text-underline-offset:3px }
+    button,.action { display:inline-flex; align-items:center; justify-content:center; padding:9px 14px;
+      min-height:44px; border:1px solid var(--line); border-radius:12px; background:white; text-decoration:none }
+    button:disabled { cursor:default; opacity:.7 }
+    button:hover:enabled { background:#eff9f6 }
+    .action { background:var(--sea); color:white; gap:12px; border-color:transparent; padding-inline:19px }
+    .action:hover { background:#07584e }
+    :focus-visible { outline:3px solid #1a92c9; outline-offset:3px }
+    label { font-weight:600; font-size:14px; display:block; margin:14px 0 5px }
+    .secret { gap:6px; flex-wrap:nowrap }
+    .secret button { padding-inline:10px; flex-shrink:0 }
+    input { min-width:0; flex:1; height:44px; background:#f3f7f8; border:1px solid var(--line); border-radius:10px;
+      padding:5px 9px; font:16px ui-monospace,monospace; color:var(--ink) }
+    .info { margin-top:12px } #result { color:var(--sea); margin-top:9px; font-size:14px }
+    section h2:not(:first-child) { border-top:1px solid var(--line); padding-top:21px; margin-top:22px }
+    code { font-size:13px; line-height:1.5; overflow-wrap:anywhere; font-family:ui-monospace,monospace }
+    aside { margin-top:15px; padding:17px 22px; font-size:14px; color:var(--dim); display:block }
+    summary { cursor:pointer; color:var(--ink); font-weight:600 }
+    details p { margin-top:9px }
+    footer { font-size:13px; margin-top:16px; color:var(--dim); text-align:center }
+    @media (max-width:710px) {
+      .steps { grid-template-columns:minmax(0,1fr) }
+      section + section { border-left:none; border-top:1px solid var(--line) }
+      .row > .action { flex:1 }
+      .brand { font-size:19px }
+      .badge { font-size:12px; padding-inline:8px }
+      svg { width:26px; height:26px }
+    }
+  </style>
+</head>
+<body>
+<main>
+  <header>
+    <div class="brand"><svg viewBox="0 0 36 36" aria-hidden="true"><rect width="36" height="36" rx="10" fill="#006b60"/><path d="M9 8v19h17M15 21l6-8 5 6 4-7" stroke="#fff" stroke-width="2.6" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>LeapMore</div>
+    <span class="badge">部署模板 · 未接入车辆</span>
+  </header>
+  <article>
+    <div class="intro">
+      <h1>把个人后端复制到你的魔搭账号</h1>
+      <p>无需上传文件。部署完成后，用自己的非公开空间记录行程和充电。这里仅提供部署指引，不接收车辆账号或配对请求。</p>
+    </div>
+    <div class="steps">
+      <section>
+        <h2><span>1</span>在本机生成两份密文</h2>
+        <p>首次部署请分别备份到密码管理器。密文只在本页生成，刷新后无法找回。升级已有空间时请沿用原值。</p>
+        <div class="row">
+          <button id="generate" type="button">生成两份密文</button>
+          <button id="clear" type="button" hidden>清空本页</button>
+        </div>
+        <div id="confirm" hidden>
+          <p class="info">已备份两份密文？清空后无法找回。</p>
+          <div class="row"><button id="cancel" type="button">取消</button><button id="erase" type="button">确认清空</button></div>
+        </div>
+        <div id="values" hidden>
+          <label for="data">数据密钥 · <code>LEAPMORE_DATA_KEY</code></label>
+          <div class="secret"><input id="data" type="password" readonly autocomplete="off" spellcheck="false">
+            <button data-show="data" aria-label="显示数据密钥">显示</button><button data-copy="data" aria-label="复制数据密钥">复制</button></div>
+          <label for="admin">管理员密文 · <code>LEAPMORE_ADMIN_TOKEN</code></label>
+          <div class="secret"><input id="admin" type="password" readonly autocomplete="off" spellcheck="false">
+            <button data-show="admin" aria-label="显示管理员密文">显示</button><button data-copy="admin" aria-label="复制管理员密文">复制</button></div>
+        </div>
+        <p id="result" role="status"></p>
+        <p class="info">数据密钥用于读取加密档案。管理员密文用于进入你自己的管理台。两者均不要填到手机 App。</p>
+        <noscript>请用支持 JavaScript 的浏览器打开此页面以生成密文。</noscript>
+      </section>
+      <section>
+        <h2><span>2</span>复制为非公开空间</h2>
+        <p>登录魔搭，取一个英文名，选择<strong>非公开、Docker、免费 CPU</strong>。把生成的两份密文粘贴到同名的密文变量，核对费用后点「复制创空间」。</p>
+        <div class="row"><a class="action" href="https://modelscope.cn/studios/fork?target=Sumitt/leapmore-backend" target="_blank" rel="noopener noreferrer">复制到我的魔搭 <span aria-hidden="true">↗</span></a></div>
+        <p class="info">也可点空间顶部的「复制」。如果你已经复制过，在自己的「空间管理 → 部署设置」补齐两项密文后重新部署即可。</p>
+        <h2><span>3</span>打开自己的管理台</h2>
+        <p>等待「运行中」，进入自己空间的「内容」，用管理员密文解锁。先用模拟车试配对，确认正常再启用真实车辆。</p>
+      </section>
+    </div>
+  </article>
+  <aside>
+    <details>
+      <summary>如何连接 LeapMore，或换成自己的车？</summary>
+      <p>在自己的管理台点「配对新手机」，选车并复制配对链接。手机选「连接个人后端 → 魔搭」，粘贴链接。另在手机上填入自己的<a href="https://modelscope.cn/my/settings/token" target="_blank" rel="noopener noreferrer">魔搭只读令牌</a>，请勿分享。车辆可用权限由配对授权决定。</p>
+      <p>确认空间非公开且已获车主授权，再将运行变量 <code>LEAPMORE_SIMULATE</code> 设为 <code>0</code> 并重启。在自己的管理台登录零跑子账号，逐车开启记录并重新配对。主账号保留在官方 App。</p>
+      <p>免费资源可能休眠，期间会漏记。定期下载加密备份，并将数据密钥分开保管。</p>
+    </details>
+  </aside>
+  <footer>LeapMore · 第三方车主工具，与零跑官方无隶属关系</footer>
+</main>
+<script>
+  'use strict';
+  const byId = id => document.getElementById(id);
+  const names = { data: '数据密钥', admin: '管理员密文' };
+  const notice = text => { byId('result').textContent = text; };
+  function secret() {
+    const bytes = crypto.getRandomValues(new Uint8Array(32));
+    try { return btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''); }
+    finally { bytes.fill(0); }
+  }
+  function show(key, visible) {
+    const field = byId(key);
+    const toggle = document.querySelector('[data-show="' + key + '"]');
+    field.type = visible ? 'text' : 'password';
+    toggle.textContent = visible ? '遮住' : '显示';
+    toggle.setAttribute('aria-label', toggle.textContent + names[key]);
+    if (visible) { field.focus(); field.select(); field.setSelectionRange(0, field.value.length); }
+  }
+  function mask() { for (const key of Object.keys(names)) show(key, false); }
+  function reset() {
+    mask();
+    for (const key of Object.keys(names)) byId(key).value = '';
+    byId('values').hidden = byId('clear').hidden = byId('confirm').hidden = true;
+    byId('generate').disabled = false;
+    notice('');
+  }
+  byId('generate').onclick = () => {
+    if (byId('generate').disabled) return;
+    try {
+      const data = secret(), admin = secret();
+      if (data === admin) throw Error();
+      byId('data').value = data;
+      byId('admin').value = admin;
+      byId('values').hidden = byId('clear').hidden = false;
+      byId('generate').disabled = true;
+      notice('请备份两份密文，再复制到自己的非公开空间。');
+    } catch {
+      reset();
+      notice('无法生成，请使用支持安全随机数的浏览器。');
+    }
+  };
+  for (const button of document.querySelectorAll('[data-show]')) {
+    button.onclick = () => show(button.dataset.show, byId(button.dataset.show).type === 'password');
+  }
+  for (const button of document.querySelectorAll('[data-copy]')) {
+    button.onclick = async () => {
+      const key = button.dataset.copy;
+      try {
+        await navigator.clipboard.writeText(byId(key).value);
+        mask();
+        notice(names[key] + '已复制。');
+      } catch {
+        notice('浏览器限制了复制，请点' + names[key] + '旁的「显示」后手动复制。');
+      }
+    };
+  }
+  byId('clear').onclick = () => { byId('confirm').hidden = false; byId('cancel').focus(); };
+  byId('cancel').onclick = () => { byId('confirm').hidden = true; byId('clear').focus(); };
+  byId('erase').onclick = reset;
+  document.addEventListener('visibilitychange', () => { if (document.hidden) mask(); });
+  window.addEventListener('pagehide', reset);
+</script>
+</body>
+</html>

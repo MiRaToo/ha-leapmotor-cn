@@ -47,6 +47,28 @@ MODEL_ZIP = _zip({"C10_2026/C10_2026_full_car.fbx": "fbx",
                   "C10_2026/C10_2026_CarPaintConfig.csv": CSV})
 
 
+@pytest.mark.parametrize("wrapped", [True, False])
+def test_zip_size_limit_also_applies_after_gzip(monkeypatch, wrapped):
+    original = _zip({"file": "x" * 1024})
+    package = gzip.compress(original) if wrapped else original
+    monkeypatch.setattr(car3d, "MAX_ZIP_BYTES", len(original) - 1)
+    with pytest.raises(car3d.AssetError, match="大小上限"):
+        car3d.zip_bytes(package, "test")
+    monkeypatch.setattr(car3d, "MAX_ZIP_BYTES", len(original))
+    assert car3d.zip_bytes(package, "test") == original
+
+
+def test_extract_budget_covers_all_files_before_any_disk_writes(monkeypatch, tmp_path):
+    package = _zip({"first": "1234", "nested/second": "5678"})
+    monkeypatch.setattr(car3d, "MAX_EXTRACTED_BYTES", 7)
+    with pytest.raises(car3d.AssetError, match="大小上限"):
+        car3d.safe_extract(package, tmp_path)
+    assert not list(tmp_path.iterdir())
+    monkeypatch.setattr(car3d, "MAX_EXTRACTED_BYTES", 8)
+    assert car3d.safe_extract(package, tmp_path) == 2
+    assert (tmp_path / "nested/second").read_bytes() == b"5678"
+
+
 class FakeClient:
     """假客户端: 记录调用次数, 按 key 返回预置的素材包。"""
 

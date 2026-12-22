@@ -116,6 +116,20 @@ def test_t03_named_zero_is_live_and_numbered_ev_range_retains_its_basis():
     assert numbered.range_with_basis() == (123, "WLTC:ev")
 
 
+def test_named_t03_precise_charge_and_cabin_signals_have_phone_semantics():
+    payload = {"code": 0, "data": {"signalMap": {
+        "socPrecise": "40.6", "soc": 40, "acInputSlowCharge": True, "dcInputFastCharge": False,
+        "steeringWheelHeating": True, "leftMirrorHeating": "true", "rightMirrorHeating": False,
+        "driverDoorLockStatus": " false ", "batteryVoltage": 330, "batteryCurrent": -15,
+    }}}
+    state = api.parse_t03_car_state(payload, VIN)
+    assert state.soc == 40.6 and state.native_raw["socPrecise"] == "40.6"
+    assert state.raw["47"] == 1 and state.raw["1197"] == 0
+    assert state.native_raw["acInputSlowCharge"] is True
+    assert state.raw["1816"] == state.raw["49"] == 1
+    assert state.raw["50"] == state.raw["1298"] == 0
+
+
 def test_t03_numbered_frames_and_numeric_strings_remain_usable():
     state = api.parse_t03_car_state({"code": "0", "data": {"vin": VIN,
         "collectTime": 1_800_000_000_000, "signalMap": {"1204": "62", "1298": True,
@@ -259,10 +273,12 @@ def coordinator_runtime(cli):
     tree = ast.parse(source.read_text(encoding="utf-8"))
     original = next(node for node in tree.body if isinstance(node, ast.ClassDef)
                     and node.name == "LeapmotorCoordinator")
-    method = next(node for node in original.body if getattr(node, "name", "") == "_refresh_car_data")
-    cls = ast.ClassDef(name="Runtime", bases=[], keywords=[], decorator_list=[], body=[method])
+    methods = [node for node in original.body if getattr(node, "name", "")
+               in ("_refresh_car_data", "_execute_command")]
+    cls = ast.ClassDef(name="Runtime", bases=[], keywords=[], decorator_list=[], body=methods)
     module = ast.fix_missing_locations(ast.Module(body=[cls], type_ignores=[]))
     namespace = {"time": api.time, "functools": functools, "log": logging.getLogger(__name__),
+                 "ConfigEntryAuthFailed": PermissionError, "UpdateFailed": RuntimeError,
                  "is_rate_limited": api.is_rate_limited, "is_signature_error": api.is_signature_error,
                  "TRIPS_USAGE_REFRESH_SECONDS": 300,
                  "__package__": "_t03_coordinator_test"}
@@ -302,6 +318,41 @@ def test_coordinator_completes_original_signature_recovery_before_t03_probe():
     assert coord.events == ["renew", "persist"]
     assert [call[0] for call in cli.calls] == ["POST", "POST", "route", "POST"]
     assert coord.state.soc == 62 and coord.car_state_problem == ""
+
+
+@pytest.mark.parametrize("error", [PermissionError, RuntimeError])
+def test_renewal_rejection_prevents_repeat_queries_and_commands(error):
+    cli = client(answer=lambda *_: {"code": 302010205})
+    coord = coordinator_runtime(cli)
+
+    def failed(**kwargs):
+        raise error("renewal rejected")
+
+    coord._renew_if_needed = failed
+    with pytest.raises(error, match="renewal rejected"):
+        run_immediate(coord._refresh_car_data())
+    assert len(cli.calls) == 1 and coord.events == []
+    cli.fake_method = lambda: coord.events.append("attempt") or {"code": 302010205}
+    coord._remember = lambda resp, name: coord.events.append((name, resp["code"]))
+    with pytest.raises(error, match="renewal rejected"):
+        run_immediate(coord._execute_command("fake_method"))
+    assert coord.events == ["attempt", ("fake_method", 302010205)]
+
+
+def test_successful_renewal_retries_only_on_replacement_client():
+    cli = client()
+    coord = coordinator_runtime(cli)
+    cli.fake_method = lambda: coord.events.append("old") or {"code": 302010205}
+
+    def replace(**kwargs):
+        coord.client = SimpleNamespace(fake_method=lambda: coord.events.append("new") or {"code": 0})
+        return True
+
+    coord._renew_if_needed = replace
+    coord._remember = lambda *_: None
+    coord._raise_unless_accepted = lambda *_: None
+    assert run_immediate(coord._execute_command("fake_method")) == {"code": 0}
+    assert coord.events == ["old", "persist", "new"]
 
 
 @pytest.mark.parametrize("model", ["C10", "B10", "B05", "C16"])
