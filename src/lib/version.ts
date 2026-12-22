@@ -5,7 +5,7 @@
 // 注意: __init__.py 的 CARD_VERSION 等仍用于 `?v=` 缓存刷新, 两边需一致(S3 会加校验测试)。
 export const CARD_VERSIONS = {
   map: "1.6.21",
-  trips: "1.6.28",
+  trips: "1.6.29",
   control: "1.9.79",
   energy: "1.4.18",
   lastweek: "1.1.22",

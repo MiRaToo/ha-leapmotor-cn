@@ -1,6 +1,7 @@
 """Raw parser, live grouping and fail-open collection contracts without HA/network."""
 import ast
 import logging
+import time
 from datetime import timedelta
 from pathlib import Path
 from types import MethodType, SimpleNamespace
@@ -20,8 +21,8 @@ def bind_group_helpers(coordinator):
     tree = ast.parse(path.read_text(encoding="utf-8"))
     cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "LeapmotorCoordinator")
     nodes = [n for n in cls.body if getattr(n, "name", "") in
-             ("_sync_group_marker", "_sync_associate_live_record")]
-    namespace = {"log": logging.getLogger(__name__)}
+             ("_sync_group_marker", "_sync_associate_live_record", "_async_expire_trip", "async_end_trip")]
+    namespace = {"log": logging.getLogger(__name__), "time": time}
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), "exec"), namespace)
     for node in nodes:
         setattr(coordinator, node.name, MethodType(namespace[node.name], coordinator))
@@ -39,6 +40,7 @@ def collector(tmp_path):
     coordinator.sync_vehicle_id = vehicle
     coordinator._auth_revision = 0
     coordinator.update_interval = timedelta(seconds=6)
+    coordinator.async_update_listeners = lambda: None
     bind_group_helpers(coordinator)
     yield coordinator, archive, vehicle
     archive.run("close")
@@ -201,7 +203,7 @@ def test_coordinator_records_range_only_from_received_frame_using_vehicle_power_
     coordinator.state = moving
     coordinator.client.get_car_state = lambda *_: api.CarState(resp_code=123456)
     run(coordinator._refresh_car_data())
-    assert coordinator.trips.active.start_range_km is None
+    assert coordinator.trips.active is None
 
     coordinator.trips = TripRecorder(None, coordinator.vin, store=FakeStore())
     coordinator.client.get_car_state = lambda *_: moving
@@ -210,6 +212,58 @@ def test_coordinator_records_range_only_from_received_frame_using_vehicle_power_
     assert (active.start_range_km, active.start_range_basis) == (286.5, "WLTC:total")
     point, = archive.run("observations", vehicle)["points"]
     assert "2188" not in point["signals_raw"] and "3261" not in point["signals_raw"]
+
+
+def test_manual_trip_end_finalizes_archive_without_polling_or_reassigning_observations(collector):
+    coordinator, archive, vehicle = collector
+    coordinator.reev = False
+    coordinator._trips_usage_at = 0
+    coordinator.trips = TripRecorder(None, coordinator.vin, store=FakeStore())
+    moving = api.parse_car_state({"code": 0, "data": {"vin": coordinator.vin, "signalMap": {
+        "sts": 1_790_000_000_000, "1010": 1, "1318": 1000}}})
+    coordinator.client.get_car_state = lambda *_: moving
+    run(coordinator._refresh_car_data())
+    active = coordinator.trips.active
+    assert active is not None
+
+    def unexpected_poll(*_):
+        pytest.fail("Ending a trip must not poll the vehicle")
+
+    coordinator.client.get_car_state = unexpected_poll
+    assert not run(coordinator.async_end_trip("another-trip"))
+    moving.source_vin = "OTHER"
+    assert not run(coordinator.async_end_trip(active.id))
+    moving.source_vin = coordinator.vin
+    # A subsequent, unrelated archive event must not become the final trip sample.
+    coordinator._sync_last_observation_id = archive.run(
+        "ingest", vehicle, "signal_map", {"1204": 80}, {"sts": 123}, 123)
+    assert run(coordinator.async_end_trip(active.id))
+    assert coordinator.trips.active is None
+    groups = [item["data"] for item in archive.run("bootstrap", vehicle)["items"] if item["entity_type"] == "record"]
+    assert len(groups) == 1
+    assert groups[0]["record_id"] == active.id and groups[0]["phase"] == "completed"
+    assert groups[0]["observation_count"] == 1
+
+
+def test_out_of_order_motion_is_archived_without_reassigning_trip_membership(collector):
+    coordinator, archive, vehicle = collector
+    coordinator.reev = False
+    coordinator._trips_usage_at = 0
+    coordinator.trips = TripRecorder(None, coordinator.vin, store=FakeStore())
+    for dt in (0, 60, 30):
+        moving = api.parse_car_state({"code": 0, "data": {"vin": coordinator.vin, "signalMap": {
+            "sts": 1_790_000_000_000 + dt * 1000, "1010": 1, "1318": 1000 + dt / 30}}})
+        coordinator.client.get_car_state = lambda *_: moving
+        run(coordinator._refresh_car_data())
+    assert len(archive.run("observations", vehicle)["points"]) == 3
+    trip = coordinator.trips.active
+    assert len(archive.run("observations", vehicle, None, 100, trip.id, "trip")["points"]) == 2
+    assert not run(coordinator.async_end_trip(trip.id))
+    run(coordinator._async_expire_trip(coordinator.trips._last_trip_signal_wall + 600))
+    archived, = archive.run("records_page", vehicle)["records"]
+    assert archived["phase"] == "partial"
+    assert archived["boundary_hint"]["ended_at_ms"] == 1_790_000_060_000
+    assert archived["observation_count"] == 2
 
 
 def test_account_vehicle_lookup_ignores_archive_and_runtime_markers():

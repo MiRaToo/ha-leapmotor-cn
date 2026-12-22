@@ -76,6 +76,7 @@ def async_register(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, ws_track)
     websocket_api.async_register_command(hass, ws_tracks)
     websocket_api.async_register_command(hass, ws_delete)
+    websocket_api.async_register_command(hass, ws_end_trip)
     websocket_api.async_register_command(hass, ws_energy_daily)
     websocket_api.async_register_command(hass, ws_energy_lastweek)
     websocket_api.async_register_command(hass, ws_car3d_info)
@@ -620,6 +621,8 @@ async def ws_list(hass: HomeAssistant, connection, msg: dict) -> None:
         "store": await rec.async_store_usage(),  # 轨迹/摘要占用(带缓存): 卡片底部小字用
         "stats": rec.stats(),
         "active": rec.active.summary() if rec.active is not None else None,
+        "can_end_trip": bool(getattr(getattr(connection, "user", None), "is_admin", False)
+                             and rec.vin == coord.vin and rec.can_finish_current(coord.state)),
         "gaps": list(rec.gaps[-20:]),
     })
 
@@ -712,6 +715,22 @@ async def ws_delete(hass: HomeAssistant, connection, msg: dict) -> None:
     connection.send_result(msg["id"], {"deleted": deleted,
                                          "vin": rec.vin,
                                          "entry_id": coord.entry.entry_id})
+
+
+@websocket_api.websocket_command({
+    vol.Required("type"): "leapmotor/trips/end",
+    vol.Required("trip_id"): str,
+    **VEHICLE_SELECTOR_SCHEMA,
+})
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_end_trip(hass: HomeAssistant, connection, msg: dict) -> None:
+    coord = _coordinator(hass, msg)
+    if coord is None:
+        _send_vehicle_error(hass, connection, msg)
+        return
+    ended = await coord.async_end_trip(msg["trip_id"])
+    connection.send_result(msg["id"], {"ended": ended, "vin": coord.vin, "entry_id": coord.entry.entry_id})
 
 
 @websocket_api.websocket_command({

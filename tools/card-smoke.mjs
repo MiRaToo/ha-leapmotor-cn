@@ -433,6 +433,26 @@ for (const name of CARDS) {
 
   // trips 专项: 时间窗口行 + 详情页的图例/图标钮
   if (name === "trips") {
+    const activeCard = window.document.createElement("leapmotor-trips");
+    window.document.body.appendChild(activeCard);
+    activeCard.setConfig({ type: "custom:leapmotor-trips" });
+    let endRequest;
+    activeCard.hass = { ...fakeHass(), callWS: async request => {
+      if (request.type === "leapmotor/trips/end") { endRequest = request; return { ended: true }; }
+      if (request.type === "leapmotor/trips/list") return { trips: [], can_end_trip: true,
+        active: endRequest ? null : { id: "live-trip", started_at: Date.now() / 1000 - 60 } };
+      return [];
+    } };
+    await new Promise(resolve => setTimeout(resolve, 60));
+    const endButton = activeCard.shadowRoot.querySelector(".active .end-trip");
+    if (!endButton || endButton.hidden || endButton.disabled) fail("trips: 活动行程缺少结束本段按钮");
+    else {
+      endButton.click();
+      await new Promise(resolve => setTimeout(resolve, 60));
+      if (endRequest?.trip_id !== "live-trip" || activeCard.shadowRoot.querySelector(".active.on")) fail("trips: 结束本段没有结算指定行程");
+      else ok("trips: 结束本段使用当前行程 ID 并刷新状态");
+    }
+    activeCard.remove();
     const route=window.document.createElement("leapmotor-trips");window.document.body.appendChild(route);
     const ts=Math.floor(Date.now()/1000)-3600;
     const trip={id:"scrub",started_at:ts,ended_at:ts+60,point_count:3,distance_km:.3,duration_min:1,energy_kwh:.04,efficiency:13.3,start_lat:31.23,start_lon:121.47,end_lat:31.231,end_lon:121.471};

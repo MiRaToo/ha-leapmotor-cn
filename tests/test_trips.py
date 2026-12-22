@@ -20,7 +20,7 @@ sys.path.insert(0, str(ROOT / "poller"))
 
 import api_client  # noqa: E402
 from trips import (  # noqa: E402
-    Trip, TripRecorder, downsample, haversine_km, month_key_of, pick_distance_km,
+    FROZEN_LIMIT_SECONDS, Trip, TripRecorder, downsample, haversine_km, month_key_of, pick_distance_km,
     reconstruction_duration_min, track_length_km,
 )
 
@@ -255,7 +255,7 @@ def test_range_at_parking_confirmation_uses_last_moving_frame(last_range, end_ra
     assert (trip.end_range_km, trip.end_range_basis) == end_range
 
 
-def test_out_of_order_frame_can_rewind_ended_at_but_cannot_replace_range_candidate():
+def test_out_of_order_frame_cannot_rewind_ended_at_or_replace_range_candidate():
     rec = recorder()
     rec.process(frame(T0, range_signals={"2188": 240}), now=T0)
     rec.process(frame(T0 + 60, odo=1004, range_signals={"2188": 220}), now=T0 + 60)
@@ -264,11 +264,11 @@ def test_out_of_order_frame_can_rewind_ended_at_but_cannot_replace_range_candida
                       range_signals={"2188": 510}), now=T0 + 80)
 
     trip, = rec.trips
-    assert (trip.started_at, trip.ended_at, trip.frozen) == (T0, T0 + 30, False)
-    assert (trip.end_range_km, trip.end_range_basis) == (None, None)
+    assert (trip.started_at, trip.ended_at, trip.frozen) == (T0, T0 + 60, False)
+    assert (trip.end_range_km, trip.end_range_basis) == (220, "live")
 
 
-def test_frozen_end_keeps_original_range_and_repeated_frame_leaves_next_start_empty():
+def test_frozen_end_keeps_original_range_and_repeated_frame_cannot_restart():
     rec = recorder()
     rec.process(frame(T0, range_signals={"2188": 125.5}), now=T0)
     rec.process(frame(T0 + 60, odo=1002, range_signals={"2188": 110.75}), now=T0 + 60)
@@ -279,17 +279,81 @@ def test_frozen_end_keeps_original_range_and_repeated_frame_leaves_next_start_em
     assert (trip.end_range_km, trip.end_range_basis) == (110.75, "live")
 
     rec.process(duplicate, now=T0 + 1867)
-    assert rec.active.started_at == T0 + 60
-    assert (rec.active.start_range_km, rec.active.start_range_basis) == (None, None)
+    assert rec.active is None
 
 
-@pytest.mark.parametrize(("frame_received", "sts"), [(False, None), (True, 0)])
-def test_cached_or_untimed_frame_can_start_trip_without_range(frame_received, sts):
+def test_only_received_untimed_frame_can_start_trip_without_range():
     rec = recorder()
-    rec.process(frame(T0, sts=sts, range_signals={"2188": 125.5}), now=T0,
-                frame_received=frame_received)
+    untimed = frame(T0, sts=0, range_signals={"2188": 125.5})
+    rec.process(untimed, now=T0, frame_received=False)
+    assert rec.active is None
+    rec.process(untimed, now=T0)
     assert rec.active.started_at == T0
     assert (rec.active.start_range_km, rec.active.start_range_basis) == (None, None)
+
+
+def test_lost_signal_closes_at_ten_minutes_even_with_missing_motion_and_no_new_frame():
+    rec = recorder()
+    rec.process(frame(T0, odo=1000), now=T0)
+    rec.process(frame(T0 + 30, odo=1002), now=T0 + 30)
+    unknown = api_client.parse_car_state({"code": 0, "data": {"signalMap": {
+        "sts": int((T0 + 120) * 1000), "1318": 1002,
+    }}})
+    rec.process(unknown, now=T0 + 120)
+    resumed = recorder()
+    resumed._store.data = json.loads(json.dumps(rec._dump()))
+    asyncio.run(resumed.async_load())
+    rec = resumed
+    assert FROZEN_LIMIT_SECONDS == 600
+    assert not rec.expire(T0 + 629)
+    assert rec.expire(T0 + 630)
+    trip, = rec.trips
+    assert trip.ended_at == T0 + 30 and trip.frozen
+    assert not rec.expire(T0 + 631)
+
+
+def test_frozen_trip_does_not_reopen_after_restart_or_backdated_frame():
+    rec = recorder()
+    rec.process(frame(T0), now=T0)
+    rec.process(frame(T0 + 6, odo=1001), now=T0 + 6)
+    assert rec.expire(T0 + 606)
+    resumed = recorder()
+    resumed._store.data = json.loads(json.dumps(rec._dump()))
+    asyncio.run(resumed.async_load())
+    for seconds in (0, 6):
+        assert not resumed.process(frame(T0 + seconds, odo=1010), now=T0 + 620)
+    assert not resumed.process(frame(T0 + 7, odo=1010), now=T0 + 621, frame_received=False)
+    assert resumed.active is None and resumed._last_odo == 1001
+    assert resumed.process(frame(T0 + 8, odo=1001), now=T0 + 622)
+    assert resumed.active.started_at == T0 + 8
+    assert len(resumed.trips) == 1
+
+
+def test_duplicate_plug_confirmations_close_but_do_not_count_as_a_new_sample():
+    rec = recorder()
+    rec.process(frame(T0), now=T0)
+    rec.process(frame(T0 + 60, odo=1002), now=T0 + 60)
+    assert not rec.process(frame(T0 + 60, odo=1002, gear=0, speed=0, plug=2), now=T0 + 70)
+    assert rec.active is None
+    assert rec.trips[0].ended_at == T0 + 60
+
+
+def test_manual_end_preserves_short_trip_and_next_fresh_drive_still_records():
+    rec = recorder()
+    rec.process(frame(T0, odo=1000), now=T0)
+    last = frame(T0 + 30, odo=1000)
+    rec.process(last, now=T0 + 30)
+    active = rec.active
+    assert not rec.finish_current("other-trip", last, T0 + 40)
+    assert rec.finish_current(active.id, last, T0 + 40)
+    assert not rec.finish_current(active.id, last, T0 + 40)
+    completed, = rec.trips
+    assert completed.manually_ended and not completed.frozen
+    assert completed.ended_at == T0 + 30 and completed.distance_km == 0
+    rec.process(last, now=T0 + 60)
+    assert rec.active is None
+    rec.process(frame(T0 + 90, odo=1000), now=T0 + 90)
+    assert rec.active.id != active.id
 
 
 def test_reconstruct_when_odometer_jumps_while_parked():

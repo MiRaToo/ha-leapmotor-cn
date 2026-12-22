@@ -311,6 +311,8 @@ class LeapmotorTripsCard extends LitElement {
   _months: MonthInfo[] = []; // [{month, count, km}] 有数据的月份(新→旧) —— 时间范围跳转用
   _store: StoreInfo | null = null; // {tracks_mb, index_mb, limit_mb, months} 轨迹存储占用(卡片底部小字)
   _active: any = null;
+  private _canEndTrip = false;
+  private _endingTrip = false;
   // ── 时间窗口(默认"最近 30 天"滚动窗口; 与自然月解耦, 月初也能看到上月的行程)──
   _winMode: "days" | "month" = "days"; // days = 滚动窗口 | month = 指定月份
   _winDays = 30; // 窗口长度(7 / 30 / 90)
@@ -365,6 +367,7 @@ class LeapmotorTripsCard extends LitElement {
   _collapseBtn!: HTMLButtonElement;
   _activeEl!: HTMLElement;
   _activeText!: HTMLElement;
+  private _endTripButton!: HTMLButtonElement;
   _listView!: HTMLElement;
   _detailView!: HTMLElement;
   _listEl!: HTMLElement;
@@ -516,6 +519,8 @@ class LeapmotorTripsCard extends LitElement {
     this._months = [];
     this._store = null;
     this._active = null;
+    this._canEndTrip = false;
+    this._endingTrip = false;
     this._trackCache = {};
     this._thumbCache = {};
     this._thumbPrep = {};
@@ -579,6 +584,7 @@ class LeapmotorTripsCard extends LitElement {
       this._months = (res && res.months) || [];
       this._store = (res && res.store) || null;
       this._active = (res && res.active) || null;
+      this._canEndTrip = res?.can_end_trip === true;
       // 服务端若把窗口锚定了(整月模式), 记下来, 翻页/叠加都用同一个锚点
       if (this._winMode === "month") this._winEnd = null;
       this._trackCache = {};
@@ -1060,6 +1066,35 @@ class LeapmotorTripsCard extends LitElement {
     this._activeEl.classList.add("on");
     this._activeText.textContent =
       `记录中: 起于 ${fmtTime(this._active.started_at)}(已 ${fmtDuration(mins)})`;
+    this._endTripButton.hidden = !this._canEndTrip;
+    this._endTripButton.disabled = this._loading || this._endingTrip;
+  }
+
+  private async _endActiveTrip() {
+    const tripId = this._active?.id;
+    if (!this._canEndTrip || !this._hass?.callWS || typeof tripId !== "string" || this._endingTrip || this._loading) return;
+    const vehicleGeneration = this._vehicleGeneration;
+    this._endingTrip = true;
+    this._renderActive();
+    try {
+      const result = await this._hass.callWS<{ ended: boolean }>({
+        type: "leapmotor/trips/end", trip_id: tripId, ...this._vehicleSelector(),
+      });
+      if (vehicleGeneration === this._vehicleGeneration) {
+        if (result.ended && this._active?.id === tripId) this._active = null;
+        await this._load();
+      }
+    } catch (err) {
+      if (vehicleGeneration === this._vehicleGeneration) {
+        this._err = "无法结束本段行程: " + this._errText(err);
+        this._render();
+      }
+    } finally {
+      if (vehicleGeneration === this._vehicleGeneration) {
+        this._endingTrip = false;
+        this._renderActive();
+      }
+    }
   }
 
   /** 底图按钮(与地图卡同一套): 一律用图标表示当前底图, 点一下按 自动→路网→卫星→深色 循环。 */
@@ -2432,7 +2467,8 @@ class LeapmotorTripsCard extends LitElement {
           <button class="collapseAll" title="全部收起 / 展开"><ha-icon icon="mdi:unfold-less-horizontal"></ha-icon></button>
           <button class="refresh" title="刷新行程列表">${ipIcon("redo", 16)}</button>
         </div>
-        <div class="active"><span class="dot"></span><span class="atext"></span></div>
+        <div class="active"><span class="dot"></span><span class="atext"></span>
+          <button type="button" class="end-trip" aria-label="结束本段行程，保持后台记录" title="结束本段行程，保持后台记录" hidden>结束本段</button></div>
 
         <div class="view listview">
           <div class="winbar">
@@ -2518,6 +2554,8 @@ class LeapmotorTripsCard extends LitElement {
     this._collapseBtn = this.shadowRoot!.querySelector(".head .collapseAll")!;
     this._activeEl = this.shadowRoot!.querySelector(".active")!;
     this._activeText = this.shadowRoot!.querySelector(".active .atext")!;
+    this._endTripButton = this.shadowRoot!.querySelector(".end-trip")!;
+    this._endTripButton.addEventListener("click", () => void this._endActiveTrip());
     this._listView = this.shadowRoot!.querySelector(".listview")!;
     this._detailView = this.shadowRoot!.querySelector(".detailview")!;
     this._listEl = this.shadowRoot!.querySelector(".list")!;
@@ -2856,6 +2894,9 @@ class LeapmotorTripsCard extends LitElement {
           border: 1px solid rgba(var(--rgb-primary-color, 3, 169, 244), .35);
         }
         .active.on { display: flex; }
+        .active .end-trip { margin-inline-start: auto; padding: 2px 4px; border: 0; background: none;
+          color: var(--primary-text-color); font: inherit; text-decoration: underline; white-space: nowrap; cursor: pointer; }
+        .active .end-trip:disabled { opacity: .5; }
         .active .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--primary-color, #03a9f4); animation: lpulse 1.4s infinite; }
         @keyframes lpulse { 0%, 100% { opacity: 1; } 50% { opacity: .25; } }
 

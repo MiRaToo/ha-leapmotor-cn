@@ -780,10 +780,11 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # ── 行程记录: 把这一帧喂给记录器(状态机/记账/轨迹都在里面)──
         if self.trips is not None and self.state is not None:
             try:
+                await self._async_expire_trip(now)
                 before = self._sync_group_marker("trip")
-                self.trips.process(self.state, now=now, reev=self.reev,
-                                   frame_received=state is not None and bool(state.raw))
-                await self._sync_associate_live_record("trip", now, before)
+                accepted = self.trips.process(self.state, now=now, reev=self.reev,
+                                              frame_received=state is not None and bool(state.raw))
+                await self._sync_associate_live_record("trip", now, before, include_observation=accepted)
             except Exception as err:  # noqa: BLE001
                 log.warning("行程记录处理异常: %s", err)
             # 存储占用统计: 给"行程统计"传感器的属性用(内部 60 秒缓存, 这里 5 分钟刷一次即可)
@@ -802,6 +803,33 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 await self._sync_associate_live_record("charge", now, before)
         self._adapt_poll_interval()
 
+    async def async_watch_trip_timeout(self) -> None:
+        while True:
+            try:
+                await self._async_expire_trip(time.time())
+            except Exception as err:  # noqa: BLE001
+                log.warning("行程失联收尾失败: %s", type(err).__name__)
+            await asyncio.sleep(15)
+
+    async def _async_expire_trip(self, now: float) -> None:
+        if self.trips is None or self.trips.active is None:
+            return
+        before = self._sync_group_marker("trip")
+        if self.trips.expire(now):
+            await self._sync_associate_live_record("trip", now, before, include_observation=False)
+            self.async_update_listeners()
+
+    async def async_end_trip(self, trip_id: str) -> bool:
+        now = time.time()
+        before = self._sync_group_marker("trip")
+        if (self.trips is None or self.trips.vin != self.vin
+                or not self.trips.finish_current(trip_id, self.state, now)):
+            return False
+        await self.trips.async_persist_finished(trip_id)
+        await self._sync_associate_live_record("trip", now, before, include_observation=False)
+        self.async_update_listeners()
+        return True
+
     def _sync_group_marker(self, kind: str) -> tuple[str | None, str | None]:
         recorder = getattr(self, "trips" if kind == "trip" else "charges", None)
         if recorder is None:
@@ -811,12 +839,12 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         identity = (lambda item: item.id) if kind == "trip" else (lambda item: item.get("id"))
         return identity(active) if active else None, identity(completed[-1]) if completed else None
 
-    async def _sync_associate_live_record(self, kind: str, now: float, before=None) -> None:
+    async def _sync_associate_live_record(self, kind: str, now: float, before=None, *, include_observation: bool = True) -> None:
         """Publish actual recorder transitions; never guess membership by a time window."""
         archive = getattr(self, "sync_archive", None)
         if archive is None or not archive.ready:
             return
-        oid = getattr(self, "_sync_last_observation_id", "") or None
+        oid = (getattr(self, "_sync_last_observation_id", "") or None) if include_observation else None
         recorder = getattr(self, "trips" if kind == "trip" else "charges", None)
         if recorder is None:
             return
