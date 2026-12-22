@@ -821,11 +821,11 @@ class TripRecorder:
         if not oid and phase != "recording" and (trip := self.get(tid)) and trip.point_count:
             # An archive outage can span a whole drive. Preserve only the
             # points the HA card actually retained and label them as such.
-            if await execute(archive.run, "legacy_pending", vehicle_id, "trip", [tid]):
+            if await execute(archive.run, "legacy_pending", vehicle_id, "trip", [tid], self.vin):
                 meta = {"started_at": trip.started_at, "ended_at": trip.ended_at,
                         "partial": phase == "partial", "coordinate_version": COORDS_VERSION}
                 await execute(archive.run, "import_legacy", vehicle_id, "trip", tid,
-                              await self.track(tid), meta)
+                              await self.track(tid), meta, self.vin)
         try:
             await execute(archive.run, "associate_observation", vehicle_id, "trip", *link, self.vin)
         except ValueError as err:

@@ -372,12 +372,21 @@ async def _async_import_sync_history(hass: HomeAssistant, coordinator) -> bool:
     recorder, charges = coordinator.trips, coordinator.charges
     if recorder.pending_ledger_commit:
         return False
+    # Legacy rows have no VIN of their own. Check both per-VIN Stores and
+    # the entry, then have the archive worker verify each read and write.
+    vin = str(getattr(coordinator, "vin", "") or "").strip().upper()
+    if not vin or any(str(getattr(owner, "vin", "") or "").strip().upper() != vin
+                      for owner in (recorder, charges)):
+        return False
+
+    async def scoped(operation, *args):
+        return await hass.async_add_executor_job(archive.run, operation, vid, *args, vin)
+
     try:
-        await hass.async_add_executor_job(archive.run, "set_migration_status", vid, "pending")
+        await scoped("set_migration_status", "pending")
         active = recorder.active
         history = ([active] if active else []) + list(recorder.trips)
-        missing = set(await hass.async_add_executor_job(
-            archive.run, "legacy_pending", vid, "trip", [trip.id for trip in history]))
+        missing = set(await scoped("legacy_pending", "trip", [trip.id for trip in history]))
         for trip in history:
             if trip.id not in missing:
                 continue
@@ -387,26 +396,32 @@ async def _async_import_sync_history(hass: HomeAssistant, coordinator) -> bool:
                 track = list(recorder._points)
             else:
                 track = await recorder.track(trip.id, 0) if trip.point_count and not trip.track_dropped else []
-            await hass.async_add_executor_job(archive.run, "import_legacy", vid, "trip", trip.id, track,
+            await scoped("import_legacy", "trip", trip.id, track,
                 {"started_at":trip.started_at or None,"ended_at":trip.ended_at or None,
                  "recording":trip is active,"partial":trip.frozen or trip.approx_time,
                  "track_dropped":trip.track_dropped,"coordinate_version":COORDS_VERSION})
         sessions = list(charges.sessions)
-        missing = set(await hass.async_add_executor_job(
-            archive.run, "legacy_pending", vid, "charge", [str(s.get("id") or "") for s in sessions]))
+        missing = set(await scoped("legacy_pending", "charge", [str(s.get("id") or "") for s in sessions]))
         for session in sessions:
             if str(session.get("id") or "") not in missing:
                 continue
             samples, socs = session.get("power_samples", []), session.get("soc_samples", [])
             points = [[row[0], socs[i] if i<len(socs) else None] for i,row in enumerate(samples)]
-            await hass.async_add_executor_job(archive.run, "import_legacy", vid, "charge",
+            await scoped("import_legacy", "charge",
                 str(session.get("id") or ""), points,
                 {"started_at":session.get("started_at"),"ended_at":session.get("ended_at"),"partial":session.get("partial")})
-        await hass.async_add_executor_job(archive.run, "set_migration_status", vid, "complete")
+        await scoped("set_migration_status", "complete")
         return True
     except Exception as err:
+        if isinstance(err, ValueError) and str(err) == "vehicle_unavailable":
+            # Let the next poll register this entry again without overwriting a
+            # newer binding or changing another car's status in the shared DB.
+            if coordinator.sync_vehicle_id == vid:
+                coordinator.sync_vehicle_id = ""
+            log.warning("历史同步车辆不匹配，等待重新登记后重试")
+            return False
         try:
-            await hass.async_add_executor_job(archive.run, "set_migration_status", vid, "partial")
+            await scoped("set_migration_status", "partial")
         except Exception:
             pass
         log.warning("旧历史同步迁移未完成(保留旧记录并下次重试): %s", type(err).__name__)
