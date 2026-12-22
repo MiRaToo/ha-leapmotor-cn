@@ -8,6 +8,7 @@ import logging
 import os
 import sqlite3
 import math
+import threading
 import time
 import uuid
 from datetime import datetime
@@ -93,7 +94,9 @@ def _install_ha_membership_view(c):
 
 
 class SyncArchive:
-    """One dedicated worker and connection; methods are sync and should run on its executor."""
+    """One ordered writer. On WAL volumes a separate reader serves bulk history."""
+    _HISTORY = frozenset({"bootstrap", "observations", "records_page", "temperature_samples", "pull"})
+
     def __init__(self, path: str | Path, *, compact_memberships: bool = False, ha_compat: bool = False):
         self.path = str(path)
         self.compact_memberships = compact_memberships or ha_compat
@@ -101,15 +104,53 @@ class SyncArchive:
         self._baseline_table = "record_membership_items"
         self._has_appends = False
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="leapmotor-archive")
+        self._reader = ThreadPoolExecutor(max_workers=1, thread_name_prefix="leapmotor-history")
+        self._local = threading.local()
+        self._wal = False
         self._conn: sqlite3.Connection | None = None
         self.ready = False
         self.error = ""
 
     def run(self, method: str, *args):
+        if method in self._HISTORY and self._wal and self.ready:
+            # Only the writer registers snapshot lifetimes. Pages need neither
+            # a write lock nor a transaction held open between requests.
+            if method == "bootstrap" and args and (len(args) == 1 or not args[1]):
+                token = self._executor.submit(self._begin_bootstrap, args[0]).result()
+                args = (args[0], token, *args[2:])
+            return self._reader.submit(self._read_history, method, *args).result()
         return self._executor.submit(getattr(self, method), *args).result()
 
-    def _connect(self):
-        connection = sqlite3.connect(self.path, timeout=10)
+    def _read_history(self, method, *args):
+        if not self.ready:
+            raise RuntimeError("archive_unavailable")
+        if not hasattr(self._local, "reader"):
+            reader = self._connect(read_only=True)
+            try:
+                reader.execute("PRAGMA query_only=ON")
+                if reader.execute("SELECT v FROM metadata WHERE k='dataset_id'").fetchone()[0] != self._dataset:
+                    raise RuntimeError("archive_unavailable")
+                self._local.reader = reader
+            except BaseException:
+                reader.close()
+                raise
+        reader = self._local.reader
+        # Keep vehicle checks, cursors and rows at a single committed point even
+        # if the writer accepts new samples or a deletion during this request.
+        reader.execute("BEGIN")
+        try:
+            return getattr(self, method)(*args)
+        finally:
+            reader.rollback()
+
+    def _close_reader(self):
+        if hasattr(self._local, "reader"):
+            self._local.reader.close()
+            del self._local.reader
+
+    def _connect(self, *, read_only=False):
+        uri = Path(self.path).absolute().as_uri() + "?mode=ro" if read_only else self.path
+        connection = sqlite3.connect(uri, timeout=10, uri=read_only)
         connection.row_factory = sqlite3.Row
         return connection
 
@@ -117,7 +158,7 @@ class SyncArchive:
         Path(self.path).parent.mkdir(parents=True, exist_ok=True)
         c = self._connect()
         c.execute("PRAGMA foreign_keys=ON")
-        c.execute("PRAGMA journal_mode=WAL")
+        self._wal = c.execute("PRAGMA journal_mode=WAL").fetchone()[0].lower() == "wal"
         c.executescript("""
         CREATE TABLE IF NOT EXISTS metadata(k TEXT PRIMARY KEY,v TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS vehicles(vehicle_id TEXT PRIMARY KEY,vin TEXT UNIQUE NOT NULL,display_name TEXT NOT NULL DEFAULT '',entry_id TEXT NOT NULL DEFAULT '',device_id TEXT NOT NULL DEFAULT '');
@@ -178,18 +219,29 @@ class SyncArchive:
             for row in c.execute("SELECT vehicle_id,seq,data FROM changes WHERE op LIKE 'record.%'").fetchall():
                 c.execute("UPDATE changes SET kind=? WHERE vehicle_id=? AND seq=?",
                           (json.loads(row["data"]).get("kind", ""), row["vehicle_id"], row["seq"]))
-        c.execute("DELETE FROM snapshots WHERE items!='[]'")
+        # Samples and capture events are inserted once. Only record revisions
+        # and tombstones can supersede a prior journal entry. This partial index
+        # leaves the two high-volume append streams out of the secondary tree.
+        c.execute("""CREATE INDEX IF NOT EXISTS changes_revisions
+                     ON changes(vehicle_id,kind,entity_id,seq,op)
+                     WHERE op IN ('record.upsert','record.delete','observation.delete')""")
+        # Old releases expire unfamiliar snapshots on open. Retain materialized
+        # pages during an upgrade, and let a downgrade cleanly request bootstrap.
+        c.execute("DELETE FROM snapshots WHERE items NOT IN ('[]','seek-v1')")
         for key in ("source_id", "dataset_id", "cursor_secret"):
             if c.execute("SELECT 1 FROM metadata WHERE k=?", (key,)).fetchone() is None:
                 c.execute("INSERT INTO metadata VALUES(?,?)", (key, uuid.uuid4().hex if key != "cursor_secret" else os.urandom(32).hex()))
         c.execute("DELETE FROM snapshots WHERE expires < ?",(int(time.time()),))
+        self._dataset = c.execute("SELECT v FROM metadata WHERE k='dataset_id'").fetchone()[0]
         c.commit(); self._conn = c; self.ready = True
         self._backfill_memberships(c); c.commit()
 
     def close(self) -> None:
+        self.ready = False
+        if self._wal:
+            self._reader.submit(self._close_reader).result()
         if self._conn:
             self._conn.close(); self._conn = None
-        self.ready = False
 
     def recover(self):
         """Reopen after an archive I/O failure; emit recovery facts in the new connection."""
@@ -205,10 +257,11 @@ class SyncArchive:
     def shutdown(self) -> None:
         """Call after close has run on the worker, from the owning event-loop thread."""
         self._executor.shutdown(wait=True, cancel_futures=False)
+        self._reader.shutdown(wait=True, cancel_futures=False)
 
     def _c(self):
         if not self.ready or self._conn is None: raise RuntimeError("archive_unavailable")
-        return self._conn
+        return getattr(self._local, "reader", self._conn)
 
     def _meta(self, key): return self._c().execute("SELECT v FROM metadata WHERE k=?",(key,)).fetchone()[0]
     def _require_vehicle(self, vid):
@@ -543,6 +596,22 @@ class SyncArchive:
                           (vid, rid, data))
                 self._event(vid, "record.delete", rid, {"vehicle_id": vid, "kind": "trip"})
 
+    def legacy_pending(self, vid, kind, ids):
+        """Skip loading track shards whose raw grouping already exists or was deleted."""
+        self._require_vehicle(vid)
+        if kind not in ("trip", "charge"):
+            raise ValueError("invalid_format")
+        c = self._c()
+        ordered = list(dict.fromkeys(ids))
+        known = set()
+        for start in range(0, len(ordered), 400):
+            part = ordered[start:start + 400]
+            scope = "vehicle_id=? AND kind=? AND record_id IN (" + ",".join("?" for _ in part) + ")"
+            for table in ("records", "legacy_imports"):
+                known.update(row[0] for row in c.execute(
+                    f"SELECT record_id FROM {table} WHERE {scope}", (vid, kind, *part)))
+        return [rid for rid in ordered if rid not in known]
+
     def import_legacy(self, vid, kind, record_id, points, meta):
         """Idempotently import actually retained legacy points; never promote derived charge power."""
         self._require_vehicle(vid); c=self._c()
@@ -606,8 +675,9 @@ class SyncArchive:
                 row=c.execute("SELECT observation_id FROM observations WHERE vehicle_id=? AND observation_id=? AND deleted=0",(vid,entity_id)).fetchone()
                 if not row: raise ValueError("not_found")
                 c.execute("UPDATE observations SET deleted=1 WHERE vehicle_id=? AND observation_id=?",(vid,entity_id)); op="observation.delete"
-                affected=c.execute("""SELECT kind,record_id FROM record_observations
-                                      WHERE vehicle_id=? AND observation_id=?""",
+                affected=c.execute("""SELECT ro.kind,ro.record_id FROM record_observations ro
+                                      JOIN records r USING(vehicle_id,kind,record_id)
+                                      WHERE ro.vehicle_id=? AND ro.observation_id=? AND r.deleted=0""",
                                    (vid,entity_id)).fetchall()
                 for member_kind,record_id in affected:
                     ids=[item[0] for item in c.execute("""
@@ -635,8 +705,10 @@ class SyncArchive:
                             self._event(vid,"record.upsert",record_id,data)
             elif entity_type=="record":
                 if kind not in ("trip", "charge"): raise ValueError("invalid_format")
-                row=c.execute("SELECT record_id FROM records WHERE vehicle_id=? AND kind=? AND record_id=? AND deleted=0",(vid,kind,entity_id)).fetchone()
-                if not row and not allow_missing_record: raise ValueError("not_found")
+                row=c.execute("SELECT deleted FROM records WHERE vehicle_id=? AND kind=? AND record_id=?",(vid,kind,entity_id)).fetchone()
+                if (not row or row["deleted"]) and not allow_missing_record: raise ValueError("not_found")
+                if row and row["deleted"]:
+                    return  # A retried deletion was already published.
                 if not row:
                     # HA may delete a legacy trip while its background import is pending.
                     # Persist the tombstone first so that importer cannot resurrect it.
@@ -716,57 +788,93 @@ class SyncArchive:
         token=self._token({"source_id":self._meta("source_id"),"dataset_id":self._meta("dataset_id"),"vehicle_id":vid,"view":"pull","seq":end,"commit_id":commit})
         return {"changes":changes,"next_cursor":token,"has_more":end<head}
 
+    def _begin_bootstrap(self, vid):
+        """Freeze one journal position. All later pages only read immutable rows."""
+        self._require_vehicle(vid)
+        c = self._c()
+        now = int(time.time())
+        sid = str(uuid.uuid4())
+        with c:
+            c.execute("DELETE FROM snapshots WHERE expires < ?", (now,))
+            head = c.execute("SELECT COALESCE(MAX(seq),0) FROM changes WHERE vehicle_id=?", (vid,)).fetchone()[0]
+            c.execute("INSERT INTO snapshots VALUES(?,?,?,?,?)", (sid, vid, head, now + 1800, "seek-v1"))
+        return self._token({"source_id": self._meta("source_id"), "dataset_id": self._meta("dataset_id"),
+                            "vehicle_id": vid, "view": "bootstrap", "snapshot_id": sid, "after": 0})
+
     def bootstrap(self, vid, page_token=None, limit=100):
-        c=self._c(); self._require_vehicle(vid); now=int(time.time()); offset=0
-        if page_token:
-            t=self._untoken(page_token)
-            if t.get("vehicle_id")!=vid or t.get("view")!="bootstrap": raise ValueError("invalid_cursor")
-            if t.get("source_id")!=self._meta("source_id") or t.get("dataset_id")!=self._meta("dataset_id"): raise ValueError("reset_required")
-            snap=c.execute("SELECT * FROM snapshots WHERE snapshot_id=? AND vehicle_id=?",(t["snapshot_id"],vid)).fetchone()
-            if not snap or snap["expires"]<now: raise ValueError("snapshot_expired")
-            sid=snap["snapshot_id"]; offset=int(t["offset"]); head=snap["head_seq"]
+        c = self._c()
+        self._require_vehicle(vid)
+        token = self._untoken(page_token or self._begin_bootstrap(vid))
+        if (token.get("vehicle_id") != vid or token.get("view") != "bootstrap"
+                or not isinstance(token.get("snapshot_id"), str)):
+            raise ValueError("invalid_cursor")
+        if token.get("source_id") != self._meta("source_id") or token.get("dataset_id") != self._meta("dataset_id"):
+            raise ValueError("reset_required")
+        sid = token["snapshot_id"]
+        snap = c.execute("SELECT * FROM snapshots WHERE snapshot_id=? AND vehicle_id=?", (sid, vid)).fetchone()
+        if not snap or snap["expires"] < int(time.time()):
+            raise ValueError("snapshot_expired")
+        head = snap["head_seq"]
+        legacy = snap["items"] == "[]"
+        key = "offset" if legacy else "after"
+        after = token.get(key)
+        if type(after) is not int or not 0 <= after <= head:
+            raise ValueError("invalid_cursor")
+        lim = min(max(int(limit), 1), 200)
+        if legacy:
+            # A client may be partway through a materialized v0.4.0 snapshot.
+            rows = c.execute("""
+                SELECT ch.* FROM snapshot_items si JOIN changes ch
+                  ON ch.vehicle_id=? AND ch.seq=si.seq
+                WHERE si.snapshot_id=? AND si.ordinal>=? ORDER BY si.ordinal LIMIT ?
+            """, (vid, sid, after, lim + 1))
         else:
-            with c:
-                c.execute("DELETE FROM snapshots WHERE expires < ?",(now,))
-                head=c.execute("SELECT COALESCE(MAX(seq),0) FROM changes WHERE vehicle_id=?",(vid,)).fetchone()[0]
-                sid=str(uuid.uuid4())
-                c.execute("INSERT INTO snapshots VALUES(?,?,?,?,?)",(sid,vid,head,now+1800,"[]"))
-                c.execute("""
-                    INSERT INTO snapshot_items(snapshot_id,ordinal,seq)
-                    SELECT ?, ROW_NUMBER() OVER (ORDER BY seq)-1, seq FROM (
-                        SELECT seq,op, ROW_NUMBER() OVER (
-                            PARTITION BY CASE
-                                WHEN op LIKE 'observation.%' THEN 'observation'
-                                WHEN op LIKE 'record.%' THEN 'record'
-                                ELSE 'capture_event' END, kind,entity_id
-                            ORDER BY seq DESC) AS latest
-                        FROM changes WHERE vehicle_id=? AND seq<=?
-                    ) WHERE latest=1 AND op IN ('observation.upsert','record.upsert','capture_event.append')
-                """,(sid,vid,head))
-        lim=min(max(int(limit),1),200)
-        rows=c.execute("""
-            SELECT ch.* FROM snapshot_items si JOIN changes ch
-              ON ch.vehicle_id=? AND ch.seq=si.seq
-            WHERE si.snapshot_id=? AND si.ordinal>=? ORDER BY si.ordinal LIMIT ?
-        """,(vid,sid,offset,lim+1))
-        page=[]; size=0; more=False
+            # The (vehicle_id, seq) primary key seeks directly to the next range.
+            # Immutable event IDs never change. A newer version must be visible
+            # at this snapshot's head, not merely at the current database head.
+            rows = c.execute("""
+                SELECT ch.* FROM changes ch
+                WHERE ch.vehicle_id=? AND ch.seq>? AND ch.seq<=?
+                  AND (ch.op='capture_event.append'
+                       OR (ch.op IN ('record.upsert','observation.upsert') AND NOT EXISTS (
+                         SELECT 1 FROM changes newer
+                         WHERE newer.vehicle_id=ch.vehicle_id AND newer.kind=ch.kind
+                           AND newer.entity_id=ch.entity_id AND newer.seq>ch.seq AND newer.seq<=?
+                           AND newer.op IN ('record.upsert','record.delete','observation.delete')
+                           AND (newer.op='observation.delete')=(ch.op='observation.upsert')
+                       )))
+                ORDER BY ch.seq LIMIT ?
+            """, (vid, after, head, head, lim + 1))
+        page, size, more = [], 2, False
         for row in rows:
             if len(page) == lim:
                 more = True
                 break
-            entity_type="observation" if row["op"].startswith("observation.") else "record" if row["op"].startswith("record.") else "capture_event"
-            data=json.loads(row["data"])
-            if entity_type=="capture_event":
-                data={**data,"event_id":row["entity_id"],"vehicle_id":vid}
-            item={"entity_type":entity_type,"data":data}
-            item_size=len(_json(item).encode("utf-8"))+1
-            if page and size+item_size>500*1024:
+            entity_type = row["op"].partition(".")[0]
+            data = json.loads(row["data"])
+            if entity_type == "capture_event":
+                data = {**data, "event_id": row["entity_id"], "vehicle_id": vid}
+            item = {"entity_type": entity_type, "data": data}
+            item_size = len(_json(item).encode("utf-8")) + 1
+            if page and size + item_size > 500 * 1024:
                 more = True
                 break
-            if item_size>500*1024: raise ValueError("invalid_format")
-            page.append(item); size+=item_size
-        n=offset+len(page)
-        return {"items":page,"next_page_token":self._token({"source_id":self._meta("source_id"),"dataset_id":self._meta("dataset_id"),"vehicle_id":vid,"view":"bootstrap","snapshot_id":sid,"offset":n}) if more else None,"has_more":more,"cursor":None if more else self._token({"source_id":self._meta("source_id"),"dataset_id":self._meta("dataset_id"),"vehicle_id":vid,"view":"pull","seq":head,"commit_id":(c.execute("SELECT commit_id FROM changes WHERE vehicle_id=? AND seq=?",(vid,head)).fetchone() or [""])[0]})}
+            if item_size > 500 * 1024:
+                raise ValueError("invalid_format")
+            page.append(item)
+            size += item_size
+            after = after + 1 if legacy else row["seq"]
+        if more:
+            next_page = self._token({**token, key: after})
+            cursor = None
+        else:
+            commit = c.execute("SELECT commit_id FROM changes WHERE vehicle_id=? AND seq=?", (vid, head)).fetchone()
+            if head and not commit:
+                raise ValueError("reset_required")
+            next_page = None
+            cursor = self._token({"source_id": token["source_id"], "dataset_id": token["dataset_id"],
+                                  "vehicle_id": vid, "view": "pull", "seq": head, "commit_id": commit[0] if head else ""})
+        return {"items": page, "next_page_token": next_page, "has_more": more, "cursor": cursor}
 
     def temperature_samples(self, vid, begin, end):
         """Historical temperature only. Never expose the other signals in a sample."""
@@ -810,10 +918,14 @@ class SyncArchive:
         rows=c.execute(f"SELECT o.* FROM observations o{join} WHERE {where} ORDER BY o.received_at_ms,o.observation_id LIMIT ? OFFSET ?",(*args,min(max(int(limit),1),200)+1,offset)).fetchall()
         lim=min(max(int(limit),1),200); more=len(rows)>lim; rows=rows[:lim]
         points=[{"observation_id":r["observation_id"],"vehicle_id":vid,"origin":r["origin"],"fidelity":r["fidelity"],"field_schema":r["field_schema"],"layout":r["layout"],"coordinate_system":r["coordinate_system"],"received_at_ms":r["received_at_ms"],"source_timestamps":json.loads(r["source_timestamps"]),"signals_raw":json.loads(r["signals_raw"]),"legacy_record":json.loads(r["legacy_record"]) if r["legacy_record"] else None} for r in rows]
-        points_page=[]
+        points_page, size = [], 2
         for point in points:
-            if points_page and len(_json([*points_page,point]).encode("utf-8"))>500*1024: break
-            if not points_page and len(_json(point).encode("utf-8"))>500*1024: raise ValueError("invalid_format")
+            item_size = len(_json(point).encode("utf-8"))
+            if points_page and size + 1 + item_size > 500 * 1024:
+                break
+            if not points_page and item_size > 500 * 1024:
+                raise ValueError("invalid_format")
+            size += item_size + bool(points_page)
             points_page.append(point)
         more=more or len(points_page)<len(points)
         nxt=self._token({"source_id":self._meta("source_id"),"dataset_id":self._meta("dataset_id"),"vehicle_id":vid,"view":"observations","scope":scope,"offset":offset+len(points_page)}) if more else None

@@ -115,10 +115,12 @@ class Config:
         return cls(path / name, key, admin, mode == "1", public, origin, parked, driving, restore_id, scenario)
 
 
-def open_database(path: Path | str, key: bytes, *, existing=False):
+def open_database(path: Path | str, key: bytes, *, existing=False, read_only=False):
     """Use the driver key API. Never interpolate keys into SQL or create plaintext fallbacks."""
-    source = Path(path).absolute().as_uri() + "?mode=rw" if existing else str(path)
-    connection = db.connect(source, timeout=10, uri=existing)
+    uri = existing or read_only
+    mode = "ro" if read_only else "rw"
+    source = Path(path).absolute().as_uri() + "?mode=" + mode if uri else str(path)
+    connection = db.connect(source, timeout=10, uri=uri)
     try:
         # SQLCipher's raw key syntax takes 32 random bytes. The database salt stays unique.
         connection.set_key(("x'" + key.hex() + "'").encode("ascii"))
@@ -185,8 +187,8 @@ class ProtectedArchive(SyncArchive):
         self._key = key
         self._existing = Path(path).exists()
 
-    def _connect(self):
-        connection = open_database(self.path, self._key, existing=self._existing)
+    def _connect(self, *, read_only=False):
+        connection = open_database(self.path, self._key, existing=self._existing, read_only=read_only)
         self._existing = True
         return connection
 
