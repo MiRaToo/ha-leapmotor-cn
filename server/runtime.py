@@ -50,6 +50,7 @@ class Runtime:
         self._latest = None
         self._wake = asyncio.Event()
         self._stopping = False
+        self._closing = None
         self._maintenance = False
         self._maintenance_done = asyncio.Event()
         self._maintenance_done.set()
@@ -292,8 +293,17 @@ class Runtime:
             await collector.checkpoint()
 
     async def close(self):
-        self._stopping = True
+        if self._closing is None:
+            self._stopping = True
+            self._wake.set()
+            self._closing = asyncio.create_task(self._close(), name="leapmore-shutdown")
+        await finish_write(self._closing)
+
+    async def _close(self):
+        # An accepted HTTP request may still own a VIN's poll lock and need
+        # both databases, even when no scheduler job or command is running.
         await self._maintenance_done.wait()
+        await self._idle.wait()
         for c in self.vehicles.values():
             c.app_views.close()
         self._wake.set()
