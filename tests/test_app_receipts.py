@@ -1,6 +1,8 @@
 """Synthetic, offline receipt routing, identity and no-replay checks."""
 from __future__ import annotations
 
+import asyncio
+from dataclasses import replace
 import json
 from urllib.parse import parse_qs, urlsplit
 
@@ -124,3 +126,70 @@ def test_route_identity_must_match_and_owner_only_remains_supported(vehicle):
     receipt = vehicle.submit({"kind": "find"})
     assert vehicle.call("control/status", {"request_id": receipt["msgId"]}) == "confirmed"
     assert vehicle.client.calls.count(("query", "owner-only")) == 1
+
+
+@pytest.mark.parametrize("status", ["confirmed", "failed", "pending"])
+def test_simultaneous_readers_share_one_poll_but_check_each_grant(vehicle, monkeypatch, status):
+    request_id = accepted(vehicle)["request_id"]
+    controls = vehicle.service._controls
+    from test_app_service import TOKEN
+    binding = vehicle.authorizations[TOKEN][0]
+    grant = replace(binding, device_id=commands.fingerprint([binding.device_id, TOKEN]))
+
+    async def race():
+        count = polls = 0
+        arrived, started, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        original = controls._query_receipt
+
+        async def poll(*args):
+            nonlocal polls
+            polls += 1
+            started.set()
+            await release.wait()
+            return await original(*args)
+
+        async def check():
+            nonlocal count
+            count += 1
+            if count == 8:
+                arrived.set()
+            await arrived.wait()
+
+        monkeypatch.setattr(controls, "_query_receipt", poll)
+        monkeypatch.setattr(commands, "_read_status", lambda *_: status)
+        readers = [asyncio.create_task(controls._status(grant, request_id, check)) for _ in range(8)]
+        await asyncio.wait_for(started.wait(), 5)
+        assert count == 8
+        with denied("forbidden"):
+            await controls._status(replace(grant, device_id="another"), request_id, check)
+        readers[0].cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await readers[0]
+        release.set()
+        assert await asyncio.gather(*readers[1:]) == [status] * 7
+        assert polls == 1 and not controls._reading_receipts
+        assert await controls._status(grant, request_id, check) == status
+        assert polls == (2 if status == "pending" else 1)
+
+    asyncio.run(race())
+    assert vehicle.client.calls.count("pin") == 1
+
+
+def test_receipt_commit_converges_across_services_and_never_overwrites_another_identity(vehicle, caplog):
+    from test_app_service import TOKEN
+    request_id = accepted(vehicle)["request_id"]
+    binding = vehicle.authorizations[TOKEN][0]
+    grant = replace(binding, device_id=commands.fingerprint([binding.device_id, TOKEN]))
+    receipt = "cloud-only-event"
+    journal = commands.Journal(vehicle.path)
+    other = commands.Journal(vehicle.path)
+    with denied("unavailable"):
+        journal.finish_receipt(grant, request_id, "different", "confirmed")
+    with denied("forbidden"):
+        journal.finish_receipt(replace(grant, vehicle_ref="other"), request_id, receipt, "failed")
+    assert journal.finish_receipt(grant, request_id, receipt, "failed") == "failed"
+    assert other.finish_receipt(grant, request_id, receipt, "failed") == "failed"
+    assert other.finish_receipt(grant, request_id, receipt, "confirmed") == "failed"
+    assert "Conflicting receipt" in caplog.text and request_id not in caplog.text and receipt not in caplog.text
+    assert vehicle.call("control/status", {"request_id": request_id}) == "failed"
+    assert vehicle.client.calls.count("pin") == 1

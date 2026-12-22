@@ -16,7 +16,7 @@ from .app_bluetooth import BluetoothApprovals, KeyIssuer
 from .app_diagnostics import RecentRequests, summary
 from .app_journal import Journal
 from .app_phone_keys import PROTOCOL as PHONE_PROTOCOL, PhoneApprovals
-from .app_models import (AppError, Binding, HISTORY_SCOPES, SCOPES, VIEW_SECONDS, fields, now_ms,
+from .app_models import (AppError, Binding, HISTORY_SCOPES, SCOPES, VIEW_SECONDS, coalesce, fields, now_ms,
                          project_state, project_vehicle, recording_status, require, uuid)
 
 OPERATIONS = frozenset({
@@ -48,22 +48,6 @@ class AppService:
         self._packages = None
         self._inflight: dict[tuple, asyncio.Task] = {}
         self._history_readers: dict[int, set[Callable]] = {}
-
-    async def _coalesce(self, coord, name, run):
-        """Share work in flight, never reuse an earlier success after a failed check."""
-        key = (id(coord), name)
-        if not (task := self._inflight.get(key)) or task.done():
-            task = asyncio.create_task(run())
-            self._inflight[key] = task
-
-            def finished(done):
-                if self._inflight.get(key) is done:
-                    self._inflight.pop(key, None)
-                if not done.cancelled():
-                    done.exception()
-
-            task.add_done_callback(finished)
-        return await asyncio.shield(task)
 
     async def _bindings(self, token, *, device_access=False):
         require(isinstance(token, str) and 0 < len(token) <= 512, "unauthorized")
@@ -124,7 +108,7 @@ class AppService:
                 if self._packages is not None:
                     self._packages.observe_account(source, items)
 
-        return await self._coalesce(source, "grants", fetch)
+        return await coalesce(self._inflight, (id(source), "grants"), fetch)
 
     @staticmethod
     def _project(b: Binding, items):
@@ -345,7 +329,7 @@ class AppService:
             async def refresh():
                 await check()
                 read = getattr(active, "async_app_refresh", active.async_refresh)
-                await self._coalesce(active, "state", read)
+                await coalesce(self._inflight, (id(active), "state"), read)
                 await check()
 
             if group == "history":

@@ -27,6 +27,23 @@ def paired_scopes(scopes, *, history_only=False) -> frozenset[str]:
     return granted if valid_bluetooth_key_scopes(granted) else granted - {"bluetooth_key"}
 
 
+async def coalesce(inflight: dict[tuple, asyncio.Task], key: tuple, run):
+    """Share only outstanding reads. Cancelling one waiter must not cancel its peers."""
+    task = inflight.get(key)
+    if task is None or task.done():
+        task = asyncio.create_task(run())
+        inflight[key] = task
+
+        def finished(done):
+            if inflight.get(key) is done:
+                inflight.pop(key)
+            if not done.cancelled():
+                done.exception()  # All HTTP clients may have disconnected.
+
+        task.add_done_callback(finished)
+    return await asyncio.shield(task)
+
+
 class AppError(Exception):
     """Public protocol errors must never contain upstream messages or user parameters."""
 
