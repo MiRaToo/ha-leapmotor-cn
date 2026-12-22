@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from copy import deepcopy
 from dataclasses import dataclass
 import fcntl
 import hashlib
@@ -13,6 +15,7 @@ from pathlib import Path
 import re
 import secrets
 import stat
+import threading
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -228,13 +231,29 @@ class ProcessLock:
         self.file.close()
 
 
+async def finish_write(work):
+    """Keep the caller's lock until an already submitted transaction settles."""
+    task = asyncio.ensure_future(work)
+    cancelled = None
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError as exc:
+            cancelled = exc
+    result = task.result()
+    if cancelled:
+        raise cancelled
+    return result
+
+
 class Records:
     """Batch a single recorder's writes without flushing another VIN mid-capture."""
 
-    def __init__(self, database):
+    def __init__(self, database, *, exclusive=False):
         self.database = database
         self.pending = {}
         self._lock = asyncio.Lock()
+        self._exclusive = exclusive
 
     def store(self, name: str):
         return RecorderStore(self, name)
@@ -250,7 +269,11 @@ class Records:
                     # Roll back the time along with a failed write. A duplicate poll or
                     # an admin settings change alone is not a successful ledger entry.
                     snapshot["last_ledger_at"] = now_ms()
-                self.database.write(snapshot)
+                # A VIN's poll lock keeps its callback values stable through
+                # commit. Shared stores (daily statistics) have multiple owners.
+                if not self._exclusive:
+                    snapshot = deepcopy(snapshot)
+                await self.database.record_io(self.database.write, snapshot)
             except BaseException:
                 self.pending = {**pending, **self.pending}
                 raise
@@ -265,7 +288,8 @@ class RecorderStore:
     async def async_load(self):
         if self.name in self.records.pending:
             return self.records.pending[self.name]()
-        return self.records.database.read(self.name)
+        database = self.records.database
+        return await database.record_io(database.read, self.name)
 
     def async_delay_save(self, callback, delay=0):
         self.records.pending[self.name] = callback
@@ -299,8 +323,10 @@ def pairing_scopes(vehicle):
 
 
 class Database:
-    def __init__(self, config: Config):
+    def __init__(self, config: Config, *, recorder_io=False):
         self.config = config
+        self._local = threading.local()
+        self._worker = None
         self.connection = open_database(config.directory / "service.sqlite", config.key)
         self.connection.executescript("""
             CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -339,21 +365,62 @@ class Database:
             self.close()
             raise StorageStartupError("模拟与真实车辆必须使用独立的数据目录，请核对 LEAPMORE_DATA_DIR。")
         self.instance = self.read("instance")
+        if recorder_io:
+            # The runtime owns one ordered SQLCipher recorder worker. Its WAL
+            # connection is independent from short device and grant lookups.
+            self.connection.execute("PRAGMA journal_mode=WAL")
+            self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="leapmore-ledger")
+
+    def _record_op(self, operation, args):
+        if not hasattr(self._local, "recorder"):
+            c = open_database(self.config.directory / "service.sqlite", self.config.key, existing=True)
+            try:
+                row = c.execute("SELECT value FROM settings WHERE name='instance'").fetchone()
+                if not row or json.loads(row[0]) != self.instance:
+                    raise StorageStartupError("数据目录与运行中的实例不匹配。")
+                self._local.recorder = c
+            except BaseException:
+                c.close()
+                raise
+        return operation(*args)
+
+    async def record_io(self, operation, *args):
+        if self._worker is None:  # Offline setup and restore run synchronously.
+            return operation(*args)
+        task = asyncio.get_running_loop().run_in_executor(self._worker, self._record_op, operation, args)
+        return await finish_write(task)
+
+    def _close_recorder(self):
+        if hasattr(self._local, "recorder"):
+            self._local.recorder.close()
+            del self._local.recorder
 
     def close(self):
-        self.connection.close()
+        try:
+            if self._worker is not None:
+                try:
+                    self._worker.submit(self._close_recorder).result()
+                finally:
+                    self._worker.shutdown()
+                    self._worker = None
+        finally:
+            self.connection.close()
 
     def read(self, name, default=None):
-        row = self.connection.execute("SELECT value FROM settings WHERE name=?", (name,)).fetchone()
+        connection = getattr(self._local, "recorder", self.connection)
+        row = connection.execute("SELECT value FROM settings WHERE name=?", (name,)).fetchone()
         return json.loads(row[0]) if row else default
 
     def write(self, values):
-        with self.connection as c:
-            for name, value in values.items():
-                if value is None:
+        # Keep JSON conversion outside the short SQL writer lock, including
+        # when one sample completes a monthly track and updates its ledger.
+        entries = [(name, json.dumps(value, allow_nan=False, separators=(",", ":"), ensure_ascii=False)
+                    if value is not None else None) for name, value in values.items()]
+        with getattr(self._local, "recorder", self.connection) as c:
+            for name, raw in entries:
+                if raw is None:
                     c.execute("DELETE FROM settings WHERE name=?", (name,))
                 else:
-                    raw = json.dumps(value, allow_nan=False, separators=(",", ":"), ensure_ascii=False)
                     c.execute("INSERT OR REPLACE INTO settings VALUES(?,?)", (name, raw))
 
     def invite(self, grants: dict, vehicles: dict, *, history_only=False, history_location=True):

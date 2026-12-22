@@ -16,7 +16,7 @@ from .leap.app_phone_cloud import CloudPhoneProvider
 from .leap.app_models import AppError, Binding, COMMANDS, SCOPES, fields, now_ms, project_vehicle, require, uuid
 from .leap.app_service import AppService
 from .storage import (EDITABLE_SCOPES, Config, Database, ProcessLock, ProtectedArchive, Records,
-                      check_installation, open_database, pairing_scopes)
+                      check_installation, finish_write, open_database, pairing_scopes)
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -31,7 +31,7 @@ class Runtime:
         self.lock = ProcessLock(config.directory)
         try:
             check_installation(config)
-            self.db = Database(config)
+            self.db = Database(config, recorder_io=True)
             self.account = Account(self.db)
             self.records = Records(self.db)
             self.archive = ProtectedArchive(config.directory / "archive.sqlite", config.key)
@@ -51,6 +51,8 @@ class Runtime:
         self._wake = asyncio.Event()
         self._stopping = False
         self._maintenance = False
+        self._maintenance_done = asyncio.Event()
+        self._maintenance_done.set()
         self._busy = 0
         self._idle = asyncio.Event()
         self._idle.set()
@@ -73,6 +75,7 @@ class Runtime:
     async def export(self, output):
         require(not self._maintenance and not self._stopping, "unavailable")
         self._maintenance = True
+        self._maintenance_done.clear()
         try:
             # Block new mutations while completing any already submitted command.
             async with asyncio.timeout(30):
@@ -84,10 +87,11 @@ class Runtime:
                 if self._grants_task:
                     await asyncio.gather(asyncio.shield(self._grants_task), return_exceptions=True)
             await self._checkpoint()
-            await asyncio.to_thread(snapshot, self.config, output)
+            await finish_write(asyncio.to_thread(snapshot, self.config, output))
             self.db.write({"last_backup_at": now_ms()})
         finally:
             self._maintenance = False
+            self._maintenance_done.set()
             self._wake.set()
 
     async def _limit_grants(self, items):
@@ -289,6 +293,7 @@ class Runtime:
 
     async def close(self):
         self._stopping = True
+        await self._maintenance_done.wait()
         for c in self.vehicles.values():
             c.app_views.close()
         self._wake.set()
