@@ -318,16 +318,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         entry.async_create_background_task(
             hass, coordinator.async_sync_official_charges(force=True),
             "leapmotor official charge sync")
-    if archive.ready:
-        # ⚠️ 用**条目级**后台任务: 卸载时 HA 会自动取消并等待它, 不要自己注册
-        # `entry.async_on_unload(migration.cancel)` —— 那个回调的契约是
-        # `Callable[[], Coroutine | None]`, 而 `asyncio.Task.cancel()` 返回 bool(任务仍
-        # pending 时是 True)。HA 的 `_async_process_on_unload` 把回调返回值直接交给
-        # create_task → `TypeError: a coroutine was expected, got True` → 条目被打成
-        # 不可恢复的 FAILED_UNLOAD, 只能重启 HA(issue #8 的主症状)。
-        entry.async_create_background_task(
-            hass, _async_import_sync_history(hass, coordinator),
-            "leapmotor raw history migration")
+    # Use an entry-owned task. HA cancels and joins it on unload, even while it
+    # is waiting for an unavailable archive to recover (issue #8).
+    entry.async_create_background_task(
+        hass, _async_retry_sync_history(hass, coordinator),
+        "leapmotor raw history migration")
     from .fuel_daily import FuelDayRecorder
     fuel_days = FuelDayRecorder(hass, coordinator.vin, zone)
     await fuel_days.async_load()
@@ -349,7 +344,20 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     return True
 
 
-async def _async_import_sync_history(hass: HomeAssistant, coordinator) -> None:
+async def _async_retry_sync_history(hass: HomeAssistant, coordinator) -> None:
+    """Let normal collection own archive recovery. Retry only the missing history."""
+    delay = 60
+    while True:
+        if coordinator.sync_archive.ready and coordinator.sync_vehicle_id:
+            if await _async_import_sync_history(hass, coordinator):
+                return
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, 3600)
+        else:
+            await asyncio.sleep(60)
+
+
+async def _async_import_sync_history(hass: HomeAssistant, coordinator) -> bool:
     """Import retained history without delaying existing entities or changing old Stores."""
     from .trips import COORDS_VERSION
     archive, vid = coordinator.sync_archive, coordinator.sync_vehicle_id
@@ -358,8 +366,14 @@ async def _async_import_sync_history(hass: HomeAssistant, coordinator) -> None:
         await hass.async_add_executor_job(archive.run, "set_migration_status", vid, "pending")
         active = recorder.active
         history = ([active] if active else []) + list(recorder.trips)
+        missing = set(await hass.async_add_executor_job(
+            archive.run, "legacy_pending", vid, "trip", [trip.id for trip in history]))
         for trip in history:
+            if trip.id not in missing:
+                continue
             if trip is active:
+                if recorder.active is not active:
+                    continue  # A transition during preflight owns this trip now.
                 track = list(recorder._points)
             else:
                 track = await recorder.track(trip.id, 0) if trip.point_count and not trip.track_dropped else []
@@ -367,19 +381,26 @@ async def _async_import_sync_history(hass: HomeAssistant, coordinator) -> None:
                 {"started_at":trip.started_at or None,"ended_at":trip.ended_at or None,
                  "recording":trip is active,"partial":trip.frozen or trip.approx_time,
                  "track_dropped":trip.track_dropped,"coordinate_version":COORDS_VERSION})
-        for session in list(charges.sessions):
+        sessions = list(charges.sessions)
+        missing = set(await hass.async_add_executor_job(
+            archive.run, "legacy_pending", vid, "charge", [str(s.get("id") or "") for s in sessions]))
+        for session in sessions:
+            if str(session.get("id") or "") not in missing:
+                continue
             samples, socs = session.get("power_samples", []), session.get("soc_samples", [])
             points = [[row[0], socs[i] if i<len(socs) else None] for i,row in enumerate(samples)]
             await hass.async_add_executor_job(archive.run, "import_legacy", vid, "charge",
                 str(session.get("id") or ""), points,
                 {"started_at":session.get("started_at"),"ended_at":session.get("ended_at"),"partial":session.get("partial")})
         await hass.async_add_executor_job(archive.run, "set_migration_status", vid, "complete")
+        return True
     except Exception as err:
         try:
             await hass.async_add_executor_job(archive.run, "set_migration_status", vid, "partial")
         except Exception:
             pass
         log.warning("旧历史同步迁移未完成(保留旧记录并下次重试): %s", type(err).__name__)
+        return False
 
 
 def _register_ws_api(hass: HomeAssistant) -> None:

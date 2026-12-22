@@ -387,11 +387,15 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """
         self._apply_options()
         t0 = time.monotonic()
-        archive=getattr(self,"sync_archive",None)
-        if archive is not None and not archive.ready and time.monotonic()>=getattr(self,"_archive_retry_at",0):
-            self._archive_retry_at=time.monotonic()+60
+        archive = getattr(self, "sync_archive", None)
+        # Another car can recover the shared archive before this entry has
+        # registered its VIN. This entry still needs its own scoped identifier.
+        if archive is not None and (not archive.ready or not self.sync_vehicle_id) and (
+                archive.ready or t0 >= getattr(self, "_archive_retry_at", 0)):
+            self._archive_retry_at = t0 + 60
             try:
-                await self.hass.async_add_executor_job(archive.run,"recover")
+                if not archive.ready:
+                    await self.hass.async_add_executor_job(archive.run, "recover")
                 self.sync_vehicle_id = await self.hass.async_add_executor_job(
                     archive.run, "ensure_vehicle", self.vin,
                     str(self.entry.data.get("car_nickname") or ""), self.entry.entry_id, "")
