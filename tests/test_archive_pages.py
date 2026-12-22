@@ -41,6 +41,30 @@ def test_expected_vin_guards_raw_and_group_writes_before_any_change(tmp_path):
         assert a.run("ingest", one, "signal_map", {"1204": 1}, {"sts": 1}, 1)
 
 
+@pytest.mark.parametrize("kind", ["trip", "charge"])
+def test_legacy_migration_checks_the_vin_on_each_worker_turn(tmp_path, kind):
+    with opened(tmp_path / "history.sqlite") as a:
+        one, two = [a.run("ensure_vehicle", vin) for vin in ("ONE", "TWO")]
+        cursor = a.run("bootstrap", two)["cursor"]
+        for expected in ("ONE", ""):
+            with pytest.raises(ValueError, match="vehicle_unavailable"):
+                a.run("legacy_pending", two, kind, ["same"], expected)
+            with pytest.raises(ValueError, match="vehicle_unavailable"):
+                a.run("import_legacy", two, kind, "same", [], {}, expected)
+            with pytest.raises(ValueError, match="vehicle_unavailable"):
+                a.run("set_migration_status", two, "complete", expected)
+        assert a.run("app_scope", two, "TWO")["vehicle"]["migration_status"] == "pending"
+        assert not a.run("pull", two, cursor)["changes"]
+        assert not a.run("records_page", two)["records"]
+        # Both the original API and its VIN-aware form continue to work.
+        for vid, suffix in ((one, ()), (two, (" two ",))):
+            assert a.run("legacy_pending", vid, kind, ["same"], *suffix) == ["same"]
+            a.run("import_legacy", vid, kind, "same", [], {}, *suffix)
+            assert a.run("legacy_pending", vid, kind, ["same"], *suffix) == []
+            a.run("set_migration_status", vid, "complete", *suffix)
+        assert a.run("info")["migration"]["status"] == "complete"
+
+
 def test_upgrade_keeps_inflight_materialized_and_seek_snapshots(tmp_path):
     path = tmp_path / "history.sqlite"
     with opened(path) as a:

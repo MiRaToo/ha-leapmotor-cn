@@ -205,7 +205,7 @@ class Collector:
         self.sync_vehicle_id = await self.archive("ensure_vehicle", self.vin, self.vehicle.nick_name)
         await self._load_recorders()
         await self.daily.async_load()
-        await self.archive("set_migration_status", self.sync_vehicle_id, "complete")
+        await self.archive("set_migration_status", self.sync_vehicle_id, "complete", self.vin)
         now = time.time()
         uncertain = False
         if self.options["record"]:

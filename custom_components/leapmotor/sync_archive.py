@@ -311,8 +311,8 @@ class SyncArchive:
             c.execute("INSERT INTO migration_status VALUES(?,?,?)",(vid,"pending",int(time.time()*1000)))
         return vid
 
-    def set_migration_status(self, vid, status):
-        self._require_vehicle(vid)
+    def set_migration_status(self, vid, status, expected_vin=None):
+        self._require_vehicle(vid, expected_vin)
         if status not in ("pending","partial","complete"): raise ValueError("invalid_format")
         self._c().execute("INSERT INTO migration_status VALUES(?,?,?) ON CONFLICT(vehicle_id) DO UPDATE SET status=excluded.status,updated_at_ms=excluded.updated_at_ms",(vid,status,int(time.time()*1000))); self._c().commit()
 
@@ -629,9 +629,9 @@ class SyncArchive:
                           (vid, rid, data))
                 self._event(vid, "record.delete", rid, {"vehicle_id": vid, "kind": "trip"})
 
-    def legacy_pending(self, vid, kind, ids):
+    def legacy_pending(self, vid, kind, ids, expected_vin=None):
         """Skip loading track shards whose raw grouping already exists or was deleted."""
-        self._require_vehicle(vid)
+        self._require_vehicle(vid, expected_vin)
         if kind not in ("trip", "charge"):
             raise ValueError("invalid_format")
         c = self._c()
@@ -645,9 +645,10 @@ class SyncArchive:
                     f"SELECT record_id FROM {table} WHERE {scope}", (vid, kind, *part)))
         return [rid for rid in ordered if rid not in known]
 
-    def import_legacy(self, vid, kind, record_id, points, meta):
+    def import_legacy(self, vid, kind, record_id, points, meta, expected_vin=None):
         """Idempotently import actually retained legacy points; never promote derived charge power."""
-        self._require_vehicle(vid); c=self._c()
+        self._require_vehicle(vid, expected_vin)
+        c=self._c()
         if kind not in ("trip","charge"): raise ValueError("invalid_format")
         with c:
             if c.execute("SELECT 1 FROM legacy_imports WHERE vehicle_id=? AND kind=? AND record_id=?",(vid,kind,record_id)).fetchone(): return 0
