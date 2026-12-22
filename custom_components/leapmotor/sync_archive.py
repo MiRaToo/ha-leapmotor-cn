@@ -383,10 +383,26 @@ class SyncArchive:
         self._c().execute("INSERT INTO migration_status VALUES(?,?,?) ON CONFLICT(vehicle_id) DO UPDATE SET status=excluded.status,updated_at_ms=excluded.updated_at_ms",(vid,status,int(time.time()*1000))); self._c().commit()
 
     def add_stop_events(self, vehicle_ids=()):
-        c=self._c(); now=int(time.time()*1000)
+        """Accept legacy IDs. Live collectors pass (archive ID, VIN) pairs."""
+        c = self._c()
+        now = int(time.time() * 1000)
+        verified = set()
         with c:
-            for vid in set(vehicle_ids):
-                self._require_vehicle(vid)
+            for target in vehicle_ids:
+                if isinstance(target, tuple):
+                    vid, vin = target
+                    try:
+                        self._require_vehicle(vid, vin or "")
+                    except ValueError:
+                        # An obsolete binding must not cancel the shutdown facts
+                        # of healthy siblings or interrupt the final checkpoint.
+                        logging.getLogger(__name__).warning("停止采集时跳过未匹配的车辆")
+                        continue
+                else:
+                    vid = target
+                    self._require_vehicle(vid)
+                verified.add(vid)
+            for vid in verified:
                 eid=str(uuid.uuid4()); ev={"event":"collector_stopped","occurred_at_ms":now,"origin":"leapmotor_cloud","request_result":"HA stopping; exact last sample boundary may be unknown"}
                 c.execute("INSERT INTO capture_events VALUES(?,?,?)",(eid,vid,_json(ev))); self._event(vid,"capture_event.append",eid,ev)
 
@@ -818,9 +834,13 @@ class SyncArchive:
             else: raise ValueError("invalid_format")
             self._event(vid,op,entity_id,{"vehicle_id":vid,"kind":kind} if kind else {"vehicle_id":vid})
 
-    def add_capture_event(self, vid, event):
-        self._require_vehicle(vid)
+    def add_capture_event(self, vid, event, expected_vin=None):
+        self._require_vehicle(vid, expected_vin)
         if event.get("event") not in ("collector_started","collector_stopped","poll_success","poll_failed","vehicle_unavailable","archive_recovered"): raise ValueError("invalid_format")
+        observation = event.get("observation_id")
+        if observation not in (None, "") and (not isinstance(observation, str) or not self._c().execute(
+                "SELECT 1 FROM observations WHERE vehicle_id=? AND observation_id=?", (vid, observation)).fetchone()):
+            raise ValueError("vehicle_unavailable")
         eid=str(uuid.uuid4()); c=self._c(); data={k:event[k] for k in ("event","occurred_at_ms","origin","request_result","sampling_interval_seconds","observation_id","status","business_code") if k in event}
         with c:
             c.execute("INSERT INTO capture_events VALUES(?,?,?)",(eid,vid,_json(data)))

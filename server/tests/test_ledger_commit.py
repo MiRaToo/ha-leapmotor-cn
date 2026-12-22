@@ -11,7 +11,7 @@ from server import backup, runtime
 from server.leap.app_models import AppError
 from server.runtime import Runtime
 from server.simulation import sample_frame
-from server.storage import Records, open_database
+from server.storage import ProtectedArchive, Records, open_database
 from server.tests.test_recording import active_drive, config, feed, instance
 
 
@@ -24,6 +24,56 @@ def stop_abruptly(rt):
     rt.archive.shutdown()
     rt.db.close()
     rt.lock.close()
+
+
+def test_stale_event_binding_preserves_interruption_until_restart_and_never_marks_peer(tmp_path):
+    async def run():
+        cfg = config(tmp_path)
+        rt = Runtime(cfg)
+        await rt.start(polling=False)
+        car, peer = rt.vehicles.values()
+        own_id, other_id = car.sync_vehicle_id, peer.sync_vehicle_id
+
+        def cursor(vid):
+            page = rt.archive.run("bootstrap", vid, None, 200)
+            while page["has_more"]:
+                page = rt.archive.run("bootstrap", vid, page["next_page_token"], 200)
+            return page["cursor"]
+
+        try:
+            own, other = cursor(own_id), cursor(other_id)
+            peer.options["record"] = False
+            car.options["record"] = True
+            car.sync_vehicle_id = other_id
+            with pytest.raises(ValueError, match="vehicle_unavailable"):
+                await car.event("poll_failed", status="failed", business_code="unavailable")
+            start = time.time()
+            await car._remember_interruption(start)
+            marker = car.interrupted["id"]
+            with pytest.raises(ValueError, match="vehicle_unavailable"):
+                await car.recover_interruption(start + 1)
+            assert rt.db.read(car._health_key)["interruption"]["id"] == marker
+            assert not rt.archive.run("pull", other_id, other)["changes"]
+        finally:
+            await rt.close()
+        # No stale collector_stopped should have been emitted during shutdown.
+        archive = ProtectedArchive(cfg.directory / "archive.sqlite", cfg.key)
+        archive.run("open")
+        try:
+            assert not archive.run("pull", other_id, other)["changes"]
+        finally:
+            archive.run("close")
+            archive.shutdown()
+        async with instance(cfg) as (rt, car):
+            assert car.sync_vehicle_id == own_id and not car.interrupted
+            await car.recover_interruption(start + 2)
+            # The old internal call shape remains idempotent after the VIN-aware retry.
+            rt.archive.run("record_interruption", own_id, marker, int(start * 1000), "storage_error")
+            rows = rt.archive.run("pull", own_id, own)["changes"]
+            assert [row["data"]["event"] for row in rows if row["entity_id"] == marker] == ["poll_failed"]
+            assert not any(row["entity_id"] == marker for row in rt.archive.run("pull", other_id, other)["changes"])
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("kind", ["trip", "charge"])

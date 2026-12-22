@@ -42,6 +42,34 @@ def test_expected_vin_guards_raw_and_group_writes_before_any_change(tmp_path):
         assert a.run("ingest", one, "signal_map", {"1204": 1}, {"sts": 1}, 1)
 
 
+def test_capture_and_shutdown_events_cannot_cross_vehicle_bindings(tmp_path):
+    with opened(tmp_path / "history.sqlite") as a:
+        one, two = [a.run("ensure_vehicle", vin) for vin in ("ONE", "TWO")]
+        oid = a.run("ingest", one, "signal_map", {"1204": 42}, {"sts": 1}, 1)
+        cursor = a.run("bootstrap", two)["cursor"]
+        event = {"event": "poll_failed", "occurred_at_ms": 2, "origin": "leapmotor_cloud"}
+        for vin in ("ONE", "", " "):
+            with pytest.raises(ValueError, match="vehicle_unavailable"):
+                a.run("add_capture_event", two, event, vin)
+        with pytest.raises(ValueError, match="vehicle_unavailable"):
+            a.run("add_capture_event", two, {**event, "observation_id": oid}, "TWO")
+        # A stale or missing binding cannot suppress valid siblings or
+        # contribute an event under their ID. Keep the legacy API as well.
+        a.run("add_capture_event", one, event)
+        a.run("add_capture_event", one, {**event, "observation_id": oid}, " one ")
+        a.run("add_stop_events", [(two, "ONE"), (two, None), ("missing", "OTHER"),
+                                  (one, " one "), (one, "ONE")])
+        assert not a.run("pull", two, cursor)["changes"]
+        items = a.run("bootstrap", one)["items"]
+        events = [i["data"] for i in items if i["entity_type"] == "capture_event"]
+        assert [e["event"] for e in events] == ["poll_success", "poll_failed", "poll_failed", "collector_stopped"]
+        assert events[2]["observation_id"] == oid and all("vin" not in e for e in events)
+        a.run("add_stop_events", [two, two])
+        assert len(a.run("pull", two, cursor)["changes"]) == 1
+        with pytest.raises(ValueError, match="vehicle_unavailable"):
+            a.run("add_stop_events", ["missing"])
+
+
 @pytest.mark.parametrize("kind", ["trip", "charge"])
 def test_legacy_migration_checks_the_vin_on_each_worker_turn(tmp_path, kind):
     with opened(tmp_path / "history.sqlite") as a:

@@ -317,7 +317,7 @@ class Runtime:
                 await asyncio.gather(*list(self.service._inflight.values()), return_exceptions=True)
             if self.archive.ready:
                 await asyncio.to_thread(self.archive.run, "add_stop_events",
-                                        [c.sync_vehicle_id for c in self.vehicles.values() if c.options["record"]])
+                                        [(c.sync_vehicle_id, c.vin) for c in self.vehicles.values() if c.options["record"]])
             await self._checkpoint()
             self.db.write({c.running_key: None for c in self.vehicles.values()})
         finally:

@@ -414,7 +414,8 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         await self.hass.async_add_executor_job(sync_archive.run,"add_capture_event",
                             getattr(self,"sync_vehicle_id",""),{"event":"poll_failed","occurred_at_ms":int(time.time()*1000),
                             "origin":"leapmotor_cloud","request_result":"failure","status":type(err).__name__,
-                            "sampling_interval_seconds":int(self.update_interval.total_seconds()) if self.update_interval else None})
+                            "sampling_interval_seconds":int(self.update_interval.total_seconds()) if self.update_interval else None},
+                            self.vin or "")
                     except Exception: pass
                 if is_auth_error(getattr(self, "_last_resp", None)):
                     self.session_problem = "账号会话已过期, 需要重新登录(发送短信验证码即可)"
@@ -672,7 +673,7 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     await self.hass.async_add_executor_job(sync_archive.run,
                         "add_capture_event", getattr(self,"sync_vehicle_id",""),
                         {"event":"poll_failed","occurred_at_ms":int(time.time()*1000),
-                         "origin":"leapmotor_cloud","status":"rejected","business_code":"vehicle_conflict"})
+                         "origin":"leapmotor_cloud","status":"rejected","business_code":"vehicle_conflict"}, self.vin or "")
                 except Exception as err:  # noqa: BLE001
                     log.warning("记录脱敏车辆冲突事实失败: %s", type(err).__name__)
             state = None
@@ -701,7 +702,8 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     elif isinstance(err, ValueError) and str(err) == "vehicle_conflict":
                         try:
                             await self.hass.async_add_executor_job(sync_archive.run, "add_capture_event",
-                                getattr(self,"sync_vehicle_id",""),{"event":"poll_failed","occurred_at_ms":int(time.time()*1000),"origin":"leapmotor_cloud","status":"rejected","business_code":"vehicle_conflict"})
+                                getattr(self,"sync_vehicle_id",""),{"event":"poll_failed","occurred_at_ms":int(time.time()*1000),"origin":"leapmotor_cloud","status":"rejected","business_code":"vehicle_conflict"},
+                                self.vin or "")
                         except Exception: pass
                     else:
                         sync_archive.error = type(err).__name__
@@ -744,7 +746,8 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         {"event":"poll_failed", "occurred_at_ms":int(time.time()*1000),
                          "origin":"leapmotor_cloud", "request_result":"no_valid_frame",
                          "business_code":getattr(state, "resp_code", None),
-                         "sampling_interval_seconds":int(self.update_interval.total_seconds()) if self.update_interval else None})
+                         "sampling_interval_seconds":int(self.update_interval.total_seconds()) if self.update_interval else None},
+                        self.vin or "")
                 except Exception as err:
                     log.warning("同步采集失败事实写入失败: %s", type(err).__name__)
 

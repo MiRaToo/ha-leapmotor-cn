@@ -195,9 +195,9 @@ class ProtectedArchive(SyncArchive):
         self._existing = True
         return connection
 
-    def record_interruption(self, vehicle_id, event_id, occurred_at, reason):
+    def record_interruption(self, vehicle_id, event_id, occurred_at, reason, expected_vin=None):
         """Retry the same event if the separate ledger transaction failed."""
-        self._require_vehicle(vehicle_id)
+        self._require_vehicle(vehicle_id, expected_vin)
         uncertain = reason == "unclean_shutdown"
         event = {"event": "collector_started" if uncertain else "poll_failed",
                  "occurred_at_ms": occurred_at, "origin": "leapmotor_cloud",

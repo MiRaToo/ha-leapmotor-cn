@@ -205,6 +205,26 @@ def test_failed_poll_does_not_reuse_previous_observation(collector):
     assert len(archive.run("observations", vehicle)["points"]) == 1
 
 
+@pytest.mark.parametrize("conflict", [False, True])
+def test_failed_poll_rejects_stale_archive_ids_without_disabling_collection(collector, conflict):
+    coordinator, archive, vehicle = collector
+    other = archive.run("ensure_vehicle", "ANOTHER")
+    coordinator.sync_vehicle_id = other
+    coordinator.client.get_car_state = lambda *_: (api.parse_car_state(
+        {"code": 0, "data": {"vin": "ANOTHER", "signalMap": {"1204": 99}}})
+        if conflict else api.CarState(resp_code=123456))
+    previous = coordinator.state
+    run(coordinator._refresh_car_data())
+    assert coordinator.state is previous and archive.ready
+    assert not archive.run("bootstrap", other)["items"]
+    assert not archive.run("bootstrap", vehicle)["items"]
+    coordinator.sync_vehicle_id = vehicle
+    run(coordinator._refresh_car_data())
+    events = archive.run("bootstrap", vehicle)["items"]
+    assert events and all(item["data"]["event"] == "poll_failed" for item in events)
+    assert not archive.run("bootstrap", other)["items"]
+
+
 def test_coordinator_records_range_only_from_received_frame_using_vehicle_power_type(collector):
     coordinator, archive, vehicle = collector
     coordinator.reev = True
@@ -336,11 +356,14 @@ def test_account_vehicle_lookup_ignores_archive_and_runtime_markers():
     assert result == (session, client, ["vehicle-a", "vehicle-b"])
 
 
-def test_unloading_one_vehicle_keeps_shared_archive_available(collector, monkeypatch):
+@pytest.mark.parametrize("stale", [False, True])
+def test_unloading_one_vehicle_keeps_shared_archive_available(collector, monkeypatch, stale):
     import sys
     import types
     coordinator, archive, vehicle = collector
     other = archive.run("ensure_vehicle", "ANOTHER")
+    if stale:
+        coordinator.sync_vehicle_id = other
     path = ROOT / "custom_components/leapmotor/__init__.py"
     tree = ast.parse(path.read_text(encoding="utf-8"))
     method = next(n for n in tree.body if isinstance(n, ast.AsyncFunctionDef) and n.name == "async_unload_entry")
@@ -352,7 +375,7 @@ def test_unloading_one_vehicle_keeps_shared_archive_available(collector, monkeyp
     module.detach = lambda item: detached.append(item)
     monkeypatch.setitem(sys.modules, module.__name__, module)
     ns = {"DOMAIN":"leapmotor", "PLATFORMS":[], "__package__":"_sync_unload_test",
-          "time":api.time, "log":logging.getLogger(__name__)}
+          "_time":api.time, "log":logging.getLogger(__name__)}
     exec(compile(ast.Module(body=[method], type_ignores=[]), str(path), "exec"), ns)
 
     async def unload(*args):
@@ -363,5 +386,44 @@ def test_unloading_one_vehicle_keeps_shared_archive_available(collector, monkeyp
     assert run(ns["async_unload_entry"](coordinator.hass, SimpleNamespace(entry_id="one")))
     assert detached == [coordinator]
     assert archive.ready
+    events = archive.run("bootstrap", vehicle)["items"]
+    assert [item["data"]["event"] for item in events] == ([] if stale else ["collector_stopped"])
+    assert not archive.run("bootstrap", other)["items"]
     archive.run("ingest", other, "signal_map", {"1204":99}, {"sts":1}, 1)
     assert archive.run("observations", other)["points"][0]["signals_raw"]["1204"] == 99
+
+
+def test_ha_shutdown_records_only_verified_live_bindings(tmp_path):
+    source = ROOT / "custom_components/leapmotor/__init__.py"
+    method = next(node for node in ast.walk(ast.parse(source.read_text(encoding="utf-8")))
+                  if isinstance(node, ast.AsyncFunctionDef) and node.name == "_close_sync_archive")
+    method.args.args[0].annotation = None
+    path = tmp_path / "shutdown.sqlite"
+    archive = archive_module.SyncArchive(path, ha_compat=True)
+    archive.run("open")
+    one = archive.run("ensure_vehicle", "ONE")
+    two = archive.run("ensure_vehicle", "TWO")
+
+    async def execute(fn, *args):
+        return fn(*args)
+
+    data = {
+        "valid": SimpleNamespace(sync_archive=archive, sync_vehicle_id=one, vin="ONE"),
+        "obsolete": SimpleNamespace(sync_archive=archive, sync_vehicle_id=two, vin="ONE"),
+        "missing": SimpleNamespace(sync_archive=archive, sync_vehicle_id=two),
+        "unrelated": object(),
+    }
+    ns = {"hass": SimpleNamespace(async_add_executor_job=execute), "archive": archive,
+          "data": data, "log": logging.getLogger(__name__)}
+    exec(compile(ast.Module(body=[method], type_ignores=[]), str(source), "exec"), ns)
+    run(ns["_close_sync_archive"](None))
+    assert not archive.ready
+    reopened = archive_module.SyncArchive(path, ha_compat=True)
+    reopened.run("open")
+    try:
+        items = reopened.run("bootstrap", one)["items"]
+        assert [i["data"]["event"] for i in items] == ["collector_stopped"]
+        assert not reopened.run("bootstrap", two)["items"]
+    finally:
+        reopened.run("close")
+        reopened.shutdown()

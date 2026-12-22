@@ -236,7 +236,8 @@ class Collector:
 
     async def event(self, kind, **extra):
         await self.archive("add_capture_event", self.sync_vehicle_id,
-                           {"event": kind, "occurred_at_ms": now_ms(), "origin": "leapmotor_cloud", **extra})
+                           {"event": kind, "occurred_at_ms": now_ms(), "origin": "leapmotor_cloud", **extra},
+                           self.vin or "")
 
     def _driving(self):
         return bool(self.state and (self.state.vehicle_state == "driving" or (self.state.get("speed") or 0) > 0))
@@ -403,7 +404,8 @@ class Collector:
             last = self.sampling.get("last_at") or marker["at"]
             end = max(last, marker["through"], int(now * 1000))
             reason = marker["reason"]
-            await self.archive("record_interruption", self.sync_vehicle_id, marker["id"], marker["at"], reason)
+            await self.archive("record_interruption", self.sync_vehicle_id, marker["id"], marker["at"], reason,
+                               self.vin or "")
             links = self._seal(last / 1000)
             if reason == "unclean_shutdown":
                 self.sampling.update(possible_gaps=self.sampling.get("possible_gaps", 0) + 1,

@@ -210,10 +210,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         from homeassistant.core import Event
         async def _close_sync_archive(_event: Event) -> None:
             try:
-                active_ids = {item.sync_vehicle_id for item in data.values()
-                              if getattr(item, "sync_archive", None) is archive
-                              and getattr(item, "sync_vehicle_id", "")}
-                await hass.async_add_executor_job(archive.run, "add_stop_events", active_ids)
+                active = [(item.sync_vehicle_id, getattr(item, "vin", "")) for item in data.values()
+                          if getattr(item, "sync_archive", None) is archive
+                          and getattr(item, "sync_vehicle_id", "")]
+                await hass.async_add_executor_job(archive.run, "add_stop_events", active)
             except Exception as err:  # noqa: BLE001
                 log.warning("记录同步停止事实失败: %s", type(err).__name__)
             try:
@@ -236,7 +236,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if archive.ready:
         try:
             await hass.async_add_executor_job(archive.run,"add_capture_event",coordinator.sync_vehicle_id,
-                {"event":"collector_started","occurred_at_ms":int(_time.time()*1000),"origin":"leapmotor_cloud","request_result":"collector ready","sampling_interval_seconds":int(coordinator.update_interval.total_seconds()) if coordinator.update_interval else DEFAULT_POLL_SECONDS})
+                {"event":"collector_started","occurred_at_ms":int(_time.time()*1000),"origin":"leapmotor_cloud","request_result":"collector ready","sampling_interval_seconds":int(coordinator.update_interval.total_seconds()) if coordinator.update_interval else DEFAULT_POLL_SECONDS},
+                coordinator.vin or "")
         except Exception as err: log.warning("同步采集启动事实写入失败: %s: %s", type(err).__name__, err)
     # 先亮出上次的里程/能耗/配置/照片地址快照: HA 重启后这些"变化慢"的传感器不该有一段时间
     # 是 unknown(首轮是轻量刷新, 重数据要到下一轮才拉; 见 light_first_refresh)。
@@ -458,7 +459,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     await hass.async_add_executor_job(
                         archive.run, "add_capture_event", coordinator.sync_vehicle_id,
                         {"event":"collector_stopped", "occurred_at_ms":int(_time.time()*1000),
-                         "origin":"leapmotor_cloud", "request_result":"entry unloaded"})
+                         "origin":"leapmotor_cloud", "request_result":"entry unloaded"}, coordinator.vin or "")
                 except Exception as err:
                     log.warning("同步采集卸载事实写入失败: %s: %s", type(err).__name__, err)
             from .account_runtime import detach
