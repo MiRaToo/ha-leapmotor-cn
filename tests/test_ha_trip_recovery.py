@@ -268,3 +268,83 @@ def test_replay_does_not_restore_a_removed_observation_or_use_the_next_sample(ha
     assert _records(ha)[0]["observation_count"] == 0
     assert not archive.run("observations", vid, None, 100, tid, "trip")["points"]
     assert [p["observation_id"] for p in archive.run("observations", vid)["points"]] == [different]
+
+
+def test_delayed_index_preserves_uncommitted_track_across_a_shard_outage_and_restart(ha, monkeypatch):
+    sibling = _complete(ha)
+    tid = _drive(ha, 15)
+    month = ha.trips._trip_month(ha.trips.active)
+    shard = ha.shards[month]
+    expected = list(ha.trips._points)
+
+    async def fail(_):
+        raise OSError("month offline")
+
+    with monkeypatch.context() as context:
+        context.setattr(shard, "async_save", fail)
+        with pytest.raises(OSError):
+            asyncio.run(ha.async_end_trip(tid))
+        assert ha.trips.pending_ledger_commit
+        assert tid not in shard.saved["tracks"]
+        # Simulate HA final-write ordering and loss of all pending callbacks.
+        asyncio.run(ha.trip_index.async_save(ha.trip_index.pending()))
+        shard.pending = None
+        assert ha.trip_index.saved["pending_trip_tracks"] == {tid: expected}
+        new_recorder(ha)
+        with pytest.raises(OSError):
+            _retry(ha)
+        assert next(r for r in _records(ha) if r["record_id"] == tid)["phase"] == "recording"
+    _retry(ha)
+    assert not ha.trips.has_pending_sync and "pending_trip_tracks" not in ha.trip_index.saved
+    assert set(shard.saved["tracks"]) == {sibling, tid}
+    assert asyncio.run(new_recorder(ha).track(tid)) == expected
+    assert all(r["phase"] == "completed" for r in _records(ha))
+
+
+def test_cancelled_delete_drains_a_committed_write_before_releasing_the_vehicle_lock(ha, monkeypatch):
+    tid = _complete(ha)
+    save = ha.trip_index.async_save
+
+    async def cancel_after_disk_commit():
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def commit_and_wait(value):
+            await save(value)
+            entered.set()
+            await release.wait()
+
+        monkeypatch.setattr(ha.trip_index, "async_save", commit_and_wait)
+        delete = asyncio.create_task(ha.trips.delete(tid, archive=ha.sync_archive,
+                                                     vehicle_id=ha.sync_vehicle_id, hass=ha.hass))
+        try:
+            await asyncio.wait_for(entered.wait(), 3)
+            for _ in range(2):
+                delete.cancel()
+                await asyncio.sleep(0)
+                assert ha.trips.transition_lock.locked() and not delete.done()
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await delete
+        assert not ha.trips.transition_lock.locked()
+
+    asyncio.run(cancel_after_disk_commit())
+    assert ha.trips.get(tid) is None and tid in ha.trips.pending_deletes
+    ha.trips._save_soon()
+    asyncio.run(save(ha.trip_index.pending()))
+    assert new_recorder(ha).get(tid) is None
+    _retry(ha)
+    assert not _records(ha) and not ha.trips.has_pending_sync
+
+
+def test_live_link_with_other_vehicle_identity_is_rejected_before_publication(ha):
+    correct = ha.sync_vehicle_id
+    ha.sync_vehicle_id = ha.other
+    tid = _drive(ha)
+    assert not _records(ha) and ha.trips.has_pending_sync and ha.sync_archive.ready
+    ha.sync_vehicle_id = correct
+    _retry(ha)
+    assert not ha.trips.has_pending_sync
+    record, = _records(ha)
+    assert record["record_id"] == tid and record["observation_count"] == 0
+    assert not ha.sync_archive.run("records_page", ha.other)["records"]

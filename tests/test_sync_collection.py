@@ -139,6 +139,17 @@ def test_vehicle_conflict_does_not_enter_either_vehicle_archive(collector):
     assert coordinator._sync_last_observation_id == ""
 
 
+def test_wrong_archive_identity_cannot_receive_a_live_sample(collector):
+    coordinator, archive, vehicle = collector
+    other = archive.run("ensure_vehicle", "OTHER")
+    coordinator.sync_vehicle_id = other
+    run(coordinator._refresh_car_data())
+    assert coordinator.state.soc == 62 and archive.ready
+    assert not coordinator._sync_last_observation_id and not coordinator.sync_vehicle_id
+    assert not archive.run("observations", other)["points"]
+    assert not archive.run("observations", vehicle)["points"]
+
+
 @pytest.mark.parametrize("envelope,nested", [("LFZT03TEST0000001","ANOTHER"), ("ANOTHER","LFZT03TEST0000001"), ("","ANOTHER")])
 def test_conflicting_nested_vin_is_also_rejected(collector,envelope,nested):
     coordinator,archive,vehicle = collector

@@ -692,9 +692,13 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         getattr(state, "raw_layout", "signal_map"),
                         getattr(state, "native_raw", state.raw), timestamps,
                         received_at, getattr(state, "coordinate_system", "unknown"),
-                        int(self.update_interval.total_seconds()) if self.update_interval else None)
+                        int(self.update_interval.total_seconds()) if self.update_interval else None,
+                        self.vin)
                 except Exception as err:  # noqa: BLE001
-                    if isinstance(err, ValueError) and str(err) == "vehicle_conflict":
+                    if isinstance(err, ValueError) and str(err) == "vehicle_unavailable":
+                        self.sync_vehicle_id = ""  # Re-register this VIN on the next poll.
+                        log.warning("原始档案车辆不匹配，本次跳过归档")
+                    elif isinstance(err, ValueError) and str(err) == "vehicle_conflict":
                         try:
                             await self.hass.async_add_executor_job(sync_archive.run, "add_capture_event",
                                 getattr(self,"sync_vehicle_id",""),{"event":"poll_failed","occurred_at_ms":int(time.time()*1000),"origin":"leapmotor_cloud","status":"rejected","business_code":"vehicle_conflict"})
@@ -903,8 +907,12 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         for link in links:
             try:
                 await self.hass.async_add_executor_job(
-                    archive.run, "associate_observation", vehicle_id, kind, *link)
+                    archive.run, "associate_observation", vehicle_id, kind, *link, self.vin)
             except Exception as err:  # archive failure does not affect HA recording/control
+                if isinstance(err, ValueError) and str(err) == "vehicle_unavailable":
+                    self.sync_vehicle_id = ""
+                    log.warning("分组档案车辆不匹配，本次跳过关联")
+                    break
                 archive.error = type(err).__name__
                 archive.ready = False
                 log.warning("同步分组关联失败(保留车况与记录): %s", type(err).__name__)

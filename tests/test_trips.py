@@ -262,7 +262,7 @@ def test_short_trip_is_dropped():
     assert not archive.ready and restored.discarded_trip_ids == set(ids)
     archive.ready = True
     asyncio.run(restored.async_sync_pending(archive, "vehicle"))
-    assert calls == [("discard_trip_groups", "vehicle", ids)] * 2
+    assert calls == [("discard_trip_groups", "vehicle", ids, restored.vin)] * 2
     assert restored._dump()["discarded_trip_ids"] == []
 
 
@@ -889,6 +889,27 @@ class _FakeHass:
         task = asyncio.ensure_future(coro)
         self.tasks.append(task)
         return task
+
+
+def test_store_that_logs_instead_of_raising_cannot_ack_a_failed_write(tmp_path, monkeypatch):
+    store = _FileStore(tmp_path / "ledger")
+    rec = TripRecorder(_FakeHass(str(tmp_path)), "TESTVIN", store=store)
+    rec.trips = [Trip(id="retained", started_at=T0, ended_at=T0 + 120)]
+    asyncio.run(rec._persist_transitions())
+
+    async def log_only(_):
+        # Home Assistant Store catches WriteError and returns normally.
+        return None
+
+    with monkeypatch.context() as context:
+        context.setattr(store, "async_save", log_only)
+        with pytest.raises(OSError, match="did not commit"):
+            asyncio.run(rec.delete("retained"))
+        assert rec.get("retained") and not rec.pending_deletes
+        assert asyncio.run(store.async_load())["trips"][0]["id"] == "retained"
+    assert asyncio.run(rec.delete("retained"))
+    saved = asyncio.run(store.async_load())
+    assert not saved["trips"] and saved["pending_trip_deletes"] == {"retained": None}
 
 
 def test_real_fs_migration_backs_up_and_enforces_by_file_size(tmp_path):

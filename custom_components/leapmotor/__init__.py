@@ -275,7 +275,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             if coordinator.update_interval else DEFAULT_POLL_SECONDS),
     )
     await recorder.async_load()
-    await recorder.async_sync_pending(archive, coordinator.sync_vehicle_id)
+    try:
+        await recorder.async_sync_pending(archive, coordinator.sync_vehicle_id)
+    except OSError as err:
+        # Keep live state available while the per-entry watchdog retries
+        # an interrupted track or ledger write.
+        log.warning("行程账本仍在等待存储恢复: %s", type(err).__name__)
     # The paired phone already acquires _poll around its final grants check
     # and manual trip completion. HA uses the same per-vehicle boundary.
     coordinator._poll = recorder.transition_lock
@@ -365,6 +370,8 @@ async def _async_import_sync_history(hass: HomeAssistant, coordinator) -> bool:
     from .trips import COORDS_VERSION
     archive, vid = coordinator.sync_archive, coordinator.sync_vehicle_id
     recorder, charges = coordinator.trips, coordinator.charges
+    if recorder.pending_ledger_commit:
+        return False
     try:
         await hass.async_add_executor_job(archive.run, "set_migration_status", vid, "pending")
         active = recorder.active

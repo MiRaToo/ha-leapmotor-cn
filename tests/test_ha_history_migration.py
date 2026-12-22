@@ -71,6 +71,10 @@ def test_recovered_migration_checks_missing_ids_before_loading_tracks(monkeypatc
         assert tracks == ["missing"] and len(imports) == 2
         rows = archive.run("records_page", vid)["records"]
         assert {r["record_id"] for r in rows} == {"existing", "missing", "known", "new"}
+        rec.trips.append(Trip(id="not-committed", started_at=T0, point_count=2))
+        rec._sync_dirty = True
+        assert not asyncio.run(methods["_async_import_sync_history"](hass, coord))
+        assert tracks == ["missing"] and len(imports) == 2
     finally:
         archive.run("close")
         archive.shutdown()

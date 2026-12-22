@@ -350,6 +350,18 @@ class _MemoryStore:
         self.data = None
 
 
+def _contains_commit(path: str, marker: str) -> bool:
+    """Verify a fresh write without parsing a potentially large monthly track."""
+    needle = marker.encode("ascii")
+    with open(path, "rb") as handle:
+        previous = b""
+        while chunk := handle.read(4096):
+            if needle in previous + chunk:
+                return True
+            previous = chunk[-len(needle):]
+    return False
+
+
 @dataclass
 class Trip:
     """一段行程。时间为 epoch 秒; 坐标对外一律 WGS-84。"""
@@ -420,7 +432,7 @@ class TripRecorder:
             self._store = store
         else:
             from homeassistant.helpers.storage import Store
-            self._store = Store(hass, STORE_VERSION, f"leapmotor_{vin}_trips")
+            self._store = Store(hass, STORE_VERSION, f"leapmotor_{vin}_trips", atomic_writes=True)
         # 轨迹存储上限(MB): 0 = 不限制。只清轨迹分片, 摘要永久保留(见 async_enforce_store_limit)。
         self.store_limit_mb = float(store_limit_mb or 0.0)
         # 分片存储: 可注入工厂(单测); 默认 HA Store; 无 hass 时退回内存替身
@@ -542,6 +554,19 @@ class TripRecorder:
         migrated = await self._migrate_to_shards()
         if migrated:
             self._save_soon(delay=1)
+        # A delayed index callback may have run before a failing shard write.
+        # Recover retained points without replacing any sibling in the month.
+        recovery = data.get("pending_trip_tracks")
+        if isinstance(recovery, dict):
+            for tid, points in recovery.items():
+                trip = self.get(tid)
+                if not trip or not isinstance(points, list) or len(points) != trip.point_count:
+                    continue
+                month = self._trip_month(trip)
+                self._unsaved_track_months.add(month)
+                tracks = await self._load_shard(month)
+                tracks[tid] = trip.points = points
+                self._sync_dirty = True
         await self._prime_cache()
         log.info("行程记录: 已载入 %d 段历史行程, %d 条漏采记录", len(self.trips), len(self.gaps))
         # 空间上限: 用户调小上限后重载即生效(只清最老的月份轨迹, 摘要永久保留)
@@ -551,11 +576,19 @@ class TripRecorder:
         self._save_pending = False
         self._last_saved_frame_ts = self._last_frame_ts   # 落盘即"基准已保存"(心跳节流)
         active, points, last_moving_ts = self._active, self._points, self._last_moving_ts
+        # HA can flush delayed saves independently of explicit writes, including
+        # during shutdown. Only include tracks that have not committed yet.
+        recovery = {
+            tid: trip.points for tid, _, phase, _, _ in self._pending_links
+            if phase != "recording" and (trip := self.get(tid)) and trip.points
+            and self._trip_month(trip) in self._unsaved_track_months
+        } if self._unsaved_track_months else {}
         return {
             "trips": [t.summary() for t in self.trips],
             "discarded_trip_ids": sorted(self.discarded_trip_ids),
             **({"pending_trip_deletes": dict(self.pending_deletes)} if self.pending_deletes else {}),
             **({"pending_trip_links": list(self._pending_links)} if self._pending_links else {}),
+            **({"pending_trip_tracks": recovery} if recovery else {}),
             "gaps": self.gaps,
             "last_odo": self._last_odo,
             "last_soc": self._last_soc,
@@ -593,7 +626,7 @@ class TripRecorder:
         if self.hass is None:
             return _MemoryStore()
         from homeassistant.helpers.storage import Store
-        return Store(self.hass, SHARD_STORE_VERSION, self._shard_key(month))
+        return Store(self.hass, SHARD_STORE_VERSION, self._shard_key(month), atomic_writes=True)
 
     def _shard_store(self, month: str):
         store = self._shard_stores.get(month)
@@ -714,7 +747,7 @@ class TripRecorder:
         for month, tracks in sorted(buckets.items()):
             merged = await self._load_shard(month)
             merged.update(tracks)
-            await self._shard_store(month).async_save(self._shard_dump(month))
+            await self._save_checked(self._shard_store(month), self._shard_dump(month))
             self._hydrate_month(month)                # 迁移完成后把点挂回内存镜像(传感器要用)
             for t in self.trips:                      # 回填点数(旧数据没有这个字段)
                 if t.id in tracks:
@@ -724,15 +757,44 @@ class TripRecorder:
         return total
 
     @property
-    def has_pending_sync(self) -> bool:
-        return bool(self.pending_deletes or self.discarded_trip_ids or self._pending_links)
+    def pending_ledger_commit(self) -> bool:
+        """Do not let background migration publish uncommitted local changes."""
+        return self._sync_dirty
 
-    async def _persist_transitions(self) -> None:
+    @property
+    def has_pending_sync(self) -> bool:
+        return bool(self._sync_dirty or self.pending_deletes or self.discarded_trip_ids or self._pending_links)
+
+    async def _save_checked(self, store, value: dict) -> None:
+        """HA Store logs certain write errors and can return without writing.
+
+        Verify critical file commits in the executor before trusting an ACK.
+        Normal delayed samples and database-backed stores need no readback.
+        """
+        path = getattr(store, "path", None)
+        if self.hass is None or not path:
+            await store.async_save(value)
+            return
+        marker = uuid.uuid4().hex
+        await store.async_save({"_trip_commit": marker, **value})
+        if not await self.hass.async_add_executor_job(_contains_commit, path, marker):
+            raise OSError("Trip store did not commit the requested write")
+
+    async def _persist_transitions(self, *, deleting: Trip | None = None) -> None:
         """Write newly completed tracks before the index and its delivery intents."""
         for month in self._unsaved_track_months:
-            await self._shard_store(month).async_save(self._shard_dump(month))
-        await self._store.async_save(self._dump())
+            await self._save_checked(self._shard_store(month), self._shard_dump(month))
         self._unsaved_track_months.clear()
+        snapshot = self._dump()
+        if deleting is not None:
+            month = self._trip_month(deleting) if deleting.point_count else None
+            snapshot["trips"] = [row for row in snapshot["trips"] if row["id"] != deleting.id]
+            snapshot["pending_trip_deletes"] = {**self.pending_deletes, deleting.id: month}
+        await self._save_checked(self._store, snapshot)
+        if deleting is not None:
+            self.trips = [trip for trip in self.trips if trip.id != deleting.id]
+            self.pending_deletes = dict(snapshot["pending_trip_deletes"])
+            self._usage_cache = None
         self._sync_dirty = False
 
     async def _cleanup_deleted_tracks(self) -> None:
@@ -744,8 +806,9 @@ class TripRecorder:
                 if tid in tracks:
                     updated = dict(tracks)
                     del updated[tid]
-                    await self._shard_store(month).async_save(
-                        {"version": SHARD_STORE_VERSION, "month": month, "tracks": updated})
+                    await self._save_checked(self._shard_store(month), {
+                        "version": SHARD_STORE_VERSION, "month": month, "tracks": updated,
+                    })
                     tracks.pop(tid, None)
                 self.pending_deletes[tid] = None
             except Exception as err:  # An unavailable shard must not block the archive tombstone.
@@ -764,7 +827,7 @@ class TripRecorder:
                 await execute(archive.run, "import_legacy", vehicle_id, "trip", tid,
                               await self.track(tid), meta)
         try:
-            await execute(archive.run, "associate_observation", vehicle_id, "trip", *link)
+            await execute(archive.run, "associate_observation", vehicle_id, "trip", *link, self.vin)
         except ValueError as err:
             if not oid or str(err) != "not_found":
                 raise
@@ -772,7 +835,7 @@ class TripRecorder:
             # recreate it or attach the next poll's ID in its place.
             await execute(archive.run, "app_scope", vehicle_id, self.vin)
             await execute(archive.run, "associate_observation", vehicle_id,
-                          "trip", tid, None, phase, start, end)
+                          "trip", tid, None, phase, start, end, self.vin)
 
     async def async_sync_pending(self, archive, vehicle_id: str, links: Sequence[TripLink] = (),
                                  *, hass=None) -> None:
@@ -805,7 +868,7 @@ class TripRecorder:
             for tid in self.pending_deletes:
                 await execute(archive.run, "delete_entity", vehicle_id, "record", tid, "trip", True)
             if self.discarded_trip_ids:
-                await execute(archive.run, "discard_trip_groups", vehicle_id, tuple(self.discarded_trip_ids))
+                await execute(archive.run, "discard_trip_groups", vehicle_id, tuple(self.discarded_trip_ids), self.vin)
             for link in self._pending_links:
                 await self._publish_link(execute, archive, vehicle_id, link)
         except (Exception, asyncio.CancelledError) as err:
@@ -1099,8 +1162,8 @@ class TripRecorder:
             return
         if trip.point_count:
             month = self._trip_month(trip)
-            await self._shard_store(month).async_save(self._shard_dump(month))
-        await self._store.async_save(self._dump())
+            await self._save_checked(self._shard_store(month), self._shard_dump(month))
+        await self._save_checked(self._store, self._dump())
 
     def pause_capture(self, now: float) -> None:
         """Seal an interrupted drive at the last observed sample. Don't bridge an opt-out."""
@@ -1514,16 +1577,18 @@ class TripRecorder:
         async with self.transition_lock:
             victim = self.get(trip_id)
             if victim is not None:
-                original = self.trips
-                self.trips = [t for t in original if t.id != trip_id]
-                self.pending_deletes[trip_id] = self._trip_month(victim) if victim.point_count else None
-                try:
-                    await self._persist_transitions()
-                except BaseException:
-                    self.trips = original
-                    self.pending_deletes.pop(trip_id, None)
-                    raise
-                self._usage_cache = None
+                # A cancelled WebSocket must not undo a committed index. Keep
+                # the lock until the submitted transaction's outcome is known.
+                write = asyncio.create_task(self._persist_transitions(deleting=victim))
+                cancelled = None
+                while not write.done():
+                    try:
+                        await asyncio.shield(write)
+                    except asyncio.CancelledError as err:
+                        cancelled = err
+                write.result()
+                if cancelled:
+                    raise cancelled
             if trip_id in self.pending_deletes:
                 await self.async_sync_pending(archive, vehicle_id, hass=hass)
             return victim is not None
