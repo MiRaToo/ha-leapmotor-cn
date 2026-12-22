@@ -6,19 +6,32 @@ on:
     tags: ['v*']
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
       - name: 安装依赖
         # Pillow 验证上传图片，PyYAML 校验服务声明。
-        run: pip install pytest cryptography pillow pyyaml
+        run: |
+          python -m pip install --require-hashes --only-binary=:all: -r server/requirements.txt
+          python -m pip install pytest pillow pyyaml
+          python -m pip check
       - name: 跑测试
-        run: pytest -q
+        run: python -m pytest -q tests server/tests
+      - name: 检查跨版归档和构建信息
+        run: |
+          python tools/check_archive_upgrade.py
+          python tools/build_identity.py
       - name: 校验集成里的 api.py 与 poller/api_client.py 保持同步
         run: python tools/sync_api.py --check
 
@@ -28,9 +41,11 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '24'
       - name: 安装前端构建依赖
         run: npm ci
+      - name: 独立服务管理页面与安装引导
+        run: node --test server/tests/*.mjs
       - name: 类型检查 + 构建卡片
         run: npm run build
       - name: 校验产物与源码同步(漏跑 npm run build 会在这里失败)
