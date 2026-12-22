@@ -250,15 +250,18 @@ def test_short_trip_is_dropped():
     from types import SimpleNamespace
     calls = []
     async def enqueue(fn, *args):
+        if args[0] == "app_scope":
+            assert args[1:] == ("vehicle", restored.vin)
+            return
         calls.append(args)
         if len(calls) == 1:
             raise OSError("unavailable")
     restored.hass = SimpleNamespace(async_add_executor_job=enqueue)
     archive = SimpleNamespace(ready=True, run=object())
-    asyncio.run(restored.async_sync_discards(archive, "vehicle"))
+    asyncio.run(restored.async_sync_pending(archive, "vehicle"))
     assert not archive.ready and restored.discarded_trip_ids == set(ids)
     archive.ready = True
-    asyncio.run(restored.async_sync_discards(archive, "vehicle"))
+    asyncio.run(restored.async_sync_pending(archive, "vehicle"))
     assert calls == [("discard_trip_groups", "vehicle", ids)] * 2
     assert restored._dump()["discarded_trip_ids"] == []
 

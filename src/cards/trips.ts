@@ -313,6 +313,7 @@ class LeapmotorTripsCard extends LitElement {
   _active: any = null;
   private _canEndTrip = false;
   private _endingTrip = false;
+  private _pendingDeletes = 0;
   // ── 时间窗口(默认"最近 30 天"滚动窗口; 与自然月解耦, 月初也能看到上月的行程)──
   _winMode: "days" | "month" = "days"; // days = 滚动窗口 | month = 指定月份
   _winDays = 30; // 窗口长度(7 / 30 / 90)
@@ -368,6 +369,7 @@ class LeapmotorTripsCard extends LitElement {
   _activeEl!: HTMLElement;
   _activeText!: HTMLElement;
   private _endTripButton!: HTMLButtonElement;
+  private _syncStatus!: HTMLElement;
   _listView!: HTMLElement;
   _detailView!: HTMLElement;
   _listEl!: HTMLElement;
@@ -521,6 +523,7 @@ class LeapmotorTripsCard extends LitElement {
     this._active = null;
     this._canEndTrip = false;
     this._endingTrip = false;
+    this._pendingDeletes = 0;
     this._trackCache = {};
     this._thumbCache = {};
     this._thumbPrep = {};
@@ -585,6 +588,7 @@ class LeapmotorTripsCard extends LitElement {
       this._store = (res && res.store) || null;
       this._active = (res && res.active) || null;
       this._canEndTrip = res?.can_end_trip === true;
+      this._pendingDeletes = Number.isSafeInteger(res?.pending_deletes) ? res.pending_deletes : 0;
       // 服务端若把窗口锚定了(整月模式), 记下来, 翻页/叠加都用同一个锚点
       if (this._winMode === "month") this._winEnd = null;
       this._trackCache = {};
@@ -832,6 +836,9 @@ class LeapmotorTripsCard extends LitElement {
     this._renderHead();
     this._renderVehiclePicker();
     this._renderActive();
+    this._syncStatus.hidden = this._pendingDeletes < 1;
+    this._syncStatus.textContent = this._pendingDeletes > 0
+      ? `HA 已移除 ${this._pendingDeletes} 段行程，正在同步删除。后台会自动重试。` : "";
     this._renderWinbar();
     this._renderWinsum();
     this._renderUsage();
@@ -2267,10 +2274,13 @@ class LeapmotorTripsCard extends LitElement {
     }
     const btn = this._delPopEl ? this._delPopEl.querySelector<HTMLButtonElement>(".dpOk") : null;
     if (btn) btn.disabled = true;
+    const vehicleGeneration = this._vehicleGeneration;
     try {
-      const vehicleGeneration = this._vehicleGeneration;
-      await this._hass.callWS({ type: "leapmotor/trips/delete", trip_id: id, ...this._vehicleSelector() });
+      const result = await this._hass.callWS<{ sync_pending?: boolean }>({
+        type: "leapmotor/trips/delete", trip_id: id, ...this._vehicleSelector(),
+      });
       if (vehicleGeneration !== this._vehicleGeneration) return;
+      if (result?.sync_pending) this._pendingDeletes++;
       delete this._trackCache[String(id)];
       delete this._thumbCache[String(id)];
       delete this._thumbPrep[String(id)];
@@ -2282,6 +2292,7 @@ class LeapmotorTripsCard extends LitElement {
       }
       await this._load();
     } catch (err) {
+      if (vehicleGeneration !== this._vehicleGeneration) return;
       this._err = "删除失败: " + this._errText(err);
       this._render();
     } finally {
@@ -2469,6 +2480,7 @@ class LeapmotorTripsCard extends LitElement {
         </div>
         <div class="active"><span class="dot"></span><span class="atext"></span>
           <button type="button" class="end-trip" aria-label="结束本段行程，保持后台记录" title="结束本段行程，保持后台记录" hidden>结束本段</button></div>
+        <div class="sync-status sub" role="status" hidden></div>
 
         <div class="view listview">
           <div class="winbar">
@@ -2556,6 +2568,7 @@ class LeapmotorTripsCard extends LitElement {
     this._activeText = this.shadowRoot!.querySelector(".active .atext")!;
     this._endTripButton = this.shadowRoot!.querySelector(".end-trip")!;
     this._endTripButton.addEventListener("click", () => void this._endActiveTrip());
+    this._syncStatus = this.shadowRoot!.querySelector(".sync-status")!;
     this._listView = this.shadowRoot!.querySelector(".listview")!;
     this._detailView = this.shadowRoot!.querySelector(".detailview")!;
     this._listEl = this.shadowRoot!.querySelector(".list")!;
@@ -2897,6 +2910,7 @@ class LeapmotorTripsCard extends LitElement {
         .active .end-trip { margin-inline-start: auto; padding: 2px 4px; border: 0; background: none;
           color: var(--primary-text-color); font: inherit; text-decoration: underline; white-space: nowrap; cursor: pointer; }
         .active .end-trip:disabled { opacity: .5; }
+        .sync-status { padding: 6px 12px; font-size: 12px; }
         .active .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--primary-color, #03a9f4); animation: lpulse 1.4s infinite; }
         @keyframes lpulse { 0%, 100% { opacity: 1; } 50% { opacity: .25; } }
 

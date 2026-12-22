@@ -21,7 +21,8 @@ def bind_group_helpers(coordinator):
     tree = ast.parse(path.read_text(encoding="utf-8"))
     cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "LeapmotorCoordinator")
     nodes = [n for n in cls.body if getattr(n, "name", "") in
-             ("_sync_group_marker", "_sync_associate_live_record", "_async_expire_trip", "async_end_trip")]
+             ("_sync_group_marker", "_sync_associate_live_record", "_async_expire_trip", "async_end_trip",
+              "async_commit_trip_end")]
     namespace = {"log": logging.getLogger(__name__), "time": time}
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), "exec"), namespace)
     for node in nodes:
@@ -264,6 +265,37 @@ def test_out_of_order_motion_is_archived_without_reassigning_trip_membership(col
     assert archived["phase"] == "partial"
     assert archived["boundary_hint"]["ended_at_ms"] == 1_790_000_060_000
     assert archived["observation_count"] == 2
+
+
+def test_a_failed_transition_write_does_not_drop_the_next_driving_frame(collector, monkeypatch):
+    coordinator, archive, vehicle = collector
+    coordinator.reev, coordinator._trips_usage_at = False, 0
+    store = FakeStore()
+    rec = coordinator.trips = TripRecorder(None, coordinator.vin, store=store)
+
+    def poll(seconds):
+        moving = api.parse_car_state({"code": 0, "data": {"vin": coordinator.vin, "signalMap": {
+            "sts": 1_790_000_000_000 + seconds * 1000, "1010": 1, "1318": 1000}}})
+        coordinator.client.get_car_state = lambda *_: moving
+        run(coordinator._refresh_car_data())
+
+    async def fail(_):
+        raise OSError("ledger unavailable")
+
+    poll(0)
+    previous = rec.active.id
+    with monkeypatch.context() as context:
+        context.setattr(store, "async_save", fail)
+        with pytest.raises(OSError):
+            run(coordinator.async_end_trip(previous))
+        poll(30)
+        assert rec.active and rec.active.id != previous
+        assert rec.has_pending_sync
+    run(coordinator._async_expire_trip(rec._last_trip_signal_wall + 15))
+    assert not rec.has_pending_sync
+    groups = archive.run("records_page", vehicle)["records"]
+    assert {g["record_id"]: g["phase"] for g in groups} == {previous: "completed", rec.active.id: "recording"}
+    assert all(g["observation_count"] == 1 for g in groups)
 
 
 def test_account_vehicle_lookup_ignores_archive_and_runtime_markers():

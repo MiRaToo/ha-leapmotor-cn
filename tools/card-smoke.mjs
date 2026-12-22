@@ -436,10 +436,14 @@ for (const name of CARDS) {
     const activeCard = window.document.createElement("leapmotor-trips");
     window.document.body.appendChild(activeCard);
     activeCard.setConfig({ type: "custom:leapmotor-trips" });
-    let endRequest;
+    let endRequest, pendingDeletes = 0;
     activeCard.hass = { ...fakeHass(), callWS: async request => {
       if (request.type === "leapmotor/trips/end") { endRequest = request; return { ended: true }; }
-      if (request.type === "leapmotor/trips/list") return { trips: [], can_end_trip: true,
+      if (request.type === "leapmotor/trips/delete") {
+        pendingDeletes = 1;
+        return { deleted: true, sync_pending: true };
+      }
+      if (request.type === "leapmotor/trips/list") return { trips: [], can_end_trip: true, pending_deletes: pendingDeletes,
         active: endRequest ? null : { id: "live-trip", started_at: Date.now() / 1000 - 60 } };
       return [];
     } };
@@ -452,6 +456,13 @@ for (const name of CARDS) {
       if (endRequest?.trip_id !== "live-trip" || activeCard.shadowRoot.querySelector(".active.on")) fail("trips: 结束本段没有结算指定行程");
       else ok("trips: 结束本段使用当前行程 ID 并刷新状态");
     }
+    await activeCard._deleteTrip("live-trip");
+    const status = activeCard.shadowRoot.querySelector(".sync-status");
+    if (!status || status.hidden || !status.textContent.includes("自动重试")) fail("trips: 档案未确认时缺少删除待同步提示");
+    pendingDeletes = 0;
+    await activeCard._load();
+    if (!status?.hidden) fail("trips: 删除完成后待同步提示未清除");
+    else ok("trips: 待同步提示跟随档案确认结果");
     activeCard.remove();
     const route=window.document.createElement("leapmotor-trips");window.document.body.appendChild(route);
     const ts=Math.floor(Date.now()/1000)-3600;

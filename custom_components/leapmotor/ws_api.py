@@ -623,6 +623,7 @@ async def ws_list(hass: HomeAssistant, connection, msg: dict) -> None:
         "active": rec.active.summary() if rec.active is not None else None,
         "can_end_trip": bool(getattr(getattr(connection, "user", None), "is_admin", False)
                              and rec.vin == coord.vin and rec.can_finish_current(coord.state)),
+        "pending_deletes": len(rec.pending_deletes),
         "gaps": list(rec.gaps[-20:]),
     })
 
@@ -699,20 +700,18 @@ async def ws_delete(hass: HomeAssistant, connection, msg: dict) -> None:
         else:
             connection.send_error(msg["id"], "not_found", "行程记录尚未就绪")
         return
-    deleted = await rec.delete(msg["trip_id"])
-    archive = getattr(coord, "sync_archive", None)
-    if deleted and archive is not None and archive.ready:
-        try:
-            await hass.async_add_executor_job(archive.run, "delete_entity",
-                coord.sync_vehicle_id, "record", msg["trip_id"], "trip", True)
-        except ValueError as err:
-            if str(err) != "not_found":
-                archive.ready = False
-                log.warning("同步行程删除失败: %s", type(err).__name__)
-        except Exception as err:
-            archive.ready = False
-            log.warning("同步行程删除失败: %s", type(err).__name__)
+    if rec.vin != coord.vin:
+        _send_vehicle_error(hass, connection, msg)
+        return
+    try:
+        deleted = await rec.delete(msg["trip_id"], archive=getattr(coord, "sync_archive", None),
+                                   vehicle_id=getattr(coord, "sync_vehicle_id", ""), hass=hass)
+    except Exception as err:
+        log.warning("删除行程未能写入账本: %s", type(err).__name__)
+        connection.send_error(msg["id"], "storage_unavailable", "行程账本暂时无法写入")
+        return
     connection.send_result(msg["id"], {"deleted": deleted,
+                                         "sync_pending": msg["trip_id"] in rec.pending_deletes,
                                          "vin": rec.vin,
                                          "entry_id": coord.entry.entry_id})
 
@@ -729,7 +728,11 @@ async def ws_end_trip(hass: HomeAssistant, connection, msg: dict) -> None:
     if coord is None:
         _send_vehicle_error(hass, connection, msg)
         return
-    ended = await coord.async_end_trip(msg["trip_id"])
+    try:
+        ended = await coord.async_end_trip(msg["trip_id"])
+    except OSError:
+        connection.send_error(msg["id"], "storage_unavailable", "行程账本暂时无法写入，后台会自动重试")
+        return
     connection.send_result(msg["id"], {"ended": ended, "vin": coord.vin, "entry_id": coord.entry.entry_id})
 
 

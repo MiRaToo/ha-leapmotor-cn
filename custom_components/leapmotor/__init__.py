@@ -42,7 +42,7 @@ CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 # 前端模块: 把 www/ 下的六张卡片注册成全局卡片(用户无需手动放 www/ 或配资源)。
 # CARD_VERSION 与各自 JS 文件头里的同名常量保持一致(改 JS 记得一起升, 好让浏览器拿到新文件)。
 CARD_VERSION = "1.6.21"           # leapmotor-map.js
-TRIPS_CARD_VERSION = "1.6.29"     # leapmotor-trips.js
+TRIPS_CARD_VERSION = "1.6.30"     # leapmotor-trips.js
 CONTROL_CARD_VERSION = "1.9.79"   # leapmotor-control.js
 ENERGY_CARD_VERSION = "1.4.18"    # leapmotor-energy.js
 LASTWEEK_CARD_VERSION = "1.1.22"  # leapmotor-lastweek.js
@@ -275,7 +275,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             if coordinator.update_interval else DEFAULT_POLL_SECONDS),
     )
     await recorder.async_load()
-    await recorder.async_sync_discards(archive, coordinator.sync_vehicle_id)
+    await recorder.async_sync_pending(archive, coordinator.sync_vehicle_id)
+    # The paired phone already acquires _poll around its final grants check
+    # and manual trip completion. HA uses the same per-vehicle boundary.
+    coordinator._poll = recorder.transition_lock
     coordinator.trips = recorder
     entry.async_create_background_task(hass, coordinator.async_watch_trip_timeout(), "leapmotor trip timeout")
     # ── 官方逐日能耗缓存(getEC; 见 energy_daily.py)──

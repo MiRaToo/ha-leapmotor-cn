@@ -784,11 +784,17 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # ── 行程记录: 把这一帧喂给记录器(状态机/记账/轨迹都在里面)──
         if self.trips is not None and self.state is not None:
             try:
-                await self._async_expire_trip(now)
-                before = self._sync_group_marker("trip")
-                accepted = self.trips.process(self.state, now=now, reev=self.reev,
-                                              frame_received=state is not None and bool(state.raw))
-                await self._sync_associate_live_record("trip", now, before, include_observation=accepted)
+                async with self.trips.transition_lock:
+                    try:
+                        await self._async_expire_trip(now)
+                    except Exception as err:
+                        # A deferred write failure must not stop the in-memory
+                        # recorder from seeing a fresh frame in this same poll.
+                        log.warning("行程账本待重试: %s", type(err).__name__)
+                    before = self._sync_group_marker("trip")
+                    accepted = self.trips.process(self.state, now=now, reev=self.reev,
+                                                  frame_received=state is not None and bool(state.raw))
+                    await self._sync_associate_live_record("trip", now, before, include_observation=accepted)
             except Exception as err:  # noqa: BLE001
                 log.warning("行程记录处理异常: %s", err)
             # 存储占用统计: 给"行程统计"传感器的属性用(内部 60 秒缓存, 这里 5 分钟刷一次即可)
@@ -810,29 +816,39 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     async def async_watch_trip_timeout(self) -> None:
         while True:
             try:
-                await self._async_expire_trip(time.time())
+                async with self.trips.transition_lock:
+                    await self._async_expire_trip(time.time())
             except Exception as err:  # noqa: BLE001
                 log.warning("行程失联收尾失败: %s", type(err).__name__)
             await asyncio.sleep(15)
 
     async def _async_expire_trip(self, now: float) -> None:
-        if self.trips is None or self.trips.active is None:
+        if self.trips is None:
             return
         before = self._sync_group_marker("trip")
         if self.trips.expire(now):
             await self._sync_associate_live_record("trip", now, before, include_observation=False)
             self.async_update_listeners()
+        elif self.trips.has_pending_sync:
+            await self.trips.async_sync_pending(self.sync_archive, self.sync_vehicle_id, hass=self.hass)
 
     async def async_end_trip(self, trip_id: str) -> bool:
-        now = time.time()
-        before = self._sync_group_marker("trip")
-        if (self.trips is None or self.trips.vin != self.vin
-                or not self.trips.finish_current(trip_id, self.state, now)):
+        if self.trips is None or self.trips.vin != self.vin:
             return False
-        await self.trips.async_persist_finished(trip_id)
+        async with self.trips.transition_lock:
+            now = time.time()
+            before = self._sync_group_marker("trip")
+            if not self.trips.finish_current(trip_id, self.state, now):
+                return False
+            await self.async_commit_trip_end(trip_id, now, before)
+            return True
+
+    async def async_commit_trip_end(self, trip_id: str, now: float, before) -> None:
+        """Shared by HA card and paired phone, while holding the recorder lock."""
+        if trip_id != before[0]:
+            raise ValueError("conflict")
         await self._sync_associate_live_record("trip", now, before, include_observation=False)
         self.async_update_listeners()
-        return True
 
     def _sync_group_marker(self, kind: str) -> tuple[str | None, str | None]:
         recorder = getattr(self, "trips" if kind == "trip" else "charges", None)
@@ -846,8 +862,6 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     async def _sync_associate_live_record(self, kind: str, now: float, before=None, *, include_observation: bool = True) -> None:
         """Publish actual recorder transitions; never guess membership by a time window."""
         archive = getattr(self, "sync_archive", None)
-        if archive is None or not archive.ready:
-            return
         oid = (getattr(self, "_sync_last_observation_id", "") or None) if include_observation else None
         recorder = getattr(self, "trips" if kind == "trip" else "charges", None)
         if recorder is None:
@@ -855,10 +869,6 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         active = getattr(recorder, "_active" if kind == "trip" else "active", None)
         completed = getattr(recorder, "trips" if kind == "trip" else "sessions", [])
         identity = (lambda item: str(item.id)) if kind == "trip" else (lambda item: str(item.get("id") or ""))
-        if kind == "trip" and getattr(recorder, "discarded_trip_ids", None):
-            await recorder.async_sync_discards(archive, self.sync_vehicle_id)
-            if not archive.ready:
-                return
         groups = [(active, True)] if active is not None and oid else []
         if before is not None:
             previous_active, previous_tail = before
@@ -872,6 +882,7 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 item = next((item for item in reversed(completed) if identity(item) == previous_active), None)
                 if item is not None and previous_active != previous_tail:
                     groups.append((item, False))
+        links = []
         for item, recording in groups:
             if kind == "trip":
                 started, ended = item.started_at, item.ended_at
@@ -880,12 +891,19 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 started, ended = item.get("started_at"), item.get("ended_at")
                 partial = item.get("partial", False)
             phase = "recording" if recording else "partial" if partial else "completed"
+            links.append((identity(item), oid, phase,
+                          int(float(started)*1000) if started else None,
+                          int(float(ended)*1000) if ended else None))
+        vehicle_id = getattr(self, "sync_vehicle_id", "")
+        if kind == "trip" and hasattr(recorder, "async_sync_pending"):
+            await recorder.async_sync_pending(archive, vehicle_id, links, hass=self.hass)
+            return
+        if archive is None or not archive.ready:
+            return
+        for link in links:
             try:
                 await self.hass.async_add_executor_job(
-                    archive.run, "associate_observation", getattr(self, "sync_vehicle_id", ""),
-                    kind, identity(item), oid, phase,
-                    int(float(started)*1000) if started else None,
-                    int(float(ended)*1000) if ended else None)
+                    archive.run, "associate_observation", vehicle_id, kind, *link)
             except Exception as err:  # archive failure does not affect HA recording/control
                 archive.error = type(err).__name__
                 archive.ready = False
