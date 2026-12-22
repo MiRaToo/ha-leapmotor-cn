@@ -6,6 +6,7 @@ import hmac
 import json
 import logging
 import os
+import shutil
 import sqlite3
 import math
 import threading
@@ -96,6 +97,24 @@ def _install_ha_membership_view(c):
 class SyncArchive:
     """One ordered writer. On WAL volumes a separate reader serves bulk history."""
     _HISTORY = frozenset({"bootstrap", "observations", "records_page", "temperature_samples", "pull"})
+    # Seek by the primary key. A revision must have superseded the row at the
+    # frozen journal head. Use the same predicate when preparing a downgrade.
+    _FROZEN_ROWS = """
+        FROM changes ch
+        WHERE ch.vehicle_id=? AND ch.seq>? AND ch.seq<=?
+          AND (ch.op='capture_event.append'
+               OR (ch.op IN ('record.upsert','observation.upsert') AND NOT EXISTS (
+                 SELECT 1 FROM changes newer
+                 WHERE newer.vehicle_id=ch.vehicle_id AND newer.kind=ch.kind
+                   AND newer.entity_id=ch.entity_id AND newer.seq>ch.seq AND newer.seq<=?
+                   AND newer.op IN ('record.upsert','record.delete','observation.delete')
+                   AND (newer.op='observation.delete')=(ch.op='observation.upsert')
+               )))
+        ORDER BY ch.seq
+    """
+    _ROLLBACK_SESSIONS = 8
+    _ROLLBACK_CHANGES = 360_000
+    _ROLLBACK_SECONDS = 0.75
 
     def __init__(self, path: str | Path, *, compact_memberships: bool = False, ha_compat: bool = False):
         self.path = str(path)
@@ -107,6 +126,7 @@ class SyncArchive:
         self._reader = ThreadPoolExecutor(max_workers=1, thread_name_prefix="leapmotor-history")
         self._local = threading.local()
         self._wal = False
+        self._unfinished = {}
         self._conn: sqlite3.Connection | None = None
         self.ready = False
         self.error = ""
@@ -222,9 +242,9 @@ class SyncArchive:
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='record_membership_appends'"
         ).fetchone())
         self._upgrade_journal(c)
-        # Old releases expire unfamiliar snapshots on open. Retain materialized
-        # pages during an upgrade, and let a downgrade cleanly request bootstrap.
-        c.execute("DELETE FROM snapshots WHERE items NOT IN ('[]','seek-v1')")
+        # Materialized pages and in-flight pages from both seek versions survive
+        # restart. Old readers safely expire unconverted seek snapshots on open.
+        c.execute("DELETE FROM snapshots WHERE items NOT IN ('[]','seek-v1','seek-v2')")
         for key in ("source_id", "dataset_id", "cursor_secret"):
             if c.execute("SELECT 1 FROM metadata WHERE k=?", (key,)).fetchone() is None:
                 c.execute("INSERT INTO metadata VALUES(?,?)", (key, uuid.uuid4().hex if key != "cursor_secret" else os.urandom(32).hex()))
@@ -260,17 +280,63 @@ class SyncArchive:
                               ((json.loads(row[4]).get("kind", ""), row[0], row[3]) for row in rows))
                 last = tuple(rows[-1])[:4]
 
-    def close(self) -> None:
+    def _prepare_rollback(self, c):
+        """Best effort only. Never build a full snapshot in a page request."""
+        if not self._unfinished or self.path == ":memory:" or c.in_transaction:
+            return
+        now = int(time.time())
+        deadline = time.monotonic() + self._ROLLBACK_SECONDS
+        c.execute("PRAGMA busy_timeout=0")
+        c.set_progress_handler(lambda: time.monotonic() >= deadline, 4096)
+        try:
+            # Existing legacy snapshots also count against the disk allowance,
+            # so repeated restart cycles cannot keep allocating a fresh budget.
+            used = c.execute("SELECT COALESCE(SUM(head_seq),0) FROM snapshots "
+                             "WHERE items='[]' AND expires>=?", (now,)).fetchone()[0]
+            remaining = min(self._ROLLBACK_CHANGES, 2 * self._ROLLBACK_CHANGES - used)
+            for sid in reversed(self._unfinished):
+                if remaining <= 0 or time.monotonic() >= deadline:
+                    break
+                with c:
+                    c.execute("BEGIN IMMEDIATE")
+                    row = c.execute("SELECT vehicle_id,head_seq FROM snapshots WHERE snapshot_id=? "
+                                    "AND items='seek-v2' AND expires>=?", (sid, now)).fetchone()
+                    if not row or row[1] > remaining:
+                        continue
+                    vid, head = row
+                    # Leave room for the mapping, its index, WAL and checkpoint.
+                    if shutil.disk_usage(Path(self.path).parent).free < 320 * head + 16 * 1024**2:
+                        continue
+                    c.execute("INSERT INTO snapshot_items(snapshot_id,ordinal,seq) "
+                              "SELECT ?,ROW_NUMBER() OVER (ORDER BY ch.seq)-1,ch.seq " + self._FROZEN_ROWS,
+                              (sid, vid, 0, head, head))
+                    c.execute("UPDATE snapshots SET items='[]' WHERE snapshot_id=?", (sid,))
+                remaining -= head
+        finally:
+            c.set_progress_handler(None, 0)
+
+    def close(self, *, preserve_pages=True) -> None:
+        normal = preserve_pages and self.ready
         self.ready = False
         if self._wal:
             self._wal = False
             self._reader.submit(self._close_reader).result()
         if self._conn:
-            self._conn.close(); self._conn = None
+            try:
+                if normal:
+                    self._prepare_rollback(self._conn)
+            except Exception as err:
+                # sqlite3 and SQLCipher have distinct error classes. A failed
+                # transaction leaves a seek snapshot for this version to retry.
+                logging.getLogger(__name__).warning("旧版续传准备未完成 (%s)", type(err).__name__)
+            finally:
+                self._unfinished.clear()
+                self._conn.close()
+                self._conn = None
 
     def recover(self):
         """Reopen after an archive I/O failure; emit recovery facts in the new connection."""
-        self.close(); self.open(); self.add_recovery_events()
+        self.close(preserve_pages=False); self.open(); self.add_recovery_events()
 
     def add_recovery_events(self):
         c=self._c(); now=int(time.time()*1000)
@@ -833,9 +899,9 @@ class SyncArchive:
         with c:
             c.execute("DELETE FROM snapshots WHERE expires < ?", (now,))
             head = c.execute("SELECT COALESCE(MAX(seq),0) FROM changes WHERE vehicle_id=?", (vid,)).fetchone()[0]
-            c.execute("INSERT INTO snapshots VALUES(?,?,?,?,?)", (sid, vid, head, now + 1800, "seek-v1"))
+            c.execute("INSERT INTO snapshots VALUES(?,?,?,?,?)", (sid, vid, head, now + 1800, "seek-v2"))
         return self._token({"source_id": self._meta("source_id"), "dataset_id": self._meta("dataset_id"),
-                            "vehicle_id": vid, "view": "bootstrap", "snapshot_id": sid, "after": 0})
+                            "vehicle_id": vid, "view": "bootstrap", "snapshot_id": sid, "after": 0, "offset": 0})
 
     def bootstrap(self, vid, page_token=None, limit=100):
         c = self._c()
@@ -856,6 +922,9 @@ class SyncArchive:
         after = token.get(key)
         if type(after) is not int or not 0 <= after <= head:
             raise ValueError("invalid_cursor")
+        convertible = snap["items"] == "seek-v2"
+        if convertible and (type(token.get("offset")) is not int or not 0 <= token["offset"] <= after):
+            raise ValueError("invalid_cursor")
         lim = min(max(int(limit), 1), 200)
         if legacy:
             # A client may be partway through a materialized v0.4.0 snapshot.
@@ -865,22 +934,7 @@ class SyncArchive:
                 WHERE si.snapshot_id=? AND si.ordinal>=? ORDER BY si.ordinal LIMIT ?
             """, (vid, sid, after, lim + 1))
         else:
-            # The (vehicle_id, seq) primary key seeks directly to the next range.
-            # Immutable event IDs never change. A newer version must be visible
-            # at this snapshot's head, not merely at the current database head.
-            rows = c.execute("""
-                SELECT ch.* FROM changes ch
-                WHERE ch.vehicle_id=? AND ch.seq>? AND ch.seq<=?
-                  AND (ch.op='capture_event.append'
-                       OR (ch.op IN ('record.upsert','observation.upsert') AND NOT EXISTS (
-                         SELECT 1 FROM changes newer
-                         WHERE newer.vehicle_id=ch.vehicle_id AND newer.kind=ch.kind
-                           AND newer.entity_id=ch.entity_id AND newer.seq>ch.seq AND newer.seq<=?
-                           AND newer.op IN ('record.upsert','record.delete','observation.delete')
-                           AND (newer.op='observation.delete')=(ch.op='observation.upsert')
-                       )))
-                ORDER BY ch.seq LIMIT ?
-            """, (vid, after, head, head, lim + 1))
+            rows = c.execute("SELECT ch.* " + self._FROZEN_ROWS + " LIMIT ?", (vid, after, head, head, lim + 1))
         page, size, more = [], 2, False
         for row in rows:
             if len(page) == lim:
@@ -900,6 +954,15 @@ class SyncArchive:
             page.append(item)
             size += item_size
             after = after + 1 if legacy else row["seq"]
+        if convertible:
+            # Pages are serialized on the history worker. Close drains that
+            # worker before consulting this bounded, most-recent-first list.
+            self._unfinished.pop(sid, None)
+            if more:
+                self._unfinished[sid] = None
+                if len(self._unfinished) > self._ROLLBACK_SESSIONS:
+                    self._unfinished.pop(next(iter(self._unfinished)))
+                token["offset"] += len(page)
         if more:
             next_page = self._token({**token, key: after})
             cursor = None

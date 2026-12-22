@@ -6,10 +6,11 @@ import random
 import sqlite3
 from threading import Event
 import time
+from types import SimpleNamespace
 
 import pytest
 
-from test_sync_archive import SyncArchive
+from test_sync_archive import SyncArchive, _MODULE as archive_module
 
 
 @contextmanager
@@ -95,6 +96,151 @@ def test_upgrade_keeps_inflight_materialized_and_seek_snapshots(tmp_path):
             assert len(rows) == 5
             assert [r["data"]["observation_id"] for r in rows if r["entity_type"] == "observation"] == ids[1:]
             assert a.run("pull", vid, page["cursor"])["changes"][0]["entity_id"] == ids[-1]
+
+
+def test_partial_page_downgrade_uses_signed_row_offset_not_journal_sequence(tmp_path):
+    path = tmp_path / "history.sqlite"
+    with opened(path) as a:
+        one, two = [a.run("ensure_vehicle", vin) for vin in ("ONE", "TWO")]
+        for i in range(5):
+            a.run("put_record", one, "trip", "same", {"revision": i + 1})
+        # Revisions create gaps and the byte limit shortens the page even when
+        # the requested item count would fit the whole journal.
+        ids = [a.run("ingest", one, "signal_map", {"1204": "x" * 290000}, {"sts": n}, n) for n in range(1, 5)]
+        first = a.run("bootstrap", one, None, 200)
+        second = a.run("bootstrap", one, first["next_page_token"], 200)
+        body = a._executor.submit(a._untoken, second["next_page_token"]).result()
+        assert body["after"] == 9 and body["offset"] == 5
+        assert set(body) == {"after", "offset", "snapshot_id", "view", "source_id", "dataset_id", "vehicle_id"}
+        for offset in (None, -1, False, 10):
+            invalid = a._executor.submit(a._token, {**body, "offset": offset}).result()
+            with pytest.raises(ValueError, match="invalid_cursor"):
+                a.run("bootstrap", one, invalid)
+        with pytest.raises(ValueError, match="invalid_cursor"):
+            a.run("bootstrap", two, second["next_page_token"])
+        a.run("delete_entity", one, "observation", ids[-1])
+        a.run("put_record", one, "trip", "same", {"revision": 6})
+    with sqlite3.connect(path) as c:
+        assert c.execute("SELECT items FROM snapshots WHERE snapshot_id=?", (body["snapshot_id"],)).fetchone() == ("[]",)
+        assert c.execute("SELECT ordinal,seq FROM snapshot_items ORDER BY ordinal").fetchall() == list(enumerate(range(5, 14)))
+    c.close()
+    with opened(path) as a:
+        # Old clients sign the next offset without an 'after' field.
+        third = a.run("bootstrap", one, second["next_page_token"], 200)
+        body = a._executor.submit(a._untoken, third["next_page_token"]).result()
+        body.pop("after", None)
+        final = a.run("bootstrap", one, a._executor.submit(a._token, body).result(), 200)
+        items = [item for page in (first, second, third, final) for item in page["items"]]
+        assert [item["data"]["observation_id"] for item in items if item["entity_type"] == "observation"] == ids
+        assert [change["op"] for change in a.run("pull", one, final["cursor"])["changes"]] == [
+            "observation.delete", "record.upsert"]
+
+
+@pytest.mark.parametrize("failure", ["abort", "space", "limit", "busy", "time", "recovery", "deleted", "expired"])
+def test_rollback_preparation_is_bounded_and_never_publishes_partial_maps(tmp_path, monkeypatch, failure):
+    path = tmp_path / "history.sqlite"
+    a = SyncArchive(path)
+    a.open()
+    blocker = sqlite3.connect(path)
+    try:
+        vid = a.ensure_vehicle("ONE")
+        ids = [a.ingest(vid, "signal_map", {"1204": n}, {"sts": n}, n) for n in range(1, 131)]
+        first = a.bootstrap(vid, None, 1)
+        token = first["next_page_token"]
+        c = a._c()
+        if failure == "abort":
+            # Fail after the dense INSERT, before switching readers to it.
+            c.execute("CREATE TEMP TRIGGER fail BEFORE UPDATE OF items ON snapshots "
+                      "BEGIN SELECT RAISE(ABORT,'simulated disk error'); END")
+        elif failure == "space":
+            monkeypatch.setattr(archive_module, "shutil", SimpleNamespace(disk_usage=lambda _: SimpleNamespace(free=1024)))
+        elif failure == "limit":
+            monkeypatch.setattr(a, "_ROLLBACK_CHANGES", 1)
+        elif failure == "busy":
+            blocker.execute("BEGIN IMMEDIATE")
+        elif failure == "time":
+            ticks = iter([0, 0])
+            monkeypatch.setattr(archive_module, "time", SimpleNamespace(
+                time=time.time, monotonic=lambda: next(ticks, 1e6)))
+        elif failure == "recovery":
+            a.recover()
+        elif failure in ("expired", "deleted"):
+            with c:
+                c.execute("UPDATE snapshots SET expires=0" if failure == "expired" else "DELETE FROM snapshots")
+        a.close()
+        blocker.rollback()
+        assert not blocker.execute("SELECT 1 FROM snapshot_items").fetchone()
+        assert not blocker.execute("SELECT 1 FROM snapshots WHERE items='[]'").fetchone()
+        assert blocker.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+        assert not blocker.execute("PRAGMA foreign_key_check").fetchall()
+        a.open()
+        if failure in ("expired", "deleted"):
+            with pytest.raises(ValueError, match="snapshot_expired"):
+                a.bootstrap(vid, token)
+        else:
+            items = first["items"]
+            while token:
+                page = a.bootstrap(vid, token)
+                items.extend(page["items"])
+                token = page["next_page_token"]
+            assert [item["data"]["observation_id"] for item in items if item["entity_type"] == "observation"] == ids
+    finally:
+        blocker.close()
+        a.close()
+        a.shutdown()
+
+
+def test_only_recent_unfinished_pages_consume_the_close_budget(tmp_path):
+    path = tmp_path / "history.sqlite"
+    with opened(path) as a:
+        vid = a.run("ensure_vehicle", "ONE")
+        a.run("ingest", vid, "signal_map", {"1204": 1}, {"sts": 1}, 1)
+        a._ROLLBACK_SESSIONS = 3
+        a._ROLLBACK_CHANGES = 4
+        pages = [a.run("bootstrap", vid, None, 1) for _ in range(10)]
+        tokens = [page["next_page_token"] for page in pages]
+        ids = [a._executor.submit(a._untoken, token).result()["snapshot_id"] for token in tokens]
+        assert not a.run("bootstrap", vid, tokens[-1], 1)["has_more"]
+        # Completing an evicted session must leave the two most recent ones.
+        assert a.run("bootstrap", vid, tokens[0], 1)["cursor"]
+        assert len(a._unfinished) == 2
+    with sqlite3.connect(path) as c:
+        assert {row[0] for row in c.execute("SELECT snapshot_id FROM snapshots WHERE items='[]'")} == set(ids[-3:-1])
+        assert c.execute("SELECT COUNT(*) FROM snapshot_items").fetchone()[0] == 4
+    c.close()
+
+    # Repeated restarts cannot use a full new budget while old mappings remain.
+    for _ in range(3):
+        with opened(path) as a:
+            a._ROLLBACK_CHANGES = 4
+            for _ in range(3):
+                assert a.run("bootstrap", vid, None, 1)["has_more"]
+    with sqlite3.connect(path) as c:
+        assert c.execute("SELECT COUNT(*) FROM snapshot_items").fetchone()[0] == 8
+    c.close()
+
+
+def test_prior_seek_tokens_without_offset_continue_after_restart(tmp_path):
+    path = tmp_path / "history.sqlite"
+    a = SyncArchive(path)
+    a.open()
+    try:
+        vid = a.ensure_vehicle("ONE")
+        for i in range(3):
+            a.ingest(vid, "signal_map", {"1204": i}, {"sts": i + 1}, i + 1)
+        first = a.bootstrap(vid, limit=1)
+        body = a._untoken(first["next_page_token"])
+        del body["offset"]
+        with a._c() as c:
+            c.execute("UPDATE snapshots SET items='seek-v1' WHERE snapshot_id=?", (body["snapshot_id"],))
+        prior = a._token(body)
+    finally:
+        a.close()
+        a.shutdown()
+    with opened(path) as a:
+        page = a.run("bootstrap", vid, prior, 1)
+        assert page["items"][0]["entity_type"] == "capture_event"
+        assert len(a.run("bootstrap", vid, page["next_page_token"], 10)["items"]) == 4
 
 
 def test_stalled_read_keeps_snapshot_but_does_not_block_other_vin_or_writes(tmp_path, monkeypatch):
