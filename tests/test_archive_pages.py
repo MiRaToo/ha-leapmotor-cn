@@ -155,3 +155,63 @@ def test_legacy_batch_skips_tombstones_and_never_resurrects_on_sample_removal(tm
         assert [r["record_id"] for r in a.run("records_page", one)["records"]] == ["1", "401"]
         with pytest.raises(ValueError, match="not_found"):
             a.run("delete_entity", one, "record", "1201", "trip")
+
+
+@pytest.mark.parametrize("missing_column", [True, False])
+def test_pre_kind_and_interrupted_upgrade_preserve_old_group_domains(tmp_path, missing_column):
+    path = tmp_path / "upgrade.sqlite"
+    with opened(path) as a:
+        vids = [a.run("ensure_vehicle", name) for name in ("ONE", "TWO")]
+        for vid in vids:
+            for n in range(310):
+                a.run("put_record", vid, "trip", "same", {"revision": n})
+            a.run("put_record", vid, "charge", "same", {"revision": 10})
+            a.run("delete_entity", vid, "record", "same", "charge")
+            a.run("ingest", vid, "signal_map", {"1319": 12}, {"sts": 1}, 4)
+    with sqlite3.connect(path) as c:
+        c.execute("DROP INDEX changes_revisions")
+        if missing_column:
+            c.execute("ALTER TABLE changes DROP COLUMN kind")
+        else:
+            c.execute("UPDATE changes SET kind='' WHERE seq>1")
+        # A malformed late legacy entry must roll back all prior batches and DDL.
+        row = c.execute("SELECT rowid,data FROM changes WHERE op='record.delete' ORDER BY vehicle_id DESC").fetchone()
+        c.execute("UPDATE changes SET data='invalid' WHERE rowid=?", (row[0],))
+    c.close()
+    a = SyncArchive(path)
+    try:
+        with pytest.raises(ValueError):
+            a.run("open")
+        assert not a.ready
+    finally:
+        a.shutdown()
+    with sqlite3.connect(path) as c:
+        assert not c.execute("SELECT 1 FROM sqlite_master WHERE name='changes_revisions'").fetchone()
+        assert ("kind" not in [col[1] for col in c.execute("PRAGMA table_info(changes)")]) == missing_column
+        if not missing_column:
+            assert c.execute("SELECT COUNT(*) FROM changes WHERE kind!=''").fetchone()[0] == 2
+        c.execute("UPDATE changes SET data=? WHERE rowid=?", (row[1], row[0]))
+    c.close()
+    with opened(path) as a:
+        for vid in vids:
+            page = a.run("bootstrap", vid)
+            rows = [item["data"] for item in page["items"] if item["entity_type"] == "record"]
+            assert len(rows) == 1 and rows[0]["kind"] == "trip" and rows[0]["revision"] == 309
+            assert len(page["items"]) == 3
+
+
+@pytest.mark.parametrize("phase", ["completed", "partial"])
+def test_late_delivery_never_reopens_a_closed_group(tmp_path, phase):
+    with opened(tmp_path / "history.sqlite") as a:
+        vid = a.run("ensure_vehicle", "ONE")
+        first, other = [a.run("ingest", vid, "signal_map", {"1319": 7}, {"sts": n}, n) for n in (4, 5)]
+        group = (vid, "trip", "one")
+        assert a.run("associate_observation", *group, first, "recording", 4)
+        assert a.run("associate_observation", *group, None, phase, 4, 8)
+        cursor = a.run("bootstrap", vid)["cursor"]
+        assert not a.run("associate_observation", *group, first, "recording", 4)
+        assert not a.run("pull", vid, cursor)["changes"]
+        assert a.run("associate_observation", *group, other, "recording", 4)
+        row, = a.run("records_page", vid)["records"]
+        assert row["phase"] == phase and row["boundary_hint"]["ended_at_ms"] == 8
+        assert a.run("membership_page", *group)["observation_ids"] == [first, other]

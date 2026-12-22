@@ -157,8 +157,17 @@ class SyncArchive:
     def open(self) -> None:
         Path(self.path).parent.mkdir(parents=True, exist_ok=True)
         c = self._connect()
+        try:
+            self._initialize(c)
+        except BaseException:
+            self._conn = None
+            self.ready = False
+            c.close()
+            raise
+
+    def _initialize(self, c):
         c.execute("PRAGMA foreign_keys=ON")
-        self._wal = c.execute("PRAGMA journal_mode=WAL").fetchone()[0].lower() == "wal"
+        wal = c.execute("PRAGMA journal_mode=WAL").fetchone()[0].lower() == "wal"
         c.executescript("""
         CREATE TABLE IF NOT EXISTS metadata(k TEXT PRIMARY KEY,v TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS vehicles(vehicle_id TEXT PRIMARY KEY,vin TEXT UNIQUE NOT NULL,display_name TEXT NOT NULL DEFAULT '',entry_id TEXT NOT NULL DEFAULT '',device_id TEXT NOT NULL DEFAULT '');
@@ -168,7 +177,7 @@ class SyncArchive:
         CREATE TABLE IF NOT EXISTS record_memberships(vehicle_id TEXT NOT NULL,kind TEXT NOT NULL,record_id TEXT NOT NULL,membership_revision INTEGER NOT NULL CHECK(membership_revision>=1),coverage TEXT NOT NULL CHECK(coverage IN ('complete','partial','unavailable')),observation_count INTEGER NOT NULL CHECK(observation_count>=0),snapshot_id TEXT NOT NULL UNIQUE,created_at_ms INTEGER NOT NULL,PRIMARY KEY(vehicle_id,kind,record_id,membership_revision));
         CREATE TABLE IF NOT EXISTS record_membership_items(vehicle_id TEXT NOT NULL,kind TEXT NOT NULL,record_id TEXT NOT NULL,membership_revision INTEGER NOT NULL,ordinal INTEGER NOT NULL,observation_id TEXT NOT NULL,PRIMARY KEY(vehicle_id,kind,record_id,membership_revision,ordinal),UNIQUE(vehicle_id,kind,record_id,membership_revision,observation_id));
         CREATE TABLE IF NOT EXISTS capture_events(event_id TEXT PRIMARY KEY,vehicle_id TEXT NOT NULL REFERENCES vehicles(vehicle_id),data TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS changes(vehicle_id TEXT NOT NULL,seq INTEGER NOT NULL,commit_id TEXT NOT NULL,op TEXT NOT NULL,entity_id TEXT NOT NULL,data TEXT NOT NULL,PRIMARY KEY(vehicle_id,seq));
+        CREATE TABLE IF NOT EXISTS changes(vehicle_id TEXT NOT NULL,seq INTEGER NOT NULL,commit_id TEXT NOT NULL,op TEXT NOT NULL,entity_id TEXT NOT NULL,data TEXT NOT NULL,kind TEXT NOT NULL DEFAULT '',PRIMARY KEY(vehicle_id,seq));
         CREATE TABLE IF NOT EXISTS snapshots(snapshot_id TEXT PRIMARY KEY,vehicle_id TEXT NOT NULL,head_seq INTEGER NOT NULL,expires INTEGER NOT NULL,items TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS snapshot_items(snapshot_id TEXT NOT NULL REFERENCES snapshots(snapshot_id) ON DELETE CASCADE,ordinal INTEGER NOT NULL,seq INTEGER NOT NULL,PRIMARY KEY(snapshot_id,ordinal));
         CREATE TABLE IF NOT EXISTS legacy_imports(vehicle_id TEXT NOT NULL,kind TEXT NOT NULL,record_id TEXT NOT NULL,PRIMARY KEY(vehicle_id,kind,record_id));
@@ -212,19 +221,7 @@ class SyncArchive:
         self._has_appends = bool(c.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='record_membership_appends'"
         ).fetchone())
-        # Versioned immutable journal payloads let snapshots store small references,
-        # rather than duplicate and reparse the entire raw archive on every page.
-        if "kind" not in {row[1] for row in c.execute("PRAGMA table_info(changes)")}:
-            c.execute("ALTER TABLE changes ADD COLUMN kind TEXT NOT NULL DEFAULT ''")
-            for row in c.execute("SELECT vehicle_id,seq,data FROM changes WHERE op LIKE 'record.%'").fetchall():
-                c.execute("UPDATE changes SET kind=? WHERE vehicle_id=? AND seq=?",
-                          (json.loads(row["data"]).get("kind", ""), row["vehicle_id"], row["seq"]))
-        # Samples and capture events are inserted once. Only record revisions
-        # and tombstones can supersede a prior journal entry. This partial index
-        # leaves the two high-volume append streams out of the secondary tree.
-        c.execute("""CREATE INDEX IF NOT EXISTS changes_revisions
-                     ON changes(vehicle_id,kind,entity_id,seq,op)
-                     WHERE op IN ('record.upsert','record.delete','observation.delete')""")
+        self._upgrade_journal(c)
         # Old releases expire unfamiliar snapshots on open. Retain materialized
         # pages during an upgrade, and let a downgrade cleanly request bootstrap.
         c.execute("DELETE FROM snapshots WHERE items NOT IN ('[]','seek-v1')")
@@ -235,10 +232,38 @@ class SyncArchive:
         self._dataset = c.execute("SELECT v FROM metadata WHERE k='dataset_id'").fetchone()[0]
         c.commit(); self._conn = c; self.ready = True
         self._backfill_memberships(c); c.commit()
+        self._wal = wal
+
+    @staticmethod
+    def _upgrade_journal(c):
+        """Repair interrupted older kind migrations before serving any pages."""
+        if c.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name='changes_revisions'").fetchone():
+            return
+        with c:
+            c.execute("BEGIN IMMEDIATE")
+            if "kind" not in {row[1] for row in c.execute("PRAGMA table_info(changes)")}:
+                c.execute("ALTER TABLE changes ADD COLUMN kind TEXT NOT NULL DEFAULT ''")
+            # Samples and events are immutable. Only record revisions and
+            # tombstones can supersede a journal entry. Keep this index small.
+            c.execute("""CREATE INDEX changes_revisions ON changes(vehicle_id,kind,entity_id,seq,op)
+                         WHERE op IN ('record.upsert','record.delete','observation.delete')""")
+            # The original ALTER could commit before the field was populated.
+            # Scan just the sparse index, without retaining old payloads in RAM.
+            last = ("", "", "", 0)
+            while rows := c.execute("""
+                SELECT vehicle_id,kind,entity_id,seq,data FROM changes INDEXED BY changes_revisions
+                WHERE op IN ('record.upsert','record.delete','observation.delete')
+                  AND kind='' AND op!='observation.delete' AND (vehicle_id,kind,entity_id,seq)>(?,?,?,?)
+                ORDER BY vehicle_id,kind,entity_id,seq LIMIT 256
+            """, last).fetchall():
+                c.executemany("UPDATE changes SET kind=? WHERE vehicle_id=? AND seq=?",
+                              ((json.loads(row[4]).get("kind", ""), row[0], row[3]) for row in rows))
+                last = tuple(rows[-1])[:4]
 
     def close(self) -> None:
         self.ready = False
         if self._wal:
+            self._wal = False
             self._reader.submit(self._close_reader).result()
         if self._conn:
             self._conn.close(); self._conn = None
@@ -477,14 +502,20 @@ class SyncArchive:
                 cur=c.execute("INSERT OR IGNORE INTO record_observations VALUES(?,?,?,?,?)",(vid,kind,record_id,observation_id,ordinal))
                 linked = bool(cur.rowcount)
             boundary={"source":"HA grouping hint","started_at_ms":started_at_ms,"ended_at_ms":ended_at_ms}
-            if not linked and old:
-                previous=json.loads(old[0])
-                if (previous.get("phase")==phase and previous.get("boundary_hint")==boundary
-                        and self._current_membership(c,vid,kind,record_id)):
+            previous = json.loads(old["data"]) if old else {}
+            if phase == "recording" and previous.get("phase") in ("completed", "partial"):
+                # An interrupted delivery may replay a prior active sample after
+                # its closing boundary committed. Preserve the terminal phase.
+                if not linked:
                     return False
-            rev=(int(json.loads(old[0]).get("revision",0))+1) if old else 1
-            data={"record_id":record_id,"kind":kind,"phase":phase,"revision":rev,"algorithm_version":"ha-grouping-v1","legacy_source":json.loads(old[0]).get("legacy_source") if old else None,"boundary_hint":boundary}
+                phase = previous["phase"]
+                boundary = previous.get("boundary_hint")
             membership=self._current_membership(c,vid,kind,record_id)
+            if (not linked and old and previous.get("phase") == phase
+                    and previous.get("boundary_hint") == boundary and membership):
+                return False
+            rev = int(previous.get("revision", 0)) + 1
+            data={"record_id":record_id,"kind":kind,"phase":phase,"revision":rev,"algorithm_version":"ha-grouping-v1","legacy_source":previous.get("legacy_source"),"boundary_hint":boundary}
             if self.compact_memberships and linked and (membership is not None or ordinal == 0):
                 self._append_membership(c, vid, kind, record_id, membership, observation_id)
             elif linked or membership is None:
