@@ -59,6 +59,7 @@
 - `freshness` 同时考虑云端采集与车辆实际报告时间。存在有效报告时间时，新采集的旧帧不能重新获得新鲜状态。
 
 - `info` 报告实例、协议兼容范围、重新认证提示和汇总状态。不能根据多车汇总判断当前车辆正在采集。
+- 0.4.1 起，完整与仅记录配对的 `info` 可返回 `backend_version`、`deployment`（`ha`、`docker` 或 `studio`）和 `managed_updates`（布尔值）。旧版本缺少字段时，手机只提示如何核查。升级操作需要独立管理令牌，设备令牌没有部署权限。
 - `vehicles` 提供车辆基本信息、`grants`、`commandRights`、`abilities`、`abilitySource`、`hvac`、`backendAccess` 等。手机必须结合当前权限显示入口。通过 `capabilities` 进一步判断动作是否可用及原因。部分授权不会获得完整车辆能力。
 - 有里程授权时可附带 `recording`。字段 `enabled` 表示自动记录配置，`collecting` 表示当前能否确认正在采集，`archiveReady` 表示本车档案可用。`lastSampleAt` 是最近一次有效新增观测在后端的接收时间，`gapCount` 是已检测的采集中断数。无法确认用 null。可选错误 `problem` 只允许 upstream_auth、rate_limited、archive_unavailable、unavailable 或 null。独立后端在自动关闭记录后可附带 `pauseReason`，仅在 `enabled=false` 时有效。取值为 `forbidden`（失去里程权限）、`vehicle_unavailable`（车辆不可用）或 `logout`（退出账号）。旧服务缺少 recording 时请保留未知状态。
 - `state` 接受可选布尔 `refresh`。返回车端原始上报 `reportedAt`、旧车采集回退 `recordingFallbackAt`、车况时间 `updatedAt`、服务接收 `receivedAt` 和位置、里程、控制可见性。新协议的时间戳以 UTC 毫秒计。未知测量使用 null，明确的零仍然有效。位置和里程权限变化后不得使用旧缓存补齐。
