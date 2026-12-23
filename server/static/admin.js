@@ -43,7 +43,6 @@ function node(tag, text, css) {
 function clearCode() {
   clearTimeout(expiry);
   $('ticket').hidden = true;
-  $('manual-fields').open = false;
   $('device-result').hidden = true;
   $('make-code').textContent = '生成一次性配对码';
   $('invitation').value = '';
@@ -51,7 +50,7 @@ function clearCode() {
   validUntil = 0;
   $('copy-link').hidden = $('link-help').hidden = $('manual-link').hidden = $('open-app').hidden = true;
   $('studio-help').hidden = true;
-  $('studio-token-tip').hidden = true;
+  $('token-step').hidden = $('studio-token-tip').hidden = true;
   $('link-value').value = '';
   $('open-app').removeAttribute('href');
 }
@@ -830,18 +829,23 @@ bind($('invite'), 'submit', async () => {
     if (link.length <= 4096) {
       pairingLink = link;
       $('open-app').href = link;
-      $('studio-help').hidden = !target.studio;
+      $('manual-link').hidden = false;
+      $('link-value').value = link;
       $('open-app').hidden = $('copy-link').hidden = $('link-help').hidden = false;
     }
   }
   $('make-code').textContent = '重新生成配对码';
-  $('manual-fields').open = !pairingLink;
+  $('token-step').hidden = !studio;
+  $('studio-help').hidden = !target.studio;
+  $('studio-token-tip').hidden = !studio || target.studio;
+  $('code-help').textContent = pairingLink ? '已自动填好就跳过。只有配对码一栏为空时才需要复制。' :
+    '复制到 App 的「一次性配对码」栏。';
   $('address-label').hidden = !target.address;
+  $('address-title').textContent = pairingLink ? '备用地址（链接无法识别时使用）' : '服务地址';
   $('manual-help').hidden = !!pairingLink;
-  $('studio-token-tip').hidden = !studio || !$('studio-help').hidden;
-  $('manual-help').textContent = target.address ? '请填写下方地址和配对码。' : studio
-    ? '在地址栏填自己创空间的主页地址，再粘贴下方配对码。'
-    : '在地址栏填手机能访问的 HTTPS 服务地址，再粘贴下方配对码。';
+  $('manual-help').textContent = target.address ? '在 App 的地址栏填写下方服务地址。' : studio
+    ? '在 App 第一栏填写自己的创空间主页地址。'
+    : '在 App 第一栏填写手机能访问的 HTTPS 服务地址。';
   expiry = setTimeout(() => {
     clearCode();
     updateGuide();
@@ -859,16 +863,21 @@ bind($('copy-link'), 'click', async () => {
     if (link === pairingLink) report('配对链接已复制。请仅在本人的 LeapMore 中粘贴。');
   } catch {
     if (link !== pairingLink || !ticketActive()) return;
-    $('manual-link').hidden = false;
-    $('link-value').value = link;
     $('link-value').select();
     report('浏览器无法直接复制，请复制选中的配对链接。');
   }
 });
 bind($('copy'), 'click', async () => {
   if (!ticketActive()) return;
-  try { await navigator.clipboard.writeText($('invitation').value); report('配对码已复制，请仅在本人的 LeapMore 中使用。'); }
-  catch { $('invitation').select(); report('请复制选中的配对码。'); }
+  const code = $('invitation').value;
+  try {
+    await navigator.clipboard.writeText(code);
+    if (code === $('invitation').value) report('配对码已复制，请仅在本人的 LeapMore 中使用。');
+  } catch {
+    if (code !== $('invitation').value || !ticketActive()) return;
+    $('invitation').select();
+    report('请复制选中的配对码。');
+  }
 });
 bind($('check-device'), 'click', async () => {
   const code = $('invitation').value;

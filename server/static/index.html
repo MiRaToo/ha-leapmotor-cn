@@ -231,30 +231,41 @@
             <div id="ticket" hidden>
               <h3>在手机上完成连接</h3>
               <small id="expiry"></small>
+              <p id="phone-path"></p>
               <ol class="phone-steps">
-                <li id="phone-path"></li>
                 <li>
-                  <span id="link-help" hidden>复制配对链接，粘贴到 App 的地址栏，自动填好地址和配对码。仅在自己的手机上使用。</span>
-                  <span id="manual-help" hidden></span>
-                  <div class="row">
-                    <button type="button" id="copy-link" hidden>复制配对链接</button>
-                    <a id="open-app" hidden>打开 App ↗</a>
+                  <div id="manual-link" hidden>
+                    <label for="link-value">配对链接</label>
+                    <div class="pair-field">
+                      <input id="link-value" readonly autocomplete="off" spellcheck="false">
+                      <button type="button" id="copy-link" class="secondary pair-copy" hidden>复制配对链接</button>
+                    </div>
+                    <small id="link-help" hidden>粘贴到 App 第一个输入框，地址和配对码会自动填好。仅限本人使用。</small>
+                    <a id="open-app" hidden>本机打开 LeapMore ↗</a>
                   </div>
-                  <label id="manual-link" hidden>手动复制链接<input id="link-value" readonly autocomplete="off"></label>
-                  <details id="manual-fields">
-                    <summary>手动填写地址和配对码</summary>
-                    <label id="address-label">服务地址<input id="address" readonly></label>
-                    <label>一次性配对码<input id="invitation" readonly autocomplete="off"></label>
-                    <button type="button" id="copy" class="secondary">复制配对码</button>
-                  </details>
-                  <small id="studio-token-tip" hidden>还需在手机上填写自己的魔搭只读令牌。请勿分享令牌。</small>
-                  <div id="studio-help" class="info" hidden>
-                    再到手机的「魔搭访问令牌」栏填入自己的<a href="https://modelscope.cn/my/settings/token" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">魔搭只读令牌 ↗</a>。配对链接不含令牌。
-                    <small>「只读」仅指魔搭平台资源。「完整连接」仍可按授权控车。请勿分享个人令牌，家人可用 HA 或 Docker。</small>
+                  <span id="manual-help" hidden></span>
+                  <label id="address-label"><span id="address-title"></span><input id="address" readonly></label>
+                </li>
+                <li id="token-step" hidden>
+                  <span id="studio-token-tip" hidden>魔搭访问令牌请在 App 中点「去魔搭获取」，选择「仅读权限」。</span>
+                  <div id="studio-help" hidden>
+                    <span class="pair-heading"><strong>魔搭访问令牌</strong>
+                      <a href="https://modelscope.cn/my/settings/token" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">去魔搭获取 ↗</a>
+                    </span>
+                    <small>选择「仅读权限」，把以 ms- 开头的令牌粘贴到 App 第二栏。配对链接不含令牌。</small>
+                    <small>「只读」仅限制魔搭平台资源，完整连接仍可按授权控车。请勿分享个人令牌，家人可用 HA 或 Docker。</small>
                   </div>
                 </li>
-                <li id="phone-finish"></li>
+                <li>
+                  <label for="invitation">一次性配对码</label>
+                  <div class="pair-field">
+                    <input id="invitation" readonly autocomplete="off" spellcheck="false">
+                    <button type="button" id="copy" class="secondary pair-copy">复制配对码</button>
+                  </div>
+                  <small id="code-help"></small>
+                </li>
               </ol>
+              <p id="phone-finish"></p>
               <small id="ticket-how"></small>
               <button id="check-device" type="button" class="secondary">查看已授权手机</button>
               <p id="device-result" role="status" hidden></p>

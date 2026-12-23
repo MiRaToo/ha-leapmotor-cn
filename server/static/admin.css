@@ -62,7 +62,6 @@ input[type=checkbox]{padding:0;margin:0;accent-color:var(--brand);width:18px;hei
 #storage dt{color:var(--muted)}#storage dd{margin:0;text-align:right;font-weight:550}
 #storage small+small{margin-top:7px}
 @media(max-width:400px){#storage dl{display:block}#storage dd{text-align:left;margin-bottom:8px}}
-#ticket .row{align-items:center}
 details{margin-top:18px;border-top:1px solid var(--line);padding-top:16px;overflow-wrap:anywhere}
 summary{cursor:pointer;font-weight:600;color:var(--brand)}
 details[open] summary{margin-bottom:10px}
@@ -164,10 +163,10 @@ code{font: .94em ui-monospace,monospace;overflow-wrap:anywhere}
 #setup .split{border-top:1px solid var(--line);margin-top:16px;padding-top:12px;gap:8px}
 #next-step{margin:0;font-size:14px;color:var(--ink)}
 #next-action{display:inline-flex;align-items:center;justify-content:center;color:var(--box);background:var(--brand);font-size:14px;min-height:42px;padding:8px 18px;border-radius:10px;flex:none}
-#test details,.help,#signin details,#unlock details,#manual-fields{border:0;margin-top:8px;padding:0;font-size:14px;color:var(--muted)}
+#test details,.help,#signin details,#unlock details{border:0;margin-top:8px;padding:0;font-size:14px;color:var(--muted)}
 #test details{color:inherit}
 #test small{color:inherit}
-#test summary,.help summary,#signin summary,#unlock summary,#manual-fields summary{display:list-item;padding:7px 0;font-size:14px}
+#test summary,.help summary,#signin summary,#unlock summary{display:list-item;padding:7px 0;font-size:14px}
 #test details[open] summary,.help[open] summary,#signin details[open] summary{margin-bottom:0}
 details ol,.phone-steps{margin:6px 0;padding-left:1.4em}
 details li+li,.phone-steps li+li{margin-top:10px}
@@ -179,11 +178,22 @@ details li+li,.phone-steps li+li{margin-top:10px}
 #ticket{border-top:none;margin-top:16px;background:var(--paper);padding:18px;border-radius:13px;font-size:14px}
 #ticket .phone-steps{margin:16px 0 10px}
 #ticket #expiry{margin-top:4px}
-#ticket .row{margin:10px 0}
-#ticket .row:has(#copy-link[hidden]){display:none}
-#ticket input{background:var(--box);font-size:16px}
-#ticket label{margin:10px 0}
-#ticket .info{padding:10px 12px;margin-top:10px}
+#phone-path,#phone-finish{margin:12px 0 0}
+#ticket .phone-steps li+li{margin-top:16px}
+#ticket label{margin:0}
+#ticket small{margin-top:5px}
+#ticket #address-label{margin-top:8px;font-size:13px;color:var(--muted)}
+#ticket #address{margin-top:4px;font-size:13px}
+#ticket .pair-field,#ticket .pair-heading{display:flex;align-items:center;gap:8px;margin-top:6px}
+#ticket .pair-heading{justify-content:space-between;flex-wrap:wrap}
+#ticket input{background:var(--box);min-width:0;font-size:16px}
+#ticket .pair-field input{margin:0;flex:1}
+#ticket .pair-copy{margin:0;flex:0 0 8em;padding:8px 6px;font-size:14px}
+#ticket #open-app{display:inline-block;margin-top:6px}
+@media(max-width:440px){
+  #ticket .pair-field{flex-direction:column;align-items:stretch}
+  #ticket .pair-copy{flex:auto;width:100%}
+}
 #ticket #check-device{margin-top:14px;width:100%}
 #device-result{font-size:13px}
 #ticket .phone-steps li::marker{font-weight:650;color:var(--brand)}

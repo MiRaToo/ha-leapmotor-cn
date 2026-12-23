@@ -458,7 +458,7 @@ test('pairing instructions follow the transport and the requested phone mode', a
   context.send = async () => ({ code: 'fixture-pair', expires_at: Date.now() + 300_000 });
   configure('https://127.0.0.1:7860');
   await issue();
-  assert.ok(elements['manual-fields'].open && elements['copy-link'].hidden);
+  assert.ok(elements['copy-link'].hidden && elements['token-step'].hidden);
   assert.match(elements['manual-help'].textContent, /HTTPS/);
   assert.match(elements['phone-finish'].textContent, /确认连接/);
   studioFrame(context);
@@ -468,7 +468,13 @@ test('pairing instructions follow the transport and the requested phone mode', a
   await issue();
   assert.match(elements['phone-path'].textContent, /记录同步.*仅同步记录.*魔搭/);
   assert.match(elements['phone-finish'].textContent, /配对并同步记录/);
-  assert.equal(elements['manual-fields'].open, false);
+  assert.equal(elements['manual-link'].hidden, false);
+  assert.equal(elements['link-value'].value, elements['open-app'].href);
+  assert.equal(elements['token-step'].hidden, false);
+  assert.equal(elements.invitation.value, 'fixture-pair');
+  const ticket = read('index.html').split('id="ticket"')[1].split('id="ticket-how"')[0];
+  assert.doesNotMatch(ticket, /<details/);
+  assert.match(ticket, /id="copy-link".*class="secondary pair-copy"[\s\S]*?id="studio-help"[\s\S]*?id="invitation"[\s\S]*?id="copy".*class="secondary pair-copy"/);
   assert.equal(elements['studio-help'].hidden, false);
 });
 
