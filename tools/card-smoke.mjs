@@ -2030,6 +2030,23 @@ for (const name of CARDS) {
       await new Promise(r => setTimeout(r, 40));
       if (poseLog.some(m => m.t === 'vehicle')) fail('control: 未变化的车窗状态重复发送');
       else ok('control: 相同车辆姿态不重复发消息');
+      a.s01_window_commands = {close:'10', vent:'8', half:'5', open:'0'};
+      for (const [left, right, lf, rf] of [
+        [10, 0, 0, 1], [8, 5, .2, .5], [3, 7, .7, .3],
+        [null, 11, undefined, undefined], [-1, 10, undefined, undefined],
+      ]) {
+        a.reported_windows_percent = {left_front:left, right_front:right, left_rear:100, right_rear:100};
+        a.reported_windows_state = {'1':left === 10 ? 0 : 1, '2':1, '3':1, '4':1};
+        poseLog.length = 0;
+        el6._syncCar3dPose(true);
+        const pose = poseLog.find(m => m.t === 'vehicle');
+        if (!pose || pose.lf !== lf || pose.rf !== rf || 'lr' in pose || 'rr' in pose)
+          fail(`control: S01 前窗位置 ${left}/${right} 映射错误 ${JSON.stringify(pose)}`);
+        else ok(`control: S01 仅同步有效前窗开度 ${left}/${right}`);
+      }
+      delete a.s01_window_commands;
+      delete a.reported_windows_state;
+      delete a.reported_windows_percent;
       el6._postCar3d = originalPost;
     }
 

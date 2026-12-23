@@ -18,6 +18,18 @@ FEATURES = (
 LABELS = {"available":"可用", "signal_missing":"信号缺失", "unsupported":"不支持",
           "unavailable":"暂不可用", "pending":"命令后待确认"}
 
+
+def s01_windows_open(state) -> bool | None:
+    """S01 仅以前窗判定。两侧均明确报关且到达位置 10 才算全关。"""
+    flags = (state.get("window_state_1"), state.get("window_state_2"))
+    if any(flag in (1, 2) for flag in flags):
+        return True
+    if (flags == (0, 0) and state.get("window_percent_left_front") == 10
+            and state.get("window_percent_right_front") == 10):
+        return False
+    return None
+
+
 def control_values(state, *, s01=False):
     """可实测的控车状态；缺少部分关闭信号时保留未知，不能据此确认已关。"""
     def any_open(names):
@@ -27,11 +39,7 @@ def control_values(state, *, s01=False):
         return False if all(value is not None for value in values) else None
 
     if s01:
-        # S01 只看前窗。位置 10 为全关，升降过程和不完整回报都不能证明已关。
-        windows = any_open(("window_state_1", "window_state_2"))
-        if windows is False and any(state.get(key) != 10 for key in
-                                    ("window_percent_left_front", "window_percent_right_front")):
-            windows = None
+        windows = s01_windows_open(state)
     else:
         flags = any_open(tuple(f"window_state_{i}" for i in range(1, 5)))
         positions = any_open(tuple("window_percent_" + side for side in
