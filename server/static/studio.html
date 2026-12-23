@@ -49,6 +49,10 @@
     aside { margin-top:15px; padding:17px 22px; font-size:14px; color:var(--dim); display:block }
     summary { cursor:pointer; color:var(--ink); font-weight:600 }
     details p { margin-top:9px }
+    .existing { margin:20px clamp(20px,3.75vw,34px) 0; padding:12px 16px; background:var(--pale); border-radius:12px; font-size:14px }
+    .existing summary { color:var(--sea) }
+    ol { color:var(--dim); font-size:14px; padding-left:1.5em }
+    li+li { margin-top:8px }
     footer { font-size:13px; margin-top:16px; color:var(--dim); text-align:center }
     @media (max-width:710px) {
       .steps { grid-template-columns:minmax(0,1fr) }
@@ -69,8 +73,13 @@
   <article>
     <div class="intro">
       <h1>把个人后端复制到你的魔搭账号</h1>
-      <p>无需上传文件。部署完成后，用自己的非公开空间记录行程和充电。这里仅提供部署指引，不接收车辆账号或配对请求。</p>
+      <p>首次使用请按下面三步创建自己的非公开空间。只有在自己的管理台里才能登录零跑和配对手机。</p>
     </div>
+    <details class="existing">
+      <summary>已经复制过，为什么还看到这个页面？</summary>
+      <p>请在魔搭打开你自己的创空间，确认名称和所属账号。如果「内容」里仍显示本页，到「空间管理 → 部署设置」补齐下面两项同名的运行时密文，再重新部署。看到「解锁管理台」就可以继续了。</p>
+      <p><strong>已有记录请沿用原数据密钥。</strong>重新生成无法解密旧档案。</p>
+    </details>
     <div class="steps">
       <section>
         <h2><span>1</span>在本机生成两份密文</h2>
@@ -97,11 +106,15 @@
       </section>
       <section>
         <h2><span>2</span>复制为非公开空间</h2>
-        <p>登录魔搭，取一个英文名，选择<strong>非公开、Docker、免费 CPU</strong>。把生成的两份密文粘贴到同名的密文变量，核对费用后点「复制创空间」。</p>
+        <p>点击下方按钮，保留本页，方便回来复制密文。</p>
         <div class="row"><a class="action" href="https://modelscope.cn/studios/fork?target=Sumitt/leapmore-backend" target="_blank" rel="noopener noreferrer">复制到我的魔搭 <span aria-hidden="true">↗</span></a></div>
-        <p class="info">也可点空间顶部的「复制」。如果你已经复制过，在自己的「空间管理 → 部署设置」补齐两项密文后重新部署即可。</p>
+        <ol>
+          <li>登录魔搭，给空间取一个英文名，选择<strong>非公开</strong>。</li>
+          <li>选择 Docker 和免费 CPU，核对页面显示的费用。</li>
+          <li>把两份密文分别粘贴到同名的密文变量，点「复制创空间」。</li>
+        </ol>
         <h2><span>3</span>打开自己的管理台</h2>
-        <p>等待「运行中」，进入自己空间的「内容」，用管理员密文解锁。先用模拟车试配对，确认正常再启用真实车辆。</p>
+        <p>等待「运行中」，打开自己空间的「内容」。用第 1 步的管理员密文解锁，跟随管理台提示连接模拟车或切换到真车。</p>
       </section>
     </div>
   </article>

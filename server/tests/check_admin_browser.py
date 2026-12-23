@@ -203,15 +203,18 @@ async def exercise_signin(page, root):
         async with TestClient(TestServer(create_app(cfg, polling=False), host="127.0.0.1")) as client:
             await unlock(page, client, cfg)
             assert await page.read("!document.querySelector('#signin').hidden && document.querySelector('#login').hidden")
+            assert await page.read("document.querySelector('#step-account').ariaCurrent === 'step'")
             await page.click("#phone")
             await page.send("Input.insertText", text="10000000000")
             await page.click("#sms button")
             await page.wait("!document.querySelector('#login').hidden && document.activeElement.id === 'code'")
             assert provider.events == ["sms"]
+            await page.wait("document.querySelector('#send-sms').disabled && !document.querySelector('#sms-note').hidden")
             await page.send("Input.insertText", text="123456")
             await page.click("#login button")
             await page.wait("document.querySelector('#signin').hidden && document.querySelectorAll('#cars input').length === 1")
             assert provider.events == ["sms", "login", "exchange", "vehicles"]
+            assert await page.read("document.querySelector('#step-code').ariaCurrent === 'step'")
             assert await page.read("['phone', 'code'].every(id => !document.getElementById(id).value)")
             await page.layout(390)
             await unlock(page, client, cfg)
@@ -226,6 +229,8 @@ async def exercise(page, client, cfg):
     await unlock(page, client, cfg)
     assert await page.read("document.querySelector('#signin').hidden")
     await page.wait("document.querySelectorAll('#cars input').length === 2")
+    assert await page.read("document.querySelector('#step-car').ariaCurrent === 'step' && document.querySelector('#scopes').hidden")
+    await page.layout(320)
     await exercise_capacity(page, runtime)
     # Both writes complete even if the second is issued before the first response.
     await page.read("document.querySelectorAll('#vehicles input[role=switch]').forEach(el => el.click())")
@@ -234,9 +239,16 @@ async def exercise(page, client, cfg):
     for number in (1, 2):
         await page.click(f"#cars label:nth-of-type({number}) input")
 
+    assert await page.read("document.querySelector('#step-code').ariaCurrent === 'step'")
     async def pair(history=False, restricted=False):
         await page.click("#make-code")
         await page.wait("!document.querySelector('#ticket').hidden")
+        if not runtime.db.devices():
+            assert await page.read("document.querySelector('#step-phone').ariaCurrent === 'step'")
+            assert await page.read("document.querySelector('#phone-path').textContent.includes('Docker')")
+            await page.click("#check-device")
+            await page.wait("!document.querySelector('#device-result').hidden")
+            assert await page.read("!document.querySelector('#ticket').hidden")
         body = {"code": await page.read("document.querySelector('#invitation').value"),
                 "device_id": str(uuid4()), "label": "同名手机"}
         if restricted:
@@ -259,6 +271,9 @@ async def exercise(page, client, cfg):
 
     assert await page.read("document.querySelectorAll('#scopes input[value]:enabled:checked').length === 6")
     full = await pair()
+    await page.click("#check-device")
+    await page.wait("document.querySelector('#setup').hidden && !document.querySelector('#overview').hidden")
+    assert await page.read("document.querySelector('#ticket').hidden && !document.querySelector('#invitation').value")
     assert await controls(full) == [True, True]
     assert all("bluetooth_key" not in grant and "bluetooth" in grant
                for grant in runtime.db.devices()[0]["grants"].values())
@@ -270,6 +285,10 @@ async def exercise(page, client, cfg):
     assert await controls(readonly) == [False, False]
     await page.click('#scopes input[value="control"]')
     assert await page.read("!document.querySelector('#bluetooth-key').checked")
+    await page.click("#history-purpose")
+    assert await page.read("document.querySelector('#scopes input[value=control]').parentElement.hidden")
+    await page.click("#full-purpose")
+    assert await page.read("!document.querySelector('#scopes input[value=control]').parentElement.hidden")
     await page.click("#history-purpose")
     assert await page.read("""document.querySelector('#scopes input[value="control"]').disabled &&
         !document.querySelector('#scopes input[value="location"]').checked""")

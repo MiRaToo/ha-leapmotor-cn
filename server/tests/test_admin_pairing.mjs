@@ -8,11 +8,13 @@ import { runInNewContext } from 'node:vm';
 const read = name => readFileSync(new URL('../static/' + name, import.meta.url), 'utf8');
 
 test('storage estimates use real backup sizes and handle missing, declining and over-limit data', () => {
-  let values;
+  let values, warnings;
   const context = {
     document: {
-      getElementById: () => ({ addEventListener() {}, replaceChildren(...nodes) {
-        values = nodes.flatMap(n => n.children || [n]).map(n => n.textContent);
+      getElementById: id => ({ addEventListener() {}, replaceChildren(...nodes) {
+        const text = nodes.flatMap(n => n.children || [n]).map(n => n.textContent);
+        if (id === 'storage') values = text;
+        if (id === 'storage-summary') warnings = text;
       } }),
       createElement: () => ({ append(...nodes) { (this.children ??= []).push(...nodes); } }),
     },
@@ -33,7 +35,7 @@ test('storage estimates use real backup sizes and handle missing, declining and 
     warnings: ['backup_limit'] });
   assert.equal(field('单包估算余量'), '0 B');
   assert.equal(field('备份日均变化'), '+2 KiB');
-  assert.match(values.at(-1), /命令行分卷导出/);
+  assert.match(warnings.at(-1), /命令行分卷导出/);
 });
 
 test('dashboard, backup and restore use the dedicated header without credentials in URLs or payloads', async () => {
@@ -449,4 +451,23 @@ test('the per-car action requires confirmation, never edits a history phone and 
     assert.match(warnings.at(-1), scope === 'control' ? /蓝牙钥匙.*重新配对/ : /停车照片/);
   }
   assert.deepEqual(rendered, Array(6).fill('updated'));
+});
+
+test('pairing instructions follow the transport and the requested phone mode', async () => {
+  const { context, elements, configure, issue } = invitationForm();
+  context.send = async () => ({ code: 'fixture-pair', expires_at: Date.now() + 300_000 });
+  configure('https://127.0.0.1:7860');
+  await issue();
+  assert.ok(elements['manual-fields'].open && elements['copy-link'].hidden);
+  assert.match(elements['manual-help'].textContent, /HTTPS/);
+  assert.match(elements['phone-finish'].textContent, /确认连接/);
+  studioFrame(context);
+  configure();
+  elements['history-purpose'].checked = true;
+  context.updateInvitation();
+  await issue();
+  assert.match(elements['phone-path'].textContent, /记录同步.*仅同步记录.*魔搭/);
+  assert.match(elements['phone-finish'].textContent, /配对并同步记录/);
+  assert.equal(elements['manual-fields'].open, false);
+  assert.equal(elements['studio-help'].hidden, false);
 });

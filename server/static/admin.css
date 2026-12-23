@@ -137,3 +137,65 @@ footer{padding-top:28px;padding-bottom:42px;font-size:13px;color:var(--muted)}
 .panel,#entry .panel{padding:19px;margin:14px 0}.heading{margin-top:28px}h1{font-size:29px}
 .brand{font-size:18px}.row{gap:8px}.bar{gap:10px}}
 @media(prefers-color-scheme:dark){:root{color-scheme:dark;--paper:#101820;--box:#192533;--ink:#e8eff8;--muted:#a3b2c3;--line:#354457;--soft:#213652;--brand:#8bbdff;--ok:#70dbbb;--alert:#ffaca6}button{color:#132336}}
+
+/* First connection and help live next to the corresponding controls. */
+html[data-studio="1"] .docker-only,html:not([data-studio="1"]) .studio-only{display:none}
+code{font: .94em ui-monospace,monospace;overflow-wrap:anywhere}
+#setup,#ticket,#signin{scroll-margin-top:85px}
+#setup{padding:20px 24px;border-radius:16px;background:var(--box);border:1px solid var(--line);margin-top:16px}
+#setup ol{display:flex;align-items:center;list-style:none;margin:0;padding:0}
+#setup li{display:flex;align-items:center;gap:9px;color:var(--muted);font-size:14px;font-weight:550}
+#setup b{font-weight:inherit}
+#setup li+li{flex:1}
+#setup li+li::before{content:"";height:1px;background:var(--line);margin:0 14px 0 22px;flex:1}
+#setup li span{display:inline-grid;place-items:center;border-radius:50%;width:26px;height:26px;background:var(--paper);font-size:13px;font-weight:650}
+#setup .current{color:var(--brand)}
+#setup .current span{background:var(--brand);color:var(--box)}
+#setup .done{color:var(--ok)}
+#setup .done span{position:relative;font-size:0;background:color-mix(in srgb,var(--ok) 10%,var(--box))}
+#setup .done span::after{content:"";position:absolute;top:9px;left:8px;width:9px;height:5px;border:solid var(--ok);border-width:0 0 2px 2px;transform:rotate(-45deg)}
+#setup .split{border-top:1px solid var(--line);margin-top:16px;padding-top:12px;gap:8px}
+#next-step{margin:0;font-size:14px;color:var(--ink)}
+#next-action{display:inline-flex;align-items:center;justify-content:center;color:var(--box);background:var(--brand);font-size:14px;min-height:42px;padding:8px 18px;border-radius:10px;flex:none}
+#test details,.help,#signin details,#unlock details,#manual-fields{border:0;margin-top:8px;padding:0;font-size:14px;color:var(--muted)}
+#test details{color:inherit}
+#test small{color:inherit}
+#test summary,.help summary,#signin summary,#unlock summary,#manual-fields summary{display:list-item;padding:7px 0;font-size:14px}
+#test details[open] summary,.help[open] summary,#signin details[open] summary{margin-bottom:0}
+details ol,.phone-steps{margin:6px 0;padding-left:1.4em}
+details li+li,.phone-steps li+li{margin-top:10px}
+#signin .row{max-width:500px}
+#sms-note,#devices-panel>small{margin-top:8px}
+#signin p strong{color:var(--ink)}
+#cars+fieldset{margin-top:16px}
+#invite #code-limit{font-size:12px}
+#ticket{border-top:none;margin-top:16px;background:var(--paper);padding:18px;border-radius:13px;font-size:14px}
+#ticket .phone-steps{margin:16px 0 10px}
+#ticket #expiry{margin-top:4px}
+#ticket .row{margin:10px 0}
+#ticket .row:has(#copy-link[hidden]){display:none}
+#ticket input{background:var(--box);font-size:16px}
+#ticket label{margin:10px 0}
+#ticket .info{padding:10px 12px;margin-top:10px}
+#ticket #check-device{margin-top:14px;width:100%}
+#device-result{font-size:13px}
+#ticket .phone-steps li::marker{font-weight:650;color:var(--brand)}
+#connection:empty{display:none}
+@media(max-width:760px){
+  #setup{padding:15px 12px 12px}
+  #setup li,#setup li+li{flex:1;flex-direction:column;position:relative;gap:6px;text-align:center;white-space:nowrap;font-size:12px}
+  #setup li+li::before{position:absolute;top:13px;width:calc(100% - 36px);right:calc(50% + 18px);margin:0}
+  #next-step{font-size:13px}
+  #next-action{font-size:13px;padding:6px 11px}
+  #ticket{padding:14px}
+  #setup:not([hidden])~.columns #pair-panel{order:-3}
+}
+
+.purpose{display:flex;padding:4px;gap:4px;background:var(--paper);border-radius:12px}
+.purpose label{position:relative;flex:1;display:grid;place-items:center;margin:0;min-height:42px;border-radius:9px;font-size:14px;cursor:pointer;color:var(--muted)}
+.purpose input{position:absolute;inset:0;margin:0;opacity:0;cursor:pointer;min-height:0}
+.purpose label:has(:checked){background:var(--box);color:var(--brand);box-shadow:0 1px 4px #14233a18}
+.purpose label:has(:focus-visible){outline:3px solid var(--brand)}
+#storage-summary p{font-weight:550;font-size:14px;color:var(--ink);margin-bottom:8px}
+#storage-summary small+small{margin-top:6px}
+#storage-panel .help{margin-bottom:6px}

@@ -3,6 +3,9 @@ const $ = id => document.getElementById(id);
 let admin = '', timeout, expiry;
 let pairingTarget = null, pairingLink = '', validUntil = 0;
 const excludedScopes = new Set();
+let knownDevices = new Set();
+let smsTimer;
+const isStudio = () => document.documentElement?.dataset?.studio === '1';
 let historyLocation = false;
 const errors = {
   unauthorized: '管理员密文无效，请核对部署设置。',
@@ -34,16 +37,20 @@ function node(tag, text, css) {
 function clearCode() {
   clearTimeout(expiry);
   $('ticket').hidden = true;
+  $('manual-fields').open = false;
+  $('device-result').hidden = true;
+  $('make-code').textContent = '生成一次性配对码';
   $('invitation').value = '';
   pairingLink = '';
   validUntil = 0;
   $('copy-link').hidden = $('link-help').hidden = $('manual-link').hidden = $('open-app').hidden = true;
   $('studio-help').hidden = true;
+  $('studio-token-tip').hidden = true;
   $('link-value').value = '';
   $('open-app').removeAttribute('href');
 }
 function studioSlug() {
-  if (document.documentElement?.dataset?.studio !== '1') return '';
+  if (!isStudio()) return '';
   // Only the actual document origin is trusted. The "studio-" prefix must
   // fit in the same 63-character DNS label. Never read the preview URL.
   return /^https:\/\/([a-z0-9](?:[a-z0-9-]{0,54}[a-z0-9])?)\.ms\.show$/.exec(location.origin)?.[1] || '';
@@ -59,13 +66,14 @@ function setServiceAddress(status) {
   if (framed && !slug) return;
   const api = framed && slug ? 'https://studio-' + slug + '.api-inference.modelscope.net' : '';
   const raw = status.public_url || api || (slug ? '' : location.origin + location.pathname.replace(/\/$/, ''));
-  if (!slug) $('address').value = raw;
+
   if (typeof raw !== 'string' || !/^https:\/\/[^/\s]/i.test(raw)
       || /[\s\x00-\x1f\x7f?#\\]|%2f|%5c/i.test(raw)) return;
   const authority = raw.slice(8).split('/')[0];
   if (/[@%]/.test(authority) || authority.endsWith(':')) return;
   try {
     const url = new URL(raw);
+    if (['localhost', '[::1]'].includes(url.hostname) || url.hostname.startsWith('127.')) return;
     if (url.protocol === 'https:' && url.hostname && !url.username && !url.password && url.port !== '0') {
       pairingTarget.address = url.href.replace(/\/+$/, '');
       pairingTarget.studio = pairingTarget.address === api;
@@ -76,6 +84,7 @@ function setServiceAddress(status) {
 function ticketActive() {
   if (!$('ticket').hidden && Date.now() < validUntil) return true;
   clearCode();
+  updateGuide();
   report('配对码已过期，请重新生成。', true);
   return false;
 }
@@ -83,10 +92,15 @@ function lock() {
   admin = '';
   setServiceAddress(null);
   excludedScopes.clear();
+  knownDevices.clear();
+  clearTimeout(smsTimer);
+  $('send-sms').disabled = false;
+  $('send-sms').textContent = '发送验证码';
+  $('sms-note').hidden = true;
   historyLocation = false;
   clearTimeout(timeout);
   for (const form of document.forms) form.reset();
-  for (const id of ['devices', 'vehicles', 'cars', 'storage']) $(id).replaceChildren();
+  for (const id of ['devices', 'vehicles', 'cars', 'storage', 'storage-summary']) $(id).replaceChildren();
   $('entry').hidden = false;
   $('dashboard').hidden = $('lock').hidden = $('login').hidden = true;
   $('mode').textContent = '个人后端';
@@ -203,13 +217,16 @@ function renderStorage(storage = {}) {
   const reserve = storage.temporary_bytes == null ? '导出前请核对临时空间。' :
     '建议为导出预留至少 ' + bytes(storage.temporary_bytes) + '。';
   $('storage').replaceChildren(list,
-    node('small', '单个备份上限 ' + bytes(storage.backup_limit_bytes) + '。余量按工作文件估算，实际包大小可能不同。' + reserve),
+    node('small', '单个备份上限 ' + bytes(storage.backup_limit_bytes) + '。余量按工作文件估算，实际包大小可能不同。' + reserve));
+  $('storage-summary').replaceChildren(
+    node('p', '已用 ' + bytes(storage.used_bytes) + ' · 可用 ' + bytes(storage.free_bytes)),
     ...(storage.warnings || []).filter(key => Object.hasOwn(messages, key))
       .map(key => node('small', messages[key], key.startsWith('backup_') && key !== 'backup_limit' ? '' : 'warning')));
 }
 async function refreshStorage() {
   const status = await send('status');
   renderStorage(status.storage);
+  showArchiveState(status);
 }
 async function confirmTransfer(message) {
   report(message);
@@ -233,6 +250,9 @@ function supports(car, scope, checked) {
   return true;
 }
 function updateInvitation(event) {
+  if (event && validUntil > Date.now()) {
+    report('选项已改变。请重新生成配对码，未使用的旧码在重新生成或到期前仍然有效。', true);
+  }
   clearCode();
   const selected = Array.from($('cars').querySelectorAll('input:checked'));
   const history = $('history-purpose').checked;
@@ -249,12 +269,13 @@ function updateInvitation(event) {
       if (['control', 'bluetooth'].includes(changed.value)) excludedScopes.add('bluetooth_key');
     }
   }
+  $('scopes').hidden = !selected.length;
   $('control-note').hidden = history;
   $('bluetooth-key-note').hidden = history;
   $('base-label').textContent = history ? '获授权车辆列表' : '基础车况';
   $('purpose-description').textContent = history
-    ? '只同步行程和充电记录，默认不含轨迹。手机继续直连零跑，不会获得后端实时车况、媒体、控车或蓝牙权限。'
-    : '默认授予每辆车可用的全部权限。下方调整会应用到所有选中的车辆。';
+    ? '手机继续直连零跑。后端只提供行程和充电记录，默认不含轨迹。'
+    : '由后端提供车况、记录和控车。默认勾选可用权限，调整会对所选车辆一起生效。';
   const blocked = [], partial = [];
   let canIssue = Boolean(pairingTarget) && selected.length > 0;
   const checked = name => choices.some(box => box.value === name && box.checked);
@@ -266,6 +287,7 @@ function updateInvitation(event) {
     const unavailable = history ? eligible.length !== selected.length : !eligible.length;
     const required = history && scope === 'mileage';
     const available = selected.length > 0 && !excluded && !unavailable;
+    box.parentElement.hidden = excluded;
     box.disabled = required || !available;
     box.checked = available && (history ? required || historyLocation : !excludedScopes.has(scope));
     if (!excluded && unavailable) {
@@ -278,41 +300,81 @@ function updateInvitation(event) {
     if (required && unavailable) canIssue = false;
   }
   $('make-code').disabled = !canIssue;
+  $('code-limit').hidden = !canIssue;
+  $('address-note').hidden = !pairingTarget || !!pairingTarget.address;
+  $('address-note').textContent = isStudio()
+    ? '未识别手机地址。请从自己创空间的「内容」页进入，或在 App 的「魔搭」中填写创空间主页地址。'
+    : '手机不能使用本机地址。请先准备手机可访问的 HTTPS 服务地址，再生成配对码。';
+  updateGuide();
   const note = [...partial, ...(blocked.length ? ['当前无法授予' + blocked.join('、')] : [])];
-  $('scope-note').textContent = !selected.length ? '请先选择车辆，再核对可用权限。' :
+  $('scope-note').textContent = !selected.length ? '请先勾选要连接的车辆。' :
+    history && !canIssue ? '仅同步记录需要里程权限。请取消选择缺少权限的车辆，或请车主补充共享权限后刷新。' :
     note.length ? note.join('。') + '。请核对各车的共享权限。' :
-    history ? '记录必须包含里程。需要查看轨迹时，另选位置与轨迹。' :
-    '授权只在零跑账号已有权限内生效。';
+    history ? '查看轨迹需另选「位置与轨迹」。' :
+    '手机权限不会超过零跑账号的共享范围。';
 }
 $('invite').addEventListener('change', updateInvitation);
+// Derive progress from the current session. No onboarding flag or credential is stored.
+function updateGuide() {
+  if ($('setup').hidden) return;
+  const signingIn = !$('signin').hidden;
+  const missingCar = $('pair-panel').hidden;
+  const selected = $('cars').querySelectorAll('input:checked').length;
+  const phone = !$('ticket').hidden;
+  const step = signingIn ? 0 : missingCar || !selected ? 1 : phone ? 3 : 2;
+  const steps = ['step-account', 'step-car', 'step-code', 'step-phone'];
+  steps.forEach((id, index) => {
+    $(id).className = index < step ? 'done' : index === step ? 'current' : '';
+    $(id).ariaCurrent = index === step ? 'step' : null;
+  });
+  const action = signingIn ? ['用收到车辆共享的手机号登录。', '去登录', '#signin'] :
+    missingCar ? ['还没找到车辆，请检查共享后刷新状态。', '查看说明', '#record-panel'] :
+    !selected ? ['选好要连接的车辆，再核对手机权限。', '去选车', '#pair-panel'] :
+    phone ? ['配对码已生成，请在手机上完成连接。', '查看步骤', '#ticket'] :
+    $('make-code').disabled ? ['所选车辆缺少必要权限，请检查授权。', '查看原因', '#pair-panel'] :
+    ['已选 ' + selected + ' 辆车。核对用途和权限后生成配对码。', '去核对', '#pair-panel'];
+  $('next-step').textContent = action[0];
+  $('next-action').textContent = action[1];
+  $('next-action').href = action[2];
+}
+
+function showArchiveState(status) {
+  $('archive-state').textContent = status.archive_ready ? '已就绪' : '检查存储';
+  $('archive-state').className = status.archive_ready ? '' : 'warning';
+  $('storage-health').hidden = status.archive_ready;
+}
+
 function render(status) {
   setServiceAddress(status);
   renderStorage(status.storage);
   $('entry').hidden = true;
   $('lock').hidden = $('dashboard').hidden = false;
+  knownDevices = new Set(status.devices.map(device => device.device_id));
   $('test').hidden = !status.simulated;
   if (status.scenario === 'commute') {
-    $('test').textContent = '模拟通勤从 ' + when(status.scenario_started_at) +
+    $('demo-note').textContent = '模拟通勤从 ' + when(status.scenario_started_at) +
       ' 开始。每 24 小时模拟两段行驶和一次充电。服务休眠期间不会补造记录。模拟操作密码为 246810。';
   }
   $('signin').hidden = status.simulated || status.signed_in && status.problem !== 'upstream_auth';
-  $('login').hidden = true;
+  $('signin-title').textContent = status.problem === 'upstream_auth' ? '登录已失效，请用原子账号重新验证' : '登录零跑子账号';
+  if ($('signin').hidden) $('login').hidden = $('sms-note').hidden = true;
   $('account').hidden = status.simulated || !status.signed_in;
   $('refresh').hidden = !status.signed_in;
   $('mode').textContent = status.simulated ? '模拟环境' : '个人后端';
   $('pair-panel').hidden = !status.vehicles.length || !$('signin').hidden;
   $('devices-panel').hidden = !status.devices.length;
-  $('overview').hidden = !$('signin').hidden;
+  $('setup').hidden = $('signin').hidden && !!status.devices.length && !!status.vehicles.length;
+  $('step-account-title').textContent = status.simulated ? '模拟车辆' : '登录子账号';
+  $('overview').hidden = !$('setup').hidden;
   $('record-panel').hidden = !$('signin').hidden && !status.vehicles.length;
   $('phone-shortcut').href = status.devices.length ? '#devices-panel' : status.vehicles.length ? '#pair-panel' : '#record-panel';
   $('phone-count').textContent = status.devices.length ? status.devices.length + ' 部已配对' : status.vehicles.length ? '配对新手机' : '暂无设备';
-  $('archive-state').textContent = status.archive_ready ? '已就绪' : '检查存储';
-  $('archive-state').className = status.archive_ready ? '' : 'warning';
+  showArchiveState(status);
   $('connection').textContent = !$('signin').hidden ? '登录后即可添加车辆和配对手机' :
     status.vehicles.length ? '已连接 ' + status.vehicles.length + ' 辆车' : '尚未找到共享车辆';
   if (status.problem) report(errors[status.problem] || errors.unavailable, true);
   const selected = new Set(Array.from($('cars').querySelectorAll('input:checked'), el => el.value));
-  $('cars').replaceChildren(node('legend', '选择车辆'));
+  $('cars').replaceChildren(node('legend', status.vehicles.length === 1 ? '选择车辆' : '选择车辆（可多选）'));
   for (const car of status.vehicles) {
     const title = car.name + ' · 尾号 ' + car.suffix;
     const choose = node('label', null, 'option'), box = node('input');
@@ -561,7 +623,7 @@ function renderDevices(status) {
 
 bind($('unlock'), 'submit', async () => {
   if (!window.isSecureContext) {
-    report('请使用 HTTPS 或本机回环地址打开管理台。', true);
+    report('请在部署电脑用 http://127.0.0.1 加端口打开管理台，或使用可信的 HTTPS 地址。', true);
     return;
   }
   admin = $('admin').value.trim();
@@ -569,17 +631,42 @@ bind($('unlock'), 'submit', async () => {
   try { render(await send('status')); } catch (error) { admin = ''; throw error; }
 });
 bind($('sms'), 'submit', async () => {
-  await send('sms', { phone: $('phone').value });
-  $('login').hidden = false;
+  const phone = $('phone').value;
+  $('login').hidden = $('sms-note').hidden = true;
+  $('code').value = '';
+  $('phone').readOnly = true;
+  try { await send('sms', { phone }); }
+  finally { $('phone').readOnly = false; }
+  if (!admin || $('phone').value !== phone) return;
+  $('login').hidden = $('sms-note').hidden = false;
+  const retryAt = Date.now() + 60_000;
+  function tick() {
+    const left = Math.max(0, Math.ceil((retryAt - Date.now()) / 1000));
+    $('send-sms').disabled = left > 0;
+    $('send-sms').textContent = left ? left + ' 秒后可重发' : '重新发送验证码';
+    if (left) smsTimer = setTimeout(tick, 1000);
+  }
+  clearTimeout(smsTimer);
+  smsTimer = setTimeout(tick, 0);
   $('code').focus();
   report('已发送验证码。');
+});
+$('phone').addEventListener('input', () => {
+  $('login').hidden = $('sms-note').hidden = true;
+  $('code').value = '';
 });
 bind($('login'), 'submit', async () => {
   const code = $('code').value;
   $('code').value = '';
-  const status = await send('login', { code });
+  $('phone').readOnly = true;
+  let status;
+  try { status = await send('login', { code }); }
+  finally { $('phone').readOnly = false; }
+  clearTimeout(smsTimer);
+  $('send-sms').disabled = false;
+  $('send-sms').textContent = '发送验证码';
   $('phone').value = '';
-  report('已登录。请核对各车的记录开关和电池容量。');
+  report('已登录。请核对车辆，按页面提示连接手机。');
   render(status);
 });
 bind($('invite'), 'submit', async () => {
@@ -591,6 +678,7 @@ bind($('invite'), 'submit', async () => {
     [el.value, scopes.filter(scope => scope === 'state' || supports(el, scope, name => scopes.includes(name)))]));
   if (!Object.keys(grants).length) { report('请至少选择一辆车。', true); return; }
   clearCode();
+  updateGuide();
   const fields = Array.from($('invite').querySelectorAll('fieldset'));
   fields.forEach(field => { field.disabled = true; });
   let invitation;
@@ -602,9 +690,16 @@ bind($('invite'), 'submit', async () => {
   // Dropping the previous target also invalidates pending requests when a
   // user locks and unlocks with the same admin credential.
   if (!admin || target !== pairingTarget) return;
-  $('ticket-how').textContent = history ? '请先在手机登录零跑，在「记录与数据源」选择「仅同步记录」。' +
-    (scopes.includes('location') ? '已允许同步轨迹。' : '不含位置和轨迹。') :
-    '从登录页选择「连接个人后端」。' + (scopes.includes('location') ? '已为支持定位的车辆开启位置与轨迹。' : '');
+  const studio = target.studio || isStudio() && !target.address;
+  const platform = studio ? '魔搭' : 'Docker';
+  $('phone-path').textContent = (history
+    ? '手机先登录零跑账号，进入「我的 → 记录同步 → 仅同步记录」，选择「'
+    : '在 LeapMore 登录页点「连接个人后端」，选择「') + platform + '」。';
+  $('phone-finish').textContent = history
+    ? '点「配对并同步记录」，回到记录页查看行程和充电。'
+    : '点「验证并查看车辆」，核对车辆尾号和权限，再点「确认连接」。';
+  $('ticket-how').textContent = history ? '仅同步记录。' + (scopes.includes('location') ? '已允许同步轨迹。' : '不含位置和轨迹。') :
+    (scopes.includes('location') ? '已为支持定位的车辆开启位置与轨迹。' : '');
   if (!history) $('ticket-how').textContent += scopes.includes('control')
     ? '完整连接允许远程控车，操作时仍需密码。' : '该码不授予远程控车权限。';
   if (scopes.includes('bluetooth_key')) $('ticket-how').textContent += '支持的手机可另行确认申请蓝牙钥匙，配对不会自动开通。';
@@ -623,8 +718,21 @@ bind($('invite'), 'submit', async () => {
       $('open-app').hidden = $('copy-link').hidden = $('link-help').hidden = false;
     }
   }
-  expiry = setTimeout(clearCode, Math.max(0, validUntil - Date.now()));
-  $('ticket').scrollIntoView({ block: 'nearest' });
+  $('make-code').textContent = '重新生成配对码';
+  $('manual-fields').open = !pairingLink;
+  $('address-label').hidden = !target.address;
+  $('manual-help').hidden = !!pairingLink;
+  $('studio-token-tip').hidden = !studio || !$('studio-help').hidden;
+  $('manual-help').textContent = target.address ? '请填写下方地址和配对码。' : studio
+    ? '在地址栏填自己创空间的主页地址，再粘贴下方配对码。'
+    : '在地址栏填手机能访问的 HTTPS 服务地址，再粘贴下方配对码。';
+  expiry = setTimeout(() => {
+    clearCode();
+    updateGuide();
+    report('配对码已过期。已连接的手机不受影响，如仍需配对请重新生成。');
+  }, Math.max(0, validUntil - Date.now()));
+  updateGuide();
+  $('ticket').scrollIntoView({ block: 'start' });
 });
 $('open-app').addEventListener('click', event => { if (!ticketActive()) event.preventDefault(); });
 bind($('copy-link'), 'click', async () => {
@@ -645,6 +753,21 @@ bind($('copy'), 'click', async () => {
   if (!ticketActive()) return;
   try { await navigator.clipboard.writeText($('invitation').value); report('配对码已复制，请仅在本人的 LeapMore 中使用。'); }
   catch { $('invitation').select(); report('请复制选中的配对码。'); }
+});
+bind($('check-device'), 'click', async () => {
+  const code = $('invitation').value;
+  const status = await send('status');
+  if (!code || code !== $('invitation').value) return;
+  const added = status.devices.some(device => !knownDevices.has(device.device_id));
+  if (!added) {
+    $('device-result').hidden = false;
+    $('device-result').textContent = '暂未发现新手机。请先在手机完成验证，再点这里检查。';
+    return;
+  }
+  // The server registers a phone during verification. Final confirmation is in the app.
+  render(status);
+  report('发现新增授权，请核对手机编号和车辆。若手机仍在确认页，请完成确认。');
+  $('devices-panel').scrollIntoView({ block: 'start' });
 });
 bind($('refresh'), 'click', async () => {
   if ($('vehicles').querySelector('[aria-busy="true"]')) {
