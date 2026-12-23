@@ -22,7 +22,7 @@ from .storage import (EDITABLE_SCOPES, Config, Database, ProcessLock, ProtectedA
 
 @dataclass(frozen=True, slots=True, repr=False)
 class _AccessVehicle:
-    """Only a local identity for devices/access, never a live vehicle client."""
+    """A local identity for permission checks, never a live vehicle client."""
     vin: str
 
 
@@ -163,12 +163,20 @@ class Runtime:
         available = {}
         for vehicle in items:
             options = self._settings.get(vehicle.vin)
-            if not options:
-                options = self._settings[vehicle.vin] = {
-                    "ref": uuid4().hex, "record": self.config.simulation, "capacity": 67.0,
+            if options is None:
+                # Default once per VIN. Never undo a manual stop, permission loss or restore.
+                ref = uuid4().hex
+                binding = Binding(ref, "recorder", SCOPES, _AccessVehicle(vehicle.vin))
+                try:
+                    record = project_vehicle(binding, vehicle)["grants"]["mileage"]
+                except AppError:
+                    record = False
+                options = {
+                    "ref": ref, "record": record, "capacity": 67.0,
                     "car_id": vehicle.car_id, "source": vehicle.source,
                 }
-                self.db.write({"vehicles": self._settings})
+                self.db.write({"vehicles": {**self._settings, vehicle.vin: options}})
+                self._settings[vehicle.vin] = options
             if ((options["car_id"] and options["car_id"] != vehicle.car_id)
                     or options["source"] != vehicle.source):
                 continue

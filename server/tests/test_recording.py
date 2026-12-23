@@ -592,3 +592,43 @@ def test_saved_switch_remains_visible_when_archive_event_fails(tmp_path, monkeyp
             assert not status["vehicles"][0]["record"] and not rt.db.read("vehicles")[c.vin]["record"]
             assert status["vehicles"][0]["problem"] == "archive_unavailable"
     asyncio.run(run())
+
+
+def test_first_login_records_only_new_authorized_vehicles(tmp_path, monkeypatch):
+    """Exercise the real sign-in path without contacting the provider."""
+    from server.account import Account
+    from server.tests.test_account import Provider
+
+    provider = Provider()
+    cars = provider.list_result["data"]["sharedcars"]
+    cars[0]["moduleRights"] = "400"
+    cars.append({"vin": "TEST0000000000002", "carId": "c2", "moduleRights": "300"})
+    monkeypatch.setattr("server.runtime.Account", lambda db: Account(db, provider))
+    cfg = replace(config(tmp_path), simulation=False)
+
+    async def login(rt):
+        await rt.admin("sms", {"phone": "10000000000"})
+        return (await rt.admin("login", {"code": "123456"}))["vehicles"]
+
+    async def run():
+        rt = Runtime(cfg)
+        try:
+            await rt.start(polling=False)
+            rows = await login(rt)
+            assert [row["record"] for row in rows] == [True, False]
+            assert [rt.db.read("vehicles")[car["vin"]]["record"] for car in cars] == [True, False]
+            await rt.admin("record", {"vehicle_ref": rows[0]["vehicle_ref"], "record": False})
+        finally:
+            await rt.close()
+
+        cars[1]["moduleRights"] = "400"
+        cars.append({"vin": "TEST0000000000003", "carId": "c3", "viewPermissionList": "305"})
+        async with instance(cfg) as (rt, _):
+            assert [row["record"] for row in rt.status()["vehicles"]] == [False, False, True]
+            await rt.admin("logout", {"confirm": True})
+            rt.account._last_sms -= 61  # Simulate the wait between SMS requests.
+            rows = await login(rt)
+            assert all(not row["record"] for row in rows)
+            assert rows[2]["pause_reason"] == "logout"
+
+    asyncio.run(run())
