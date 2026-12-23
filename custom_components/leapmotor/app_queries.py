@@ -124,9 +124,17 @@ def _model_fields(data):
                "theme", "alias", "radius", "offset")
     if not isinstance(model, dict):
         return {}
-    return {k: model[k] for k in allowed if k in model and
-            (type(model[k]) in (float, int) and num(model[k]) is not None or
-             isinstance(model[k], str) and re.fullmatch(r"[\w \-.,#]{1,120}", model[k]))}
+    fields = {k: model[k] for k in allowed if k in model and
+              (type(model[k]) in (float, int) and num(model[k]) is not None or
+               isinstance(model[k], str) and re.fullmatch(r"[\w \-.,#]{1,120}", model[k]))}
+    # The viewer uses a textual identifier. Keep leading zeros on existing strings.
+    car_type = fields.pop("carType", None)
+    if isinstance(car_type, str):
+        if car_type.strip():
+            fields["carType"] = car_type
+    elif (identifier := integer(car_type, 1, 2**53 - 1)) is not None:
+        fields["carType"] = str(identifier)
+    return fields
 
 
 def _package(client, vin, key, *, limit=PACKAGE_LIMIT, encoded=True):
