@@ -72,6 +72,11 @@ def test_inflight_poll_cannot_reuse_location_grant(tmp_path, rights):
                 api.vehicles[0] = original
                 await rt.admin("refresh", {})
                 assert not car.options["record"]
+                report = (await rt.service.handle("vehicles", {}, token))[0]["recording"]
+                assert report["pauseReason"] == "forbidden" and not report["enabled"]
+                await rt.admin("record", {"vehicle_ref": car.ref, "record": True})
+                report = (await rt.service.handle("vehicles", {}, token))[0]["recording"]
+                assert report["enabled"] and "pauseReason" not in report
             else:
                 await asyncio.sleep(0.005)
                 await car.async_refresh()

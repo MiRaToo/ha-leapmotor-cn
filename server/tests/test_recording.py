@@ -495,3 +495,100 @@ def test_shutdown_marker_distinguishes_possible_and_confirmed_interruptions(tmp_
                 await feed(car, time.time() + 1, 1300, driving=True)
                 assert car.trips.active.id != first and car.trips.active.start_odo == 1300
     asyncio.run(run())
+
+
+def test_record_and_capacity_patch_independently_and_only_publish_after_save(tmp_path, monkeypatch):
+    async def run():
+        cfg = config(tmp_path)
+        async with instance(cfg) as (rt, c):
+            target = {"vehicle_ref": c.ref}
+            for invalid in ({}, {"record": 1}, {"capacity": True}, {"capacity": 301}, {"pause_reason": "logout"}):
+                with pytest.raises(AppError, match="invalid_format"):
+                    await rt.admin("record", {**target, **invalid})
+            await asyncio.gather(rt.admin("record", {**target, "record": False}),
+                                 rt.admin("record", {**target, "capacity": 55.67}))
+            assert c.options["record"] is False and "pause_reason" not in c.options
+            assert c.options["capacity"] == c.trips.capacity_kwh == c.charges.capacity == 55.67
+            write = rt.db.write
+
+            def full(values):
+                if "vehicles" in values:
+                    raise OSError("out of space")
+                write(values)
+
+            with monkeypatch.context() as m:
+                m.setattr(rt.db, "write", full)
+                with pytest.raises(OSError):
+                    await rt.admin("record", {**target, "record": True, "capacity": 88})
+                assert not c.options["record"] and c.options["capacity"] == 55.67
+                assert rt.db.read("vehicles")[c.vin] == c.options
+        async with instance(cfg) as (rt, c):
+            assert not c.options["record"]
+            await rt.admin("record", {"vehicle_ref": c.ref, "record": True})
+            assert c.options["record"] and c.options["capacity"] == 55.67
+    asyncio.run(run())
+
+
+def test_automatic_stop_survives_restart_and_only_explicit_resume_clears_it(tmp_path):
+    async def run():
+        cfg = config(tmp_path)
+        async with instance(cfg) as (rt, c):
+            vehicle = rt.account.client.vehicles[0]
+            rt.account.client.vehicles[0] = replace(vehicle, raw={**vehicle.raw, "moduleRights": "200"})
+            status = await rt.admin("refresh", {})
+            assert status["vehicles"][0]["pause_reason"] == "forbidden"
+            with pytest.raises(AppError, match="forbidden"):
+                await rt.admin("record", {"vehicle_ref": c.ref, "record": True})
+            await rt.admin("record", {"vehicle_ref": c.ref, "capacity": 50})
+            assert not c.options["record"]
+        async with instance(cfg) as (rt, c):
+            assert rt.status()["vehicles"][0]["pause_reason"] == "forbidden"
+            assert not c.options["record"] and c.options["capacity"] == 50
+            status = await rt.admin("record", {"vehicle_ref": c.ref, "record": True})
+            assert "pause_reason" not in status["vehicles"][0]
+            assert "pause_reason" not in rt.db.read("vehicles")[c.vin]
+            original = rt.account.client.vehicles.pop(0)
+            await rt.admin("refresh", {})
+            rt.account.client.vehicles.insert(0, original)
+            status = await rt.admin("refresh", {})
+            assert status["vehicles"][0]["pause_reason"] == "vehicle_unavailable"
+            assert not status["vehicles"][0]["record"]
+            # Exercise real logout logic against the local fake account only.
+            peer = rt.account.client.vehicles[1].vin
+            rt.config = replace(rt.config, simulation=False)
+            await rt.admin("logout", {"confirm": True})
+            saved = rt.db.read("vehicles")
+            assert saved[c.vin]["pause_reason"] == "vehicle_unavailable"
+            assert saved[peer]["pause_reason"] == "logout"
+            assert all(not row["record"] for row in saved.values())
+    asyncio.run(run())
+
+
+def test_capacity_edit_cannot_restore_recording_after_revocation(tmp_path):
+    async def run():
+        async with instance(config(tmp_path)) as (rt, c):
+            async with c._poll:
+                save = asyncio.create_task(rt.admin("record", {"vehicle_ref": c.ref, "capacity": 72}))
+                await asyncio.sleep(0)
+                assert rt._admin.locked() and not save.done()
+                original = rt.account.client.vehicles[0]
+                rt.account.client.vehicles[0] = replace(original, raw={**original.raw, "moduleRights": "200"})
+                await rt.current_grants()
+            await save
+            stored = rt.db.read("vehicles")[c.vin]
+            assert not stored["record"] and stored["capacity"] == 72
+            assert stored["pause_reason"] == "forbidden"
+    asyncio.run(run())
+
+
+def test_saved_switch_remains_visible_when_archive_event_fails(tmp_path, monkeypatch):
+    async def run():
+        async with instance(config(tmp_path)) as (rt, c):
+            async def fail(*args):
+                raise OSError("archive unavailable")
+
+            monkeypatch.setattr(c, "event", fail)
+            status = await rt.admin("record", {"vehicle_ref": c.ref, "record": False})
+            assert not status["vehicles"][0]["record"] and not rt.db.read("vehicles")[c.vin]["record"]
+            assert status["vehicles"][0]["problem"] == "archive_unavailable"
+    asyncio.run(run())

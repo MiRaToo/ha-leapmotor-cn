@@ -13,7 +13,8 @@ from .backup import backup_marker, snapshot, storage_health
 from .collector import Collector
 from .leap.app_journal import Journal
 from .leap.app_phone_cloud import CloudPhoneProvider
-from .leap.app_models import AppError, Binding, COMMANDS, SCOPES, fields, now_ms, project_vehicle, require, uuid
+from .leap.app_models import (AppError, Binding, COMMANDS, SCOPES, fields, now_ms, project_vehicle,
+                              recording_pause_reason, require, uuid)
 from .leap.app_service import AppService
 from .storage import (EDITABLE_SCOPES, Config, Database, ProcessLock, ProtectedArchive, Records,
                       check_installation, finish_write, open_database, pairing_scopes)
@@ -115,7 +116,10 @@ class Runtime:
                 continue
             if not options.get("removed"):
                 self.db.forget_vehicle(options["ref"])
-                options.update(removed=True, record=False)
+                # A missing vehicle at startup has no collector to publish the revocation.
+                if options["record"]:
+                    options.update(record=False, pause_reason="vehicle_unavailable")
+                options["removed"] = True
                 changed = True
         if changed:
             self.db.write({"vehicles": self._settings})
@@ -341,6 +345,7 @@ class Runtime:
                 "vehicle_ref": ref, "name": projection["nickname"], "model": projection["model"],
                 "suffix": collector.vin[-4:], "shared": projection["shared"],
                 "record": collector.options["record"], "collecting": collector.app_collecting,
+                **({"pause_reason": reason} if (reason := recording_pause_reason(collector.options)) else {}),
                 "capacity": collector.options["capacity"],
                 "grants": projection["grants"],
                 "pairing_scopes": sorted(pairing_scopes(projection)),
@@ -418,50 +423,79 @@ class Runtime:
                 require(params["confirm"] is True and not self.config.simulation)
                 old, self.vehicles = self.vehicles, {}
                 await self.account.logout()
+                # Include cars that could not be loaded during offline startup. Persist
+                # all stops before a single archive failure can interrupt cleanup.
+                for options in self._settings.values():
+                    if options["record"]:
+                        options.update(record=False, pause_reason="logout")
+                self.db.write({"vehicles": self._settings})
                 for collector in old.values():
                     collector.app_views.close()
-                    collector.options["record"] = False
                     async with collector._poll:
                         await collector.pause("logout")
-                self.db.write({"vehicles": self._settings})
                 return self.status()
             if method == "record":
-                fields(params, ("vehicle_ref", "record", "capacity"))
-                ref = params["vehicle_ref"]
-                require(isinstance(ref, str) and ref in self.vehicles, "vehicle_unavailable")
-                c = self.vehicles[ref]
-                capacity = params["capacity"]
-                require(type(params["record"]) is bool and type(capacity) in (float, int)
-                        and 1 <= capacity <= 300)
-                if params["record"]:
-                    projection = c._current(await self.current_grants())
-                    require(projection["grants"]["mileage"], "forbidden")
-                async with c._poll:
-                    changed = c.options["record"] != params["record"]
-                    require(not c.options.get("removed"), "vehicle_unavailable")
-                    if changed:
-                        if params["record"]:
-                            require(c._grants_at_issue().get("mileage"), "forbidden")
-                            await c.finish_pending_pause()
-                            await c.resume()
-                            c.record_problem = ""
-                        else:
-                            try:
-                                await c.pause("disabled")
-                            except Exception:
-                                # Let the owner stop polling even if the archive
-                                # is still unavailable. Preserve the pending gap.
-                                if not c.interrupted:
-                                    await c._storage_failure(time.time())
-                    if params["record"]:
-                        require(c._grants_at_issue().get("mileage"), "forbidden")
-                    c.options.update(record=params["record"], capacity=capacity)
-                    self.db.write({"vehicles": self._settings})
-                    c.trips.set_capacity(capacity)
-                    c.charges.capacity = capacity
-                    if changed and not c.interrupted:
-                        await c.event("collector_started" if params["record"] else "collector_stopped")
-                    c._next = 0
-                    self._wake.set()
+                await self._save_recording(params)
                 return self.status()
             raise AppError("unsupported")
+
+    async def _save_recording(self, params):
+        """Patch only the submitted settings. The admin lock serializes edits."""
+        fields(params, ("vehicle_ref",), ("record", "capacity"))
+        require("record" in params or "capacity" in params)
+        ref = params["vehicle_ref"]
+        require(isinstance(ref, str) and ref in self.vehicles, "vehicle_unavailable")
+        c = self.vehicles[ref]
+        if "capacity" in params:
+            require(type(params["capacity"]) in (float, int) and 1 <= params["capacity"] <= 300)
+        if "record" in params:
+            require(type(params["record"]) is bool)
+            if params["record"]:
+                projection = c._current(await self.current_grants())
+                require(projection["grants"]["mileage"], "forbidden")
+        async with c._poll:
+            require(not c.options.get("removed"), "vehicle_unavailable")
+            changed = "record" in params and c.options["record"] != params["record"]
+            if changed:
+                if params["record"]:
+                    require(c._grants_at_issue().get("mileage"), "forbidden")
+                    await c.finish_pending_pause()
+                    require(not c._pending_pause, "archive_unavailable")
+                    await c.resume()
+                else:
+                    try:
+                        await c.pause("disabled")
+                    except Exception:
+                        # Stopping must work even while the archive is unavailable.
+                        if not c.interrupted:
+                            await c._storage_failure(time.time())
+            # Grants can change even while the poll lock is held. Read the
+            # latest options and validate again after the last await.
+            require(not c.options.get("removed"), "vehicle_unavailable")
+            if params.get("record"):
+                require(c._grants_at_issue().get("mileage"), "forbidden")
+            updated = c.options.copy()
+            if "record" in params:
+                updated["record"] = params["record"]
+                if params["record"]:
+                    updated.pop("pause_reason", None)
+            if "capacity" in params:
+                updated["capacity"] = params["capacity"]
+            # Never publish an enabled switch or capacity before durable storage.
+            self.db.write({"vehicles": {**self._settings, c.vin: updated}})
+            c.options.clear()
+            c.options.update(updated)
+            if "capacity" in params:
+                c.trips.set_capacity(updated["capacity"])
+                c.charges.capacity = updated["capacity"]
+            if changed:
+                if updated["record"]:
+                    c.record_problem = ""
+                c._next = 0
+                self._wake.set()
+                if not c.interrupted:
+                    try:
+                        await c.event("collector_started" if updated["record"] else "collector_stopped")
+                    except Exception:
+                        # The setting was saved. Report a storage issue, not a failed toggle.
+                        await c._storage_failure(time.time())

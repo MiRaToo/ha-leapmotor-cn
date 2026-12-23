@@ -133,7 +133,7 @@ class Collector:
         if not current.get("mileage") and self.options["record"]:
             self._pending_pause = "forbidden" if vehicle is not None else "vehicle_unavailable"
             self.record_problem = self._pending_pause
-            self.options["record"] = False
+            self.options.update(record=False, pause_reason=self._pending_pause)
             return True
         return False
 
@@ -151,6 +151,8 @@ class Collector:
                 if not self.interrupted:
                     await self._storage_failure(time.time())
             else:
+                if self.record_problem == self._pending_pause:
+                    self.record_problem = ""
                 self._pending_pause = ""
 
     @property
