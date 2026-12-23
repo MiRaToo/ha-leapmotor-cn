@@ -67,7 +67,7 @@ details{margin-top:18px;border-top:1px solid var(--line);padding-top:16px;overfl
 summary{cursor:pointer;font-weight:600;color:var(--brand)}
 details[open] summary{margin-bottom:10px}
 #backend-update{border:0;margin:-6px 0 14px;padding:0;font-size:14px}
-#backend-update summary{padding:8px 0}
+#backend-update>summary{padding:8px 0}
 #backend-update[open]{background:var(--box);border:1px solid var(--line);border-radius:16px;padding:6px 18px 18px}
 #backend-update[open] summary{margin-bottom:0}
 #update-notes{background:var(--soft);border-radius:10px;padding:12px 12px 12px 2.4em}
@@ -206,3 +206,20 @@ details li+li,.phone-steps li+li{margin-top:10px}
 #storage-summary p{font-weight:550;font-size:14px;color:var(--ink);margin-bottom:8px}
 #storage-summary small+small{margin-top:6px}
 #storage-panel .help{margin-bottom:6px}
+
+#studio-tutorial { padding: 0 14px; margin-top: 10px; border: 0; border-radius: 10px; background: var(--paper); }
+#studio-tutorial > summary { padding: 11px 0; }
+#studio-tutorial .studio-guide { --guide-ink: var(--ink); --guide-accent: var(--brand); --guide-soft: var(--soft); max-width: 48rem; padding-bottom: 12px; }
+.studio-guide { overflow-wrap: anywhere; font-size: 14px; line-height: 1.7; color: var(--guide-ink); }
+.studio-guide h3 { display: flex; align-items: center; gap: 9px; margin: 22px 0 9px; font-size: 1.1em; font-weight: 650; line-height: 1.45; }
+.studio-guide h3 span { color: var(--guide-accent); background: var(--guide-soft); font-size: .88em; line-height: 1.9; min-width: 1.9em; text-align: center; border-radius: 50%; }
+.studio-guide p { margin: 8px 0; color: inherit; }
+.studio-guide code { font-size: .92em; background: var(--guide-soft); border-radius: 4px; padding: 1px 4px; }
+.studio-guide a { color: var(--guide-accent); text-decoration: underline; text-underline-offset: 3px; }
+.studio-guide ol { margin: 8px 0 12px; padding-left: 1.5em; }
+.studio-guide li + li { margin-top: 8px; }
+.studio-guide details { margin: 0; padding: 0; border: 0; border-bottom: 1px solid var(--line); }
+.studio-guide summary { display: flex; align-items: center; justify-content: space-between; gap: 10px; cursor: pointer; list-style: none; padding: 11px 0; font-weight: 550; color: var(--guide-accent); }
+.studio-guide summary::-webkit-details-marker { display: none; }
+.studio-guide summary::after { content: ""; flex: none; width: 7px; height: 7px; border-right: 1.6px solid; border-bottom: 1.6px solid; transform: rotate(45deg); margin: 0 5px 3px 0; }
+.studio-guide details[open] > summary::after { transform: rotate(225deg); margin-top: 6px; }

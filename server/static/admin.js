@@ -99,7 +99,7 @@ function lock() {
   session++;
   updates = null;
   $('backend-update').hidden = true;
-  $('backend-update').open = $('update-backed-up').checked = false;
+  $('backend-update').open = $('studio-tutorial').open = $('update-backed-up').checked = false;
   $('update-notes').replaceChildren();
   $('update-title').textContent = $('update-message').textContent = '';
   setServiceAddress(null);
