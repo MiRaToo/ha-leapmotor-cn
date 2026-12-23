@@ -1,4 +1,4 @@
-"""Direct private-IPv4 transport for explicitly enrolled LeapMore devices.
+"""Direct IPv4 transport for explicitly enrolled LeapMore devices.
 
 Only authenticated application messages enter the replay journal. HA credentials,
 vehicle data and device keys never enter it. HTTP itself remains unprotected.
@@ -10,7 +10,7 @@ import base64
 from contextlib import closing
 from dataclasses import dataclass
 import hmac
-from ipaddress import IPv4Address, IPv4Network
+from ipaddress import IPv4Address
 import json
 import os
 from pathlib import Path
@@ -27,7 +27,6 @@ PATH = "/api/leapmotor/lan/v1"
 MAX_BODY = 160 * 1024
 MAX_REPLY = 12 * 1024 * 1024
 WINDOW_MS = 90_000
-_PRIVATE = tuple(IPv4Network(network) for network in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
 _FORBIDDEN = {
     "authorization", "proxy-authorization", "cookie", "x-ha-access", "x-ha-auth",
     "x-auth-token", "x-access-token", "x-api-key", "forwarded", "x-forwarded",
@@ -92,7 +91,10 @@ def _direct(request, allow_loopback):
     require(str(client) == request.remote and str(server) == host[1] and int(host[2] or 80) == local[1])
     if allow_loopback is True and str(client) == str(server) == "127.0.0.1":
         return
-    require(all(any(address in network for network in _PRIVATE) for address in (client, server)))
+    # Network membership is not proof of identity. Allow routed VPN subnets,
+    # while retaining the direct socket/Host checks and authenticated envelope.
+    for address in (client, server):
+        require(0 < address.packed[0] < 224 and not address.is_loopback and not address.is_link_local)
 
 
 def _object(pairs):
