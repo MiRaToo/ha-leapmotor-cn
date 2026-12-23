@@ -60,3 +60,22 @@ def test_command_confirmation_survives_expired_optimistic_override():
     confirmed=CarState(collect_time=baseline+240_000,signals={"lock_status":0,"trunk_open":0,
         "window_state_1":0,"window_state_2":0,"window_state_3":0,"window_state_4":0})
     assert "windows" not in pending_commands(confirmed,overrides.recall,overrides.confirmation_pending)
+
+
+def test_s01_front_window_confirmation():
+    from api_client import CarState
+    from capabilities import control_values
+
+    closed = CarState(signals={"window_state_1": 0, "window_state_2": 0,
+                               "window_percent_left_front": 10, "window_percent_right_front": 10})
+    assert control_values(closed, s01=True)["windows"] is False
+    assert control_values(closed)["windows"] is True
+    assert pending_commands(closed, lambda key: False if key == "windows" else None,
+                            s01=True) == []
+    partial = CarState(signals={"window_state_1": 0, "window_percent_left_front": 10})
+    assert control_values(partial, s01=True)["windows"] is None
+    opened = CarState(signals={"window_state_2": 1, "window_percent_right_front": 0})
+    assert control_values(opened, s01=True)["windows"] is True
+    moving = CarState(signals={"window_state_1": 0, "window_state_2": 0,
+                               "window_percent_left_front": 3, "window_percent_right_front": 5})
+    assert control_values(moving, s01=True)["windows"] is None

@@ -119,7 +119,7 @@ PLATFORMS = ["lock", "switch", "climate", "number", "time", "button", "sensor",
 # 开关类的(后备箱/遮阳帘/…)不放这里, 见 switch.py
 BUTTONS: list[tuple[str, str, str]] = [
     ("find", "寻车鸣笛", "find_car"),
-    # 车窗是 0~10 刻度(见 api_client.WINDOW_LEVELS): 2=微开 / 5=半开 / 10=全开
+    # 车窗位置由 LeapmotorClient.window_levels 按车型选择
     ("window_open", "车窗-全开", "windows_open"),
     ("window_vent", "车窗-微开", "windows_vent"),
     ("window_half", "车窗-半开", "windows_half"),

@@ -228,10 +228,12 @@ class LeapmotorVehicleState(_Base):
         # 命令后的"乐观值"(车窗四档 / 后备箱开关都记在这里): 车端信号慢一轮轮询才更新,
         # 顶住期间让属性与实体的显示一致(见 button.py / switch.py 的 remember 调用)
         from .capabilities import capability_view,pending_commands
+        s01 = self.coordinator.client._is_s01(self.coordinator.vin)
         pending = pending_commands(st, self.coordinator.recall,
-                                   self.coordinator.confirmation_pending)
+                                   self.coordinator.confirmation_pending, s01=s01)
         unconfirmed = self.coordinator.control_unconfirmed()
-        wins = self.coordinator.recall("windows")
+        # S01 保留实际位置，避免把刚受理的关窗指令显示为全关。
+        wins = None if s01 else self.coordinator.recall("windows")
         win_open = st.windows_open if wins is None else bool(wins)
         trunk = self.coordinator.recall("trunk")
         trunk_open = st.flag("trunk_open") if trunk is None else bool(trunk)
@@ -259,6 +261,7 @@ class LeapmotorVehicleState(_Base):
                 unavailable=bool(getattr(self.coordinator,"car_state_problem","")), pending=pending,
                 energy_type=getattr(self.coordinator,"energy_pref",lambda:"auto")()),
             "reported_trunk_open": st.flag("trunk_open"),
+            **({"s01_window_commands": dict(self.coordinator.client.window_levels())} if s01 else {}),
             "reported_windows_open": st.windows_open,
             "reported_windows_state": {str(i):st.get(f"window_state_{i}") for i in range(1,5)},
             "reported_windows_percent": {side:st.get("window_percent_"+side) for side in win_pct},

@@ -18,7 +18,7 @@ FEATURES = (
 LABELS = {"available":"可用", "signal_missing":"信号缺失", "unsupported":"不支持",
           "unavailable":"暂不可用", "pending":"命令后待确认"}
 
-def control_values(state):
+def control_values(state, *, s01=False):
     """可实测的控车状态；缺少部分关闭信号时保留未知，不能据此确认已关。"""
     def any_open(names):
         values = [state.get(name) for name in names]
@@ -26,12 +26,19 @@ def control_values(state):
             return True
         return False if all(value is not None for value in values) else None
 
-    windows = any_open(tuple(f"window_state_{i}" for i in range(1, 5)))
-    percentages = any_open(tuple("window_percent_" + side for side in
-                           ("left_front", "right_front", "left_rear", "right_rear")))
+    if s01:
+        # S01 只看前窗。位置 10 为全关，升降过程和不完整回报都不能证明已关。
+        windows = any_open(("window_state_1", "window_state_2"))
+        if windows is False and any(state.get(key) != 10 for key in
+                                    ("window_percent_left_front", "window_percent_right_front")):
+            windows = None
+    else:
+        flags = any_open(tuple(f"window_state_{i}" for i in range(1, 5)))
+        positions = any_open(tuple("window_percent_" + side for side in
+                                   ("left_front", "right_front", "left_rear", "right_rear")))
+        windows = True if flags or positions else (False if False in (flags, positions) else None)
     actual={"lock":state.locked,"trunk":state.flag("trunk_open"),
-            "windows": True if windows is True or percentages is True else
-                False if windows is False or percentages is False else None,
+            "windows": windows,
             "sunshade":state.sunshade_open}
     # 其它实体级控件也用同一条待确认链路，供车辆状态卡片显示总览。
     actual.update({
@@ -56,8 +63,8 @@ def control_values(state):
     return actual
 
 
-def pending_commands(state, recall, confirmation_pending=None):
-    actual = control_values(state)
+def pending_commands(state, recall, confirmation_pending=None, *, s01=False):
+    actual = control_values(state, s01=s01)
     if confirmation_pending is not None:
         return [key for key, value in actual.items()
                 if confirmation_pending(key, value, getattr(state, "collect_time", 0))]
