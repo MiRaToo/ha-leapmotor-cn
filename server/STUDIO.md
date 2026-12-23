@@ -7,6 +7,8 @@ sdk: docker
 
 这是供个人使用的单账户、单实例 Docker 创空间，默认用模拟车辆运行。公开模板只展示指引。**请用自己的「非公开」副本接入车辆。**
 
+已有空间请直接看[在原空间更新](#在原空间更新)，也可查看[分步教程与故障排查](https://github.com/MiRaToo/ha-leapmotor-cn/blob/main/docs/STUDIO-UPDATE.md)。
+
 ## 复制模板，无需上传
 
 1. [打开 LeapMore 部署模板](https://modelscope.cn/studios/Sumitt/leapmore-backend)，点「生成两份密文」，用密码管理器分别备份数据密钥和管理员密文。刷新页面后无法找回。有原档案时请沿用原密钥。

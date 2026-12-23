@@ -22,6 +22,8 @@
 
 ## 魔搭免上传部署
 
+**已经有自己的空间？** 请看[如何更新魔搭创空间里的 LeapMore 后端](docs/STUDIO-UPDATE.md)，无需再次复制。
+
 **[打开部署模板，生成密文](https://modelscope.cn/studios/Sumitt/leapmore-backend)** · [已有密文，直接复制创空间](https://modelscope.cn/studios/fork?target=Sumitt/leapmore-backend)
 
 > **先把「公开」改成「非公开」。** 魔搭复制页可能沿用公开模板的可见性。请确认所有者是自己的账号，再填写密文。

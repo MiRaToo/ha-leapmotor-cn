@@ -10,6 +10,7 @@
 | [部署说明](DEPLOY.md) | HACS、手动安装与独立进程运行 |
 | [LeapMore 接入 HA](LEAPMORE-HA.md) | 按车授权、设备配对、旧版兼容、缩小权限和撤销 |
 | [LeapMore 独立服务](LEAPMORE-STANDALONE.md) | 无 HA 部署、魔搭与 Docker、模拟验证、备份、迁移和回退 |
+| [魔搭空间更新教程](STUDIO-UPDATE.md) | 旧空间首次升级、管理台更新、保留配对、检查结果和回退 |
 | [LeapMore 车辆协议](LEAPMORE-PROTOCOL.md) | 车辆授权、记录用途、采集状态、回执和增量同步 |
 | [托管可行性](HOSTING-ALTERNATIVES.md) | Cloudflare 和 Vercel 的采样、存储和费用实验 |
 | [仪表盘与卡片](dashboard.md) | 六张卡片、界面风格与配置示例 |
