@@ -1212,7 +1212,7 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if st is None:
             return None
         from .capabilities import control_values
-        return control_values(st).get(key)
+        return control_values(st, s01=self.client._is_s01(self.vin)).get(key)
 
     async def _watch_control_confirmations(self) -> None:
         """退避读取车况并结案：命令最多等 180s，之后记录未确认状态。"""

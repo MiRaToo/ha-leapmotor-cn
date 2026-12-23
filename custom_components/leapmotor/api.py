@@ -2140,7 +2140,7 @@ class LeapmotorClient:
             车门 110     {"value":"lock"} / {"value":"unlock"}
             寻车 120     {"value":"true"}
             后备箱 130   {"value":"true"|"false"}
-            车窗 230     {"value":"2"|"0"}   ← "2"=开(目视确认: 四窗全开)
+            车窗 230     位置按车型确定，见 window_levels()
             遮阳帘 240   {"value":"10"|"0"}
             电池预热 160 {"value":"ptcon"|"ptcoff"}
             充电开关 193 {"value":"start"|"stop"}
@@ -2255,29 +2255,32 @@ class LeapmotorClient:
     #     其余取值(1,3,4,6..9, 以及 25/50/100) 云端回"请求成功"但车端不动。
     #   * 我们自己在 C10 上复核过其中两点: `100` 与 `1` 发了车不动, `2`/`0` 确实动
     #     —— 与 0~10 刻度一致、与 0~100 刻度矛盾。
-    #   * 车端只回报"开/关"这一个位(信号 1693~1696: 0=关, 非 0=开), **量不出开度**,
-    #     所以"微开/半开/全开具体开多大"要靠肉眼确认(HA 里三个按钮分别发 2/5/10)。
+    #   * S01 的位置刻度方向相反，与 LeapMore 的 closed / vent 保持一致。
     WINDOW_LEVELS: dict[str, str] = {"close": "0", "vent": "2", "half": "5", "open": "10"}
+    S01_WINDOW_LEVELS: dict[str, str] = {"close": "10", "vent": "8", "half": "5", "open": "0"}
+
+    def window_levels(self, vin: str = "") -> dict[str, str]:
+        """按当前会话绑定的车型选择车窗位置，避免影响其它车辆。"""
+        if self._is_s01(vin or self.session.car_vin):
+            return self.S01_WINDOW_LEVELS
+        return self.WINDOW_LEVELS
 
     def windows_open(self, vin: str = "", value: str = "") -> dict:
-        """开窗。value 用 `WINDOW_LEVELS` 里的值: 0=关, 2=微开, 5=半开, 10=全开。
-
-        默认全开("10");传 "2"/"5" 就是微开/半开 —— 对应官方 App 里的三档。
-        """
-        v = value or self.WINDOW_LEVELS["open"]
+        """默认全开；显式传入的协议位置值保持原样。"""
+        v = value or self.window_levels(vin)["open"]
         return self.remote_control(vin, CMD_WINDOW, {"value": str(v)})
 
     def windows_vent(self, vin: str = "") -> dict:
         """微开(≈20%)。"""
-        return self.windows_open(vin, value=self.WINDOW_LEVELS["vent"])
+        return self.windows_open(vin, value=self.window_levels(vin)["vent"])
 
     def windows_half(self, vin: str = "") -> dict:
         """半开(≈50%)。"""
-        return self.windows_open(vin, value=self.WINDOW_LEVELS["half"])
+        return self.windows_open(vin, value=self.window_levels(vin)["half"])
 
     def windows_close(self, vin: str = "") -> dict:
         """全关。"""
-        return self.windows_open(vin, value=self.WINDOW_LEVELS["close"])
+        return self.windows_open(vin, value=self.window_levels(vin)["close"])
 
     def sunshade(self, vin: str = "", on: bool = True) -> dict:
         """遮阳帘开关(on=True 开 / False 关)。状态信号 `1724`(0=全关, 100=全开)。"""
