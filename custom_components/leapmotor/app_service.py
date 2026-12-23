@@ -7,6 +7,7 @@ can select an upstream method, account, URL, credential or command number.
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from pathlib import Path
@@ -16,7 +17,7 @@ from .app_bluetooth import BluetoothApprovals, KeyIssuer
 from .app_diagnostics import RecentRequests, summary
 from .app_journal import Journal
 from .app_phone_keys import PROTOCOL as PHONE_PROTOCOL, PhoneApprovals
-from .app_models import (AppError, Binding, HISTORY_SCOPES, SCOPES, VIEW_SECONDS, fields, now_ms,
+from .app_models import (AppError, Binding, HISTORY_SCOPES, SCOPES, VIEW_SECONDS, coalesce, fields, now_ms,
                          project_state, project_vehicle, recording_status, require, uuid)
 
 OPERATIONS = frozenset({
@@ -30,12 +31,18 @@ OPERATIONS = frozenset({
 })
 
 
+BACKEND_VERSION = json.loads(Path(__file__).with_name("manifest.json").read_text(encoding="utf-8"))["version"]
+
+
 class AppService:
     def __init__(self, instance_id: str, journal_path: str | Path,
                  resolve: Callable[[str], Awaitable[list[Binding]]], *, journal=None,
+                 deployment: str = "ha", managed_updates: bool = False,
                  key_issuer: KeyIssuer | None = None, phone_provider=None,
                  resolve_access: Callable[[str], Awaitable[list[Binding]]] | None = None):
         self.instance_id = instance_id
+        self.deployment = deployment
+        self.managed_updates = managed_updates
         self.resolve = resolve
         self._resolve_access = resolve_access
         self.journal_path = Path(journal_path)
@@ -48,22 +55,6 @@ class AppService:
         self._packages = None
         self._inflight: dict[tuple, asyncio.Task] = {}
         self._history_readers: dict[int, set[Callable]] = {}
-
-    async def _coalesce(self, coord, name, run):
-        """Share work in flight, never reuse an earlier success after a failed check."""
-        key = (id(coord), name)
-        if not (task := self._inflight.get(key)) or task.done():
-            task = asyncio.create_task(run())
-            self._inflight[key] = task
-
-            def finished(done):
-                if self._inflight.get(key) is done:
-                    self._inflight.pop(key, None)
-                if not done.cancelled():
-                    done.exception()
-
-            task.add_done_callback(finished)
-        return await asyncio.shield(task)
 
     async def _bindings(self, token, *, device_access=False):
         require(isinstance(token, str) and 0 < len(token) <= 512, "unauthorized")
@@ -124,7 +115,7 @@ class AppService:
                 if self._packages is not None:
                     self._packages.observe_account(source, items)
 
-        return await self._coalesce(source, "grants", fetch)
+        return await coalesce(self._inflight, (id(source), "grants"), fetch)
 
     @staticmethod
     def _project(b: Binding, items):
@@ -213,6 +204,8 @@ class AppService:
                     for b in bindings)
                 return {
                     "instance_id": self.instance_id, "protocol_version": 1,
+                    "backend_version": BACKEND_VERSION, "deployment": self.deployment,
+                    "managed_updates": self.managed_updates,
                     "min_protocol_version": 1, "bluetooth_enrollment": PHONE_PROTOCOL if paired else "unsupported",
                     "upstream_auth_required": any(bool(b.coordinator.session_problem) for b in bindings),
                     "archive_ready": all(bool(getattr(getattr(b.coordinator, "sync_archive", None),
@@ -345,7 +338,7 @@ class AppService:
             async def refresh():
                 await check()
                 read = getattr(active, "async_app_refresh", active.async_refresh)
-                await self._coalesce(active, "state", read)
+                await coalesce(self._inflight, (id(active), "state"), read)
                 await check()
 
             if group == "history":

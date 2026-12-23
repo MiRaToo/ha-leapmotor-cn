@@ -42,8 +42,8 @@ CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 # 前端模块: 把 www/ 下的六张卡片注册成全局卡片(用户无需手动放 www/ 或配资源)。
 # CARD_VERSION 与各自 JS 文件头里的同名常量保持一致(改 JS 记得一起升, 好让浏览器拿到新文件)。
 CARD_VERSION = "1.6.21"           # leapmotor-map.js
-TRIPS_CARD_VERSION = "1.6.28"     # leapmotor-trips.js
-CONTROL_CARD_VERSION = "1.9.79"   # leapmotor-control.js
+TRIPS_CARD_VERSION = "1.6.30"     # leapmotor-trips.js
+CONTROL_CARD_VERSION = "1.9.80"   # leapmotor-control.js
 ENERGY_CARD_VERSION = "1.4.18"    # leapmotor-energy.js
 LASTWEEK_CARD_VERSION = "1.1.22"  # leapmotor-lastweek.js
 METRICS_CARD_VERSION = "1.0.9"    # leapmotor-metrics.js
@@ -210,10 +210,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         from homeassistant.core import Event
         async def _close_sync_archive(_event: Event) -> None:
             try:
-                active_ids = {item.sync_vehicle_id for item in data.values()
-                              if getattr(item, "sync_archive", None) is archive
-                              and getattr(item, "sync_vehicle_id", "")}
-                await hass.async_add_executor_job(archive.run, "add_stop_events", active_ids)
+                active = [(item.sync_vehicle_id, getattr(item, "vin", "")) for item in data.values()
+                          if getattr(item, "sync_archive", None) is archive
+                          and getattr(item, "sync_vehicle_id", "")]
+                await hass.async_add_executor_job(archive.run, "add_stop_events", active)
             except Exception as err:  # noqa: BLE001
                 log.warning("记录同步停止事实失败: %s", type(err).__name__)
             try:
@@ -236,7 +236,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if archive.ready:
         try:
             await hass.async_add_executor_job(archive.run,"add_capture_event",coordinator.sync_vehicle_id,
-                {"event":"collector_started","occurred_at_ms":int(_time.time()*1000),"origin":"leapmotor_cloud","request_result":"collector ready","sampling_interval_seconds":int(coordinator.update_interval.total_seconds()) if coordinator.update_interval else DEFAULT_POLL_SECONDS})
+                {"event":"collector_started","occurred_at_ms":int(_time.time()*1000),"origin":"leapmotor_cloud","request_result":"collector ready","sampling_interval_seconds":int(coordinator.update_interval.total_seconds()) if coordinator.update_interval else DEFAULT_POLL_SECONDS},
+                coordinator.vin or "")
         except Exception as err: log.warning("同步采集启动事实写入失败: %s: %s", type(err).__name__, err)
     # 先亮出上次的里程/能耗/配置/照片地址快照: HA 重启后这些"变化慢"的传感器不该有一段时间
     # 是 unknown(首轮是轻量刷新, 重数据要到下一轮才拉; 见 light_first_refresh)。
@@ -275,8 +276,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             if coordinator.update_interval else DEFAULT_POLL_SECONDS),
     )
     await recorder.async_load()
-    await recorder.async_sync_discards(archive, coordinator.sync_vehicle_id)
+    try:
+        await recorder.async_sync_pending(archive, coordinator.sync_vehicle_id)
+    except OSError as err:
+        # Keep live state available while the per-entry watchdog retries
+        # an interrupted track or ledger write.
+        log.warning("行程账本仍在等待存储恢复: %s", type(err).__name__)
+    # The paired phone already acquires _poll around its final grants check
+    # and manual trip completion. HA uses the same per-vehicle boundary.
+    coordinator._poll = recorder.transition_lock
     coordinator.trips = recorder
+    entry.async_create_background_task(hass, coordinator.async_watch_trip_timeout(), "leapmotor trip timeout")
     # ── 官方逐日能耗缓存(getEC; 见 energy_daily.py)──
     # 卡片/传感器的「每日耗电」数据源。已完结的日子拉一次进持久缓存, 历史不变。
     energy_days = EnergyDayStore(hass, coordinator.vin)
@@ -317,16 +327,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         entry.async_create_background_task(
             hass, coordinator.async_sync_official_charges(force=True),
             "leapmotor official charge sync")
-    if archive.ready:
-        # ⚠️ 用**条目级**后台任务: 卸载时 HA 会自动取消并等待它, 不要自己注册
-        # `entry.async_on_unload(migration.cancel)` —— 那个回调的契约是
-        # `Callable[[], Coroutine | None]`, 而 `asyncio.Task.cancel()` 返回 bool(任务仍
-        # pending 时是 True)。HA 的 `_async_process_on_unload` 把回调返回值直接交给
-        # create_task → `TypeError: a coroutine was expected, got True` → 条目被打成
-        # 不可恢复的 FAILED_UNLOAD, 只能重启 HA(issue #8 的主症状)。
-        entry.async_create_background_task(
-            hass, _async_import_sync_history(hass, coordinator),
-            "leapmotor raw history migration")
+    # Use an entry-owned task. HA cancels and joins it on unload, even while it
+    # is waiting for an unavailable archive to recover (issue #8).
+    entry.async_create_background_task(
+        hass, _async_retry_sync_history(hass, coordinator),
+        "leapmotor raw history migration")
     from .fuel_daily import FuelDayRecorder
     fuel_days = FuelDayRecorder(hass, coordinator.vin, zone)
     await fuel_days.async_load()
@@ -348,37 +353,80 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     return True
 
 
-async def _async_import_sync_history(hass: HomeAssistant, coordinator) -> None:
+async def _async_retry_sync_history(hass: HomeAssistant, coordinator) -> None:
+    """Let normal collection own archive recovery. Retry only the missing history."""
+    delay = 60
+    while True:
+        if coordinator.sync_archive.ready and coordinator.sync_vehicle_id:
+            if await _async_import_sync_history(hass, coordinator):
+                return
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, 3600)
+        else:
+            await asyncio.sleep(60)
+
+
+async def _async_import_sync_history(hass: HomeAssistant, coordinator) -> bool:
     """Import retained history without delaying existing entities or changing old Stores."""
     from .trips import COORDS_VERSION
     archive, vid = coordinator.sync_archive, coordinator.sync_vehicle_id
     recorder, charges = coordinator.trips, coordinator.charges
+    if recorder.pending_ledger_commit:
+        return False
+    # Legacy rows have no VIN of their own. Check both per-VIN Stores and
+    # the entry, then have the archive worker verify each read and write.
+    vin = str(getattr(coordinator, "vin", "") or "").strip().upper()
+    if not vin or any(str(getattr(owner, "vin", "") or "").strip().upper() != vin
+                      for owner in (recorder, charges)):
+        return False
+
+    async def scoped(operation, *args):
+        return await hass.async_add_executor_job(archive.run, operation, vid, *args, vin)
+
     try:
-        await hass.async_add_executor_job(archive.run, "set_migration_status", vid, "pending")
+        await scoped("set_migration_status", "pending")
         active = recorder.active
         history = ([active] if active else []) + list(recorder.trips)
+        missing = set(await scoped("legacy_pending", "trip", [trip.id for trip in history]))
         for trip in history:
+            if trip.id not in missing:
+                continue
             if trip is active:
+                if recorder.active is not active:
+                    continue  # A transition during preflight owns this trip now.
                 track = list(recorder._points)
             else:
                 track = await recorder.track(trip.id, 0) if trip.point_count and not trip.track_dropped else []
-            await hass.async_add_executor_job(archive.run, "import_legacy", vid, "trip", trip.id, track,
+            await scoped("import_legacy", "trip", trip.id, track,
                 {"started_at":trip.started_at or None,"ended_at":trip.ended_at or None,
                  "recording":trip is active,"partial":trip.frozen or trip.approx_time,
                  "track_dropped":trip.track_dropped,"coordinate_version":COORDS_VERSION})
-        for session in list(charges.sessions):
+        sessions = list(charges.sessions)
+        missing = set(await scoped("legacy_pending", "charge", [str(s.get("id") or "") for s in sessions]))
+        for session in sessions:
+            if str(session.get("id") or "") not in missing:
+                continue
             samples, socs = session.get("power_samples", []), session.get("soc_samples", [])
             points = [[row[0], socs[i] if i<len(socs) else None] for i,row in enumerate(samples)]
-            await hass.async_add_executor_job(archive.run, "import_legacy", vid, "charge",
+            await scoped("import_legacy", "charge",
                 str(session.get("id") or ""), points,
                 {"started_at":session.get("started_at"),"ended_at":session.get("ended_at"),"partial":session.get("partial")})
-        await hass.async_add_executor_job(archive.run, "set_migration_status", vid, "complete")
+        await scoped("set_migration_status", "complete")
+        return True
     except Exception as err:
+        if isinstance(err, ValueError) and str(err) == "vehicle_unavailable":
+            # Let the next poll register this entry again without overwriting a
+            # newer binding or changing another car's status in the shared DB.
+            if coordinator.sync_vehicle_id == vid:
+                coordinator.sync_vehicle_id = ""
+            log.warning("历史同步车辆不匹配，等待重新登记后重试")
+            return False
         try:
-            await hass.async_add_executor_job(archive.run, "set_migration_status", vid, "partial")
+            await scoped("set_migration_status", "partial")
         except Exception:
             pass
         log.warning("旧历史同步迁移未完成(保留旧记录并下次重试): %s", type(err).__name__)
+        return False
 
 
 def _register_ws_api(hass: HomeAssistant) -> None:
@@ -411,7 +459,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                     await hass.async_add_executor_job(
                         archive.run, "add_capture_event", coordinator.sync_vehicle_id,
                         {"event":"collector_stopped", "occurred_at_ms":int(_time.time()*1000),
-                         "origin":"leapmotor_cloud", "request_result":"entry unloaded"})
+                         "origin":"leapmotor_cloud", "request_result":"entry unloaded"}, coordinator.vin or "")
                 except Exception as err:
                     log.warning("同步采集卸载事实写入失败: %s: %s", type(err).__name__, err)
             from .account_runtime import detach

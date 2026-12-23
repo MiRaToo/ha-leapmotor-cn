@@ -75,6 +75,7 @@ def test_environment_isolation(configured, monkeypatch):
 
 def test_flat_upload_is_complete_and_only_studio_enables_the_gateway(tmp_path):
     source, compose = dict(files()), dict(files(compose=True))
+    assert "server/volume_backup.py" in source.keys() & compose.keys()
     assert b"LEAPMORE_STUDIO_PROXY=1" in source["Dockerfile"]
     assert b"LEAPMORE_STUDIO_PROXY" not in compose["Dockerfile"]
     first, second = tmp_path / "upload.zip", tmp_path / "other.zip"

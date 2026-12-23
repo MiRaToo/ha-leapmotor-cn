@@ -19,109 +19,282 @@
     <div id="notice" role="status" hidden></div>
     <section id="entry">
       <div class="intro">
-        <p class="kicker">LEAPMORE / 个人后端</p>
+        <p class="kicker">LeapMore · <span class="docker-only">Docker</span><span class="studio-only">魔搭创空间</span></p>
         <h1>车况与记录</h1>
-        <p>把采集留给后端。手机配对后，就能查看行程和充电记录，或在授权范围内控车。</p>
+        <p>解锁后，跟随提示登录零跑、选择车辆并连接手机。</p>
       </div>
       <form id="unlock" class="panel">
         <h2>解锁管理台</h2>
-        <label>管理员密文<input id="admin" name="admin" type="password" autocomplete="current-password" required maxlength="128" placeholder="LEAPMORE_ADMIN_TOKEN"></label>
+        <label>管理员密文<input id="admin" name="admin" type="password" autocomplete="current-password" required maxlength="128" placeholder="粘贴管理员密文" spellcheck="false"></label>
         <button type="submit">进入管理台</button>
-        <small>请使用部署时设置的管理员密文。不要在这里输入零跑密码或车辆操作密码。</small>
+        <small>使用 <code>LEAPMORE_ADMIN_TOKEN</code> 的值。请勿输入数据密钥、短信验证码或零跑密码。</small>
+        <details>
+          <summary>在哪里找管理员密文？</summary>
+          <p class="docker-only">在部署电脑打开与 <code>compose.yaml</code> 同目录的 <code>.env</code>，复制 <code>LEAPMORE_ADMIN_TOKEN=</code> 后面的值。用容器管理器部署时，在容器的环境变量中查看同名项。</p>
+          <p class="studio-only">使用复制创空间时自己备份的第二份密文。找不到时，进入自己空间的「空间管理 → 部署设置」核对同名密文变量。请保留原数据密钥。</p>
+          <p>这份密文只用于管理台，请勿发给他人或粘贴到手机 App。</p>
+        </details>
       </form>
     </section>
     <div id="dashboard" hidden>
-      <div class="heading"><div><p class="kicker">我的后端</p><h1>车辆与设备</h1></div>
-        <button id="refresh" class="secondary">更新车辆</button>
+      <div class="heading"><div><h1>车辆与设备</h1><div id="connection" class="caption"></div></div>
+        <button id="refresh" class="secondary">刷新状态</button>
       </div>
-      <div id="connection" class="caption"></div>
+      <details id="backend-update" hidden>
+        <summary><span id="update-title" aria-live="polite"></span></summary>
+        <p id="update-message" role="status"></p>
+        <ul id="update-notes" hidden></ul>
+        <details id="studio-tutorial" class="studio-only">
+          <summary>魔搭空间更新教程</summary>
+          <div class="studio-guide">
+            <p><strong>请在自己原来的非公开创空间更新。</strong> 公开模板更新后，已复制的空间不会自动跟着更新。保留原存储、密钥和配对，不要重新复制空间或退出零跑子账号。</p>
+            <h3><span>1</span>打开原空间，检查版本</h3>
+            <p>登录魔搭，核对空间名称和所属账号。进入「内容」，用管理员密文（<code>LEAPMORE_ADMIN_TOKEN</code>）解锁管理台，展开「后端」版本栏，点「检查更新」。</p>
+            <p>提示「暂无新版」就不用操作。暂时查不到时请稍后再试。如果看到「生成两份密文」，先确认打开的是自己的空间，并核对「空间管理 → 部署设置」中的原密文，别生成新的。</p>
+            <h3><span>2</span>先备份，再准备更新</h3>
+            <p>等行程和充电结束。到「备份与恢复」点「下载加密备份」，确认已保存 <code>.leapmore-backup</code> 文件，并另存原数据密钥（<code>LEAPMORE_DATA_KEY</code>）。记下车辆尾号、记录开关、电池容量和已配对手机。</p>
+            <p><strong>找不到原密钥，或不确定重新部署后能否保留原存储，请先暂停。</strong> 备份可找回记录，但不含可直接使用的账号登录信息和手机授权。正常更新无需导入备份。</p>
+            <details>
+              <summary>有「准备更新」按钮</summary>
+              <p>核对新版说明，勾选「我已保存备份和原数据密钥」，点「准备更新」。等到出现「已准备…，请重新部署」再继续。已经准备好就直接看第 3 步。</p>
+              <p>暂时不方便重新部署时，点「取消已准备的更新」。否则空间下次启动就会尝试切换，包括平台自动重启。</p>
+            </details>
+            <details>
+              <summary>旧空间没有版本栏，或提示手动更新</summary>
+              <p>例如 0.4.0 需要先在原空间更换一次部署文件。以后管理台有「准备更新」时，直接用上面的方法。</p>
+              <ol>
+                <li>打开<a href="https://github.com/MiRaToo/ha-leapmotor-cn/releases" target="_blank" rel="noopener noreferrer">后端版本发布页</a>，找目标版本的「魔搭离线部署助手」或「魔搭上传包」。如果两者都没有，先保留旧版，不要下载自动生成的 Source code 代替。</li>
+                <li>用浏览器打开助手 HTML，点「保存上传包」。跳过新建空间和生成密文。已有上传包可直接继续。</li>
+                <li>只解压外层 ZIP 一次。确认有 <code>Dockerfile</code>、<code>LICENSE</code>、<code>README.md</code> 和 <code>leapmore-source.zip</code>。最后一个 ZIP 保持原样。</li>
+                <li>回到原空间的「空间文件」，在最外层一起上传并替换这四个文件，确认保存。不要多套一层文件夹，不要上传备份、密钥或助手 HTML。</li>
+              </ol>
+            </details>
+            <h3><span>3</span>在原空间重新部署</h3>
+            <p>打开「空间管理 → 部署设置」，保留原运行变量、密文、存储、端口和已有的恢复编号。点一次「重新部署」。若上传后已在构建，等待即可。</p>
+            <p>部署期间采集会暂停，手机可能短暂离线。等空间显示「运行中」，刷新「内容」页，重新解锁管理台。</p>
+            <h3><span>4</span>核对版本、配对和记录</h3>
+            <p>确认管理台显示目标后端版本，也可在 LeapMore「我的 → 账号与连接 → 检查后端更新」核对。App 和后端的版本号可以不同。</p>
+            <p>核对车辆尾号、记录开关、电池容量和「已配对的手机」里的权限。用原手机下拉刷新「记录」，查看升级前的一次行程和一次充电。能正常同步就无需重新配对。</p>
+            <h3>遇到问题怎么办</h3>
+            <details>
+              <summary>无法准备更新，或提示上次更新未完成</summary>
+              <p>确认已勾选备份确认框，行程和充电都已结束。校验失败或空间不足时，先核对当前版本，检查网络和可用存储后重新准备。不要删除数据库腾空间。</p>
+            </details>
+            <details>
+              <summary>记录为空、变成模拟车或要求重新配对</summary>
+              <p>先别清除数据、导入或配对。核对魔搭账号、空间、原存储、数据目录（<code>LEAPMORE_DATA_DIR</code>）、原数据密钥和恢复编号（<code>LEAPMORE_RESTORE_ID</code>）。真车的 <code>LEAPMORE_SIMULATE</code> 为 0，模拟车为 1，两种模式的记录和配对分开保存。</p>
+            </details>
+            <details>
+              <summary>启动失败，如何回到上一个版本？</summary>
+              <p>仅适用于通过「准备更新」切换的版本。若试启动中断，再启动一次可尝试回到上次可用版本。手动上传的版本无法用下面的方法撤回。</p>
+              <p>仍需回退时，在原空间「部署设置」临时添加运行变量 <code>LEAPMORE_UPDATE_ROLLBACK</code>，值填 1，重新部署。核对版本、记录和授权后，移除该变量再重新部署。回退只切换程序，不会把数据恢复到过去。</p>
+              <p>如需反馈，请说明前后版本、出错步骤和提示文字。截图请遮住地址、车架号、密钥、令牌和配对码。</p>
+            </details>
+          </div>
+        </details>
+        <div id="update-guide" hidden>
+          <ol>
+            <li>等行程和充电结束后，<a href="#backup-panel">下载加密备份</a>，另存原数据密钥。备份不能恢复手机配对，请保留原存储。</li>
+            <li id="update-method"></li>
+            <li>保留原环境变量、密钥和数据目录。服务恢复后，核对版本、记录和已配对手机，无需重新配对。</li>
+          </ol>
+          <label class="option" id="update-consent" hidden><input id="update-backed-up" type="checkbox" autocomplete="off">我已保存备份和原数据密钥</label>
+        </div>
+        <ol id="update-redeploy" hidden>
+          <li>新版已准备好，当前版本仍在运行。请等行程和充电结束后，回到自己原来的非公开创空间，选择「重新部署」。</li>
+          <li>不要重新复制空间、重置环境变量或清空存储。等状态变为「运行中」，重新打开管理台核对版本、记录和已配对手机，无需重新配对。</li>
+        </ol>
+        <div class="row">
+          <button id="update-prepare" hidden disabled>准备更新</button>
+          <button id="update-cancel" class="secondary" hidden>取消已准备的更新</button>
+          <button id="update-check" class="secondary">检查更新</button>
+        </div>
+      </details>
+      <nav id="overview" aria-label="管理台快捷入口">
+        <a href="#record-panel">
+          <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 12h4l3-9 4 18 3-9h4"/></svg>
+          <span>自动记录<strong id="record-count"></strong></span>
+        </a>
+        <a id="phone-shortcut" href="#pair-panel">
+          <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="6" y="2" width="12" height="20" rx="3"/><path d="M11 18h2"/></svg>
+          <span>手机授权<strong id="phone-count"></strong></span>
+        </a>
+        <a href="#storage-panel">
+          <svg aria-hidden="true" viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14a8 3 0 0 0 16 0V5M4 12a8 3 0 0 0 16 0"/></svg>
+          <span>加密档案<strong id="archive-state"></strong></span>
+        </a>
+      </nav>
       <section id="test" class="info" hidden>
-        <strong>模拟环境</strong>　这里的车辆、位置和指令全部是测试数据。模拟操作密码为 246810。切换到真实环境后，测试配对不会继续生效。
+        <strong>当前是模拟车</strong>
+        <span id="demo-note">可试配对，模拟操作密码 246810。</span>
+        <details>
+          <summary>为什么没有登录框？如何换成自己的车？</summary>
+          <ol>
+            <li>确认是自己的私有服务。请车主在零跑官方 App 把车辆共享给另一个手机号注册的子账号。</li>
+            <li class="docker-only">在部署目录的 <code>.env</code> 中将 <code>LEAPMORE_SIMULATE</code> 改为 <code>0</code>，在该目录执行 <code>docker compose up -d</code>。使用容器管理器时，修改同名环境变量并重新部署。</li>
+            <li class="studio-only">在自己非公开的创空间打开「空间管理 → 部署设置」，把运行变量 <code>LEAPMORE_SIMULATE</code> 改为 <code>0</code>，重新部署并等待「运行中」。</li>
+            <li>重新打开管理台并解锁，用子账号接收短信登录。看到真实车辆后重新配对手机。模拟配对不能用于真车。</li>
+          </ol>
+          <small>请保留原数据密钥、管理员密文和数据目录。</small>
+        </details>
       </section>
+      <nav id="setup" aria-label="首次连接进度" hidden>
+        <ol>
+          <li id="step-account"><span>1</span><b id="step-account-title">登录子账号</b></li>
+          <li id="step-car"><span>2</span>选择车辆</li>
+          <li id="step-code"><span>3</span>生成配对码</li>
+          <li id="step-phone"><span>4</span>手机确认</li>
+        </ol>
+        <div class="split"><p id="next-step" aria-live="polite"></p><a id="next-action" href="#signin">去登录</a></div>
+      </nav>
       <section id="signin" class="panel" hidden>
-        <h2>在后端登录零跑子账号</h2>
-        <p>主账号留在官方 App。请使用已获车辆共享权限的子账号，并避免在其他设备重复登录。</p>
-        <form id="sms" class="row"><label>手机号码<input id="phone" required type="tel" inputmode="numeric" autocomplete="tel" pattern="1[0-9]{10}" maxlength="11"></label>
-          <button type="submit" class="secondary">发送验证码</button></form>
+        <h2 id="signin-title">登录零跑子账号</h2>
+        <p>主账号留在零跑官方 App。请用已接受车辆共享的另一个手机号登录，避免在其他设备重复登录子账号。</p>
+        <details>
+          <summary>还没有子账号，或找不到车辆？</summary>
+          <ol>
+            <li>准备另一个已注册零跑的手机号作为子账号。</li>
+            <li>车主在零跑官方 App 的车辆共享设置里，向这个手机号分享要记录的车。记录行程和充电需要里程权限，保存轨迹还需要定位权限。</li>
+            <li>用子账号确认已收到车辆共享，再回到这里登录。登录后未看到车辆时，点「刷新状态」。</li>
+          </ol>
+        </details>
+        <p><strong>有里程权限的新车会自动记录行程和充电。</strong>有定位权限时也会保存位置和轨迹。登录后可按车关闭。</p>
+        <form id="sms" class="row"><label>子账号手机号<input id="phone" required type="tel" inputmode="numeric" autocomplete="tel" pattern="1[0-9]{10}" maxlength="11"></label>
+          <button id="send-sms" type="submit">发送验证码</button></form>
         <form id="login" class="row" hidden><label>短信验证码<input id="code" required inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{4,8}" maxlength="8"></label>
           <button type="submit">完成登录</button></form>
+        <small id="sms-note" hidden>短信验证码 5 分钟内有效。请在本页输入，不要填到手机配对页。</small>
       </section>
       <div class="columns">
-        <div>
-          <section class="panel"><h2>后台记录</h2><p>按车设置采集。关闭后仍可在手机查询车况和控车，已有记录保留。</p><div id="vehicles"></div></section>
-          <section class="panel">
+        <div class="primary">
+          <section class="panel" id="record-panel">
+            <h2>后台记录</h2>
+            <p>有里程权限的新车默认开启。开关自动保存，关闭后保留已有记录。</p>
+            <details class="help">
+              <summary>手机没有记录，或提示「零跑档案暂不可用」？</summary>
+              <ol>
+                <li>点「刷新状态」，核对车辆尾号和记录开关。显示「等待采集」代表开关已开，车辆还没有新的有效采样。</li>
+                <li>检查子账号的里程权限和下方「档案存储」。若提示写入失败，先检查可用空间和平台配额。恢复车辆共享后，按提示重新开启记录。</li>
+                <li>手机上核对所连后端和车辆，进入「我的 → 记录同步」查看上次检查时间，点「立即同步」。旧版 App 也可在「账号与连接」点「检查连接」。</li>
+                <li>仍提示档案范围不一致？保留本机数据和备份，记下出错步骤、时间及两端版本。反馈前遮住地址、车架号和所有密文。</li>
+              </ol>
+            </details>
+            <div id="vehicles"></div>
+          </section>
+          <section class="panel" id="devices-panel">
             <h2>已配对的手机</h2>
-            <p>核对设备编号和车辆尾号后，可分别调整控车、位置和媒体，无需重新配对。仅同步记录的手机保留原授权。</p>
-            <p>撤销整部手机后，它将无法访问此后端。已下载的记录和蓝牙钥匙需要在对应设备上单独管理。</p>
+            <p>先核对手机编号和车辆尾号，再调整权限。仅同步记录的手机如需更多权限，请重新配对。</p>
+            <small>撤销后该手机将无法访问此后端。已下载的记录和蓝牙钥匙需在手机上单独管理。</small>
             <div id="devices"></div>
           </section>
-          <section class="panel">
+          <section class="panel" id="storage-panel">
             <div class="split"><h2>档案存储</h2><button id="storage-refresh" class="secondary">刷新存储</button></div>
-            <div id="storage" aria-live="polite"></div>
-            <small>可用空间来自文件系统，可能与平台剩余配额不同。请同时核对平台用量。</small>
+            <p id="storage-health" class="warning" hidden>档案暂未就绪。请检查存储空间和写入权限，然后刷新存储。</p>
+            <div id="storage-summary" aria-live="polite"></div>
+            <details class="help">
+              <summary>查看空间与备份大小</summary>
+              <div id="storage"></div>
+            </details>
+            <small>可用空间以部署平台剩余配额为准。</small>
           </section>
         </div>
         <aside>
-          <section class="panel">
+          <section class="panel" id="pair-panel">
             <h2>配对新手机</h2>
+            <p>每部手机单独配对。配对不会改变后台记录开关。</p>
             <form id="invite">
               <fieldset id="cars"><legend>选择车辆</legend></fieldset>
-              <fieldset><legend>配对用途</legend>
-                <label class="option"><input type="checkbox" id="history-purpose">仅允许同步记录</label>
-                <small id="purpose-description">完整连接默认开启每辆车可用的全部权限。取消勾选会对所有选中的车辆生效。</small>
+              <fieldset><legend>手机怎么用？</legend>
+                <div class="purpose">
+                  <label><input type="radio" name="purpose" id="full-purpose" checked>完整连接</label>
+                  <label><input type="radio" name="purpose" id="history-purpose">仅同步记录</label>
+                </div>
+                <small id="purpose-description">默认由后端提供车况、记录和控车。</small>
               </fieldset>
-              <fieldset id="scopes"><legend>允许这部手机访问</legend>
+              <fieldset id="scopes"><legend>核对手机权限</legend>
                 <label class="option"><input type="checkbox" checked disabled><span id="base-label">基础车况</span></label>
                 <label class="option"><input type="checkbox" value="mileage" checked>行程、里程与能耗</label>
                 <label class="option"><input type="checkbox" value="location" checked>位置与轨迹</label>
                 <label class="option"><input type="checkbox" value="media" checked>车图与媒体</label>
                 <label class="option"><input type="checkbox" value="control" checked aria-describedby="control-note">远程控车</label>
-                <small id="control-note">只需查看时，请取消「远程控车」。控车仍需车辆授权和操作密码。</small>
+                <small id="control-note">只想查看车况？取消勾选「远程控车」。</small>
                 <label class="option"><input type="checkbox" value="bluetooth" checked>检查蓝牙绑定资格</label>
                 <label class="option"><input type="checkbox" id="bluetooth-key" value="bluetooth_key" checked
                   aria-describedby="bluetooth-key-note">允许申请蓝牙钥匙</label>
-                <small id="bluetooth-key-note">需有本车门锁权限，并勾选控车和蓝牙资格。配对不会开通钥匙，申请时还需在支持的手机上单独确认。</small>
+                <small id="bluetooth-key-note">需门锁、控车和蓝牙资格。申请钥匙时仍需在手机确认。</small>
               </fieldset>
               <small id="scope-note" aria-live="polite">授权只在零跑账号已有权限内生效。</small>
+              <small id="address-note" class="warning" hidden></small>
               <button type="submit" id="make-code">生成一次性配对码</button>
+              <small id="code-limit">5 分钟内用一次。重新生成会使上一枚未使用的配对码失效。</small>
             </form>
             <div id="ticket" hidden>
-              <h3>在 LeapMore 中配对</h3>
-              <p id="ticket-how">从登录页选择「连接个人后端」。已在手机登录的用户可选择「仅同步记录」。</p>
-              <label>服务地址<input id="address" readonly></label>
-              <label>一次性配对码<input id="invitation" readonly></label>
-              <div class="row">
-                <button type="button" id="copy-link" hidden>复制配对链接</button>
-                <button type="button" id="copy" class="secondary">复制配对码</button>
-                <a id="open-app" hidden>打开 App</a>
-              </div>
-              <small id="link-help" hidden>链接包含一次性配对码。只在自己的手机上使用，粘贴到 LeapMore 的配对码输入框即可填入地址和配对码。</small>
-              <div id="studio-help" class="info" hidden>
-                粘贴链接后，在自己的手机上输入一次<a href="https://modelscope.cn/my/settings/token" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">魔搭只读令牌</a>。配对链接不含令牌。
-                <small>「只读」仅指魔搭平台资源。「完整连接」仍可按授权控车，权限范围与 HA 相同。请勿分享个人令牌。给家人使用可选 HA 或 Docker。</small>
-              </div>
-              <label id="manual-link" hidden>手动复制配对链接<input id="link-value" readonly autocomplete="off"></label>
+              <h3>在手机上完成连接</h3>
               <small id="expiry"></small>
+              <p id="phone-path"></p>
+              <ol class="phone-steps">
+                <li>
+                  <div id="manual-link" hidden>
+                    <label for="link-value">配对链接</label>
+                    <div class="pair-field">
+                      <input id="link-value" readonly autocomplete="off" spellcheck="false">
+                      <button type="button" id="copy-link" class="secondary pair-copy" hidden>复制配对链接</button>
+                    </div>
+                    <small id="link-help" hidden>粘贴到 App 第一个输入框，地址和配对码会自动填好。仅限本人使用。</small>
+                    <a id="open-app" hidden>本机打开 LeapMore ↗</a>
+                  </div>
+                  <span id="manual-help" hidden></span>
+                  <label id="address-label"><span id="address-title"></span><input id="address" readonly></label>
+                </li>
+                <li id="token-step" hidden>
+                  <span id="studio-token-tip" hidden>魔搭访问令牌请在 App 中点「去魔搭获取」，选择「仅读权限」。</span>
+                  <div id="studio-help" hidden>
+                    <span class="pair-heading"><strong>魔搭访问令牌</strong>
+                      <a href="https://modelscope.cn/my/settings/token" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">去魔搭获取 ↗</a>
+                    </span>
+                    <small>选择「仅读权限」，把以 ms- 开头的令牌粘贴到 App 第二栏。配对链接不含令牌。</small>
+                    <small>「只读」仅限制魔搭平台资源，完整连接仍可按授权控车。请勿分享个人令牌，家人可用 HA 或 Docker。</small>
+                  </div>
+                </li>
+                <li>
+                  <label for="invitation">一次性配对码</label>
+                  <div class="pair-field">
+                    <input id="invitation" readonly autocomplete="off" spellcheck="false">
+                    <button type="button" id="copy" class="secondary pair-copy">复制配对码</button>
+                  </div>
+                  <small id="code-help"></small>
+                </li>
+              </ol>
+              <p id="phone-finish"></p>
+              <small id="ticket-how"></small>
+              <button id="check-device" type="button" class="secondary">查看已授权手机</button>
+              <p id="device-result" role="status" hidden></p>
             </div>
+            <details class="help">
+              <summary>手机连不上，怎么检查？</summary>
+              <p class="studio-only">在自己空间的「内容」页打开管理台，确认空间正在运行。手机选择「魔搭」，用同一魔搭账号的只读令牌，勿填管理员密文。空间休眠时请先唤醒。</p>
+              <p class="docker-only">手机选择「Docker」，使用手机能访问且证书有效的 HTTPS 地址。手机上的 127.0.0.1 和 localhost 只指向手机。可将正确地址配置为 <code>LEAPMORE_PUBLIC_URL</code> 并重新部署。</p>
+              <p>确认所选用途、车辆和共享权限。配对码只能用一次，已使用、过期或更改权限后，请重新生成。</p>
+            </details>
           </section>
           <section class="panel" id="account" hidden>
             <h2>账号管理</h2>
-            <p>退出后停止采集并撤销所有手机授权，历史记录保留在当前实例。</p>
+            <p>只想离开管理台？点右上角「锁定」，后台记录会继续。退出子账号会停止采集并撤销所有手机授权，已有记录保留。</p>
             <button id="logout" class="secondary danger">退出子账号</button>
           </section>
-          <section class="panel">
+          <section class="panel" id="backup-panel">
             <h2>备份与恢复</h2>
-            <p>导出时会短暂停止接收新操作。请单独保管原数据密钥。备份不包含可用的零跑登录和手机授权。</p>
+            <p>升级或迁移前下载备份，把原数据密钥另存到密码管理器。导出时会短暂停止接收新操作。</p>
             <button id="backup" class="secondary">下载加密备份</button>
             <details>
               <summary>恢复到新目录</summary>
-              <p>只接受同一环境、相同数据密钥的备份。原目录继续工作。切换后要重新登录、授权手机并开启记录。</p>
+              <p>选择相同运行模式、相同数据密钥的备份。导入后仍使用原目录。备份不含可用的账号登录信息和手机授权。</p>
               <form id="restore">
                 <label>加密备份文件<input id="restore-file" type="file" accept=".leapmore-backup" required></label>
                 <button type="submit" class="secondary">校验并导入</button>
               </form>
               <div id="restored" hidden>
-                <p>已验证。在原实例停止采样并退出账号后，将以下编号填入部署环境的 LEAPMORE_RESTORE_ID 并重启。清空编号可切回初始目录。</p>
+                <p>已验证，尚未切换。记下原恢复编号，先停用旧服务。将下方编号填入部署环境的 LEAPMORE_RESTORE_ID，重启后核对历史、重新登录、配对并开启记录。回退时恢复原编号或原空值。</p>
                 <label>恢复编号<input id="restore-id" readonly></label>
               </div>
             </details>
@@ -130,6 +303,6 @@
       </div>
     </div>
   </main>
-  <footer>管理密文只在当前页面使用。离开时请锁定管理台。</footer>
+  <footer>管理台闲置 10 分钟后自动锁定。使用公共设备时，请在离开前锁定管理台。</footer>
 </body>
 </html>

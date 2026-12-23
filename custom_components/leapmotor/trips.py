@@ -33,14 +33,17 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import math
 import os
+import re
 import shutil
 import time
 import uuid
-from dataclasses import asdict, dataclass, field
+from collections.abc import Sequence
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:                      # 只用于类型标注 —— 让本模块能脱离 HA 运行时被导入
@@ -58,8 +61,9 @@ COORDS_VERSION = 2
 MIN_TRIP_KM = 0.2                # 短于这个距离的行程丢弃(挪车)
 MIN_EFFICIENCY_KM = 0.5          # 里程太短时不给"百公里能耗"(除出来的数没有意义)
 PARKED_CONFIRM_SECONDS = 60      # 停车确认窗口(至少这么久没动才算行程结束)
-FROZEN_LIMIT_SECONDS = 1800      # 30 分钟收不到新帧 → 强制收尾(并把结束时刻回拨)
-MAX_TRACK_POINTS = 3000          # 单段轨迹点存储上限(6 秒采样 ≈ 5 小时; 超出等距抽稀)
+FROZEN_LIMIT_SECONDS = 600       # 10 分钟没有新行驶或泊车证据，按最后移动时刻收尾
+MAX_TRACK_POINTS = 3000          # 单段轨迹点存储上限(6 秒采样 ≈ 5 小时)
+TRACK_COMPACT_BATCH = 120        # 满后一次腾出约 12 分钟的空间，避免每帧重扫
 # 单帧总里程跳变超过这个值判为毛刺(信号异常/云端串帧), 不记账也不立基线。
 # 依据: 对照 mate 的 `_RECONSTRUCT_MAX_TRIP_KM`(1500 km) —— 一次未观测区间再长,
 # 也不该长到 1500 km; 真跳这么大只能是脏数据。
@@ -77,6 +81,9 @@ POINT_BYTES_ESTIMATE = 41        # 单点 JSON 体积估算(没有文件系统�
 BACKUP_SUFFIX = ".pre-shard.bak" # 迁移前旧索引文件的备份后缀(只写一次, 用户可自删)
 PERSIST_HEARTBEAT_SECONDS = 600  # 帧基准(_last_frame_ts/_last_fresh_wall)的落盘心跳间隔
 DEFAULT_CAPACITY_KWH = 67.0      # C10 纯电 RWD **可用**容量(仅用于 ΔSOC → kWh 折算; 可在配置里改)
+
+# Persisted as [trip_id, observation_id, phase, started_at_ms, ended_at_ms].
+TripLink = tuple[str, str | None, str, int | None, int | None]
 
 
 # ── 坐标空间迁移(换算公式修复的配套) ──────────────────────────
@@ -224,6 +231,40 @@ def downsample(points: list, max_points: int) -> list:
     return out
 
 
+def _track_priority(a: list, b: list, c: list) -> tuple[float, bool]:
+    """丢掉 b 会留下多长的空窗？间隔相同时优先保留急转、停走和 GPS 信号变化。"""
+    if (len(a) < 4 or len(c) < 4 or not isinstance(a[3], (int, float))
+            or not isinstance(c[3], (int, float)) or not c[3] > a[3]):
+        return math.inf, True  # 旧版点可能没有时间
+    span = c[3] - a[3]
+    if len(b) < 3:
+        return span, True
+    if (b[2] == 0) != (a[2] == 0) or (b[2] == 0) != (c[2] == 0):
+        return span, True
+    if a[0] is None and b[0] is None and c[0] is None:
+        return span, False
+    if not all(isinstance(v, (float, int)) for v in (a[0], a[1], b[0], b[1], c[0], c[1])):
+        return span, True
+    # 局部平面近似，叉积绝对值大于点积表示方向变化超过 45 度。
+    scale = math.cos(math.radians(b[0]))
+    x1, y1 = (b[1] - a[1]) * scale, b[0] - a[0]
+    x2, y2 = (c[1] - b[1]) * scale, c[0] - b[0]
+    return span, abs(x1 * y2 - y1 * x2) > x1 * x2 + y1 * y2
+
+
+def _compact_track(points: list) -> None:
+    """只从密集区挑选不相邻的内点，保留首尾和真实缺口两侧。"""
+    candidates = range(1, len(points) - 1)
+    remove = set()
+    for i in sorted(candidates, key=lambda i: _track_priority(points[i-1], points[i], points[i+1])):
+        if i - 1 in remove or i + 1 in remove:
+            continue
+        remove.add(i)
+        if len(remove) >= TRACK_COMPACT_BATCH:
+            break
+    points[:] = [point for i, point in enumerate(points) if i not in remove]
+
+
 def reconstruction_duration_min(distance_km: float | None,
                                 seconds: float | None) -> float | None:
     """补记行程的时长: 观测区间秒数 → 分钟; **隐含均速不合理时返回 None**。
@@ -309,6 +350,18 @@ class _MemoryStore:
         self.data = None
 
 
+def _contains_commit(path: str, marker: str) -> bool:
+    """Verify a fresh write without parsing a potentially large monthly track."""
+    needle = marker.encode("ascii")
+    with open(path, "rb") as handle:
+        previous = b""
+        while chunk := handle.read(4096):
+            if needle in previous + chunk:
+                return True
+            previous = chunk[-len(needle):]
+    return False
+
+
 @dataclass
 class Trip:
     """一段行程。时间为 epoch 秒; 坐标对外一律 WGS-84。"""
@@ -350,7 +403,17 @@ class Trip:
 
     def summary(self) -> dict[str, Any]:
         """不含轨迹点的摘要(给列表/属性用)。"""
-        return {k: v for k, v in asdict(self).items() if k not in ("points", "_end_range_candidate")}
+        return {key: getattr(self, key) for key in _SUMMARY_FIELDS}
+
+
+# Only scalar fields are public. Never traverse points or publish internal state.
+_SUMMARY_FIELDS = (
+    "id", "started_at", "ended_at", "distance_km", "duration_min", "start_soc", "end_soc",
+    "start_odo", "end_odo", "energy_kwh", "efficiency", "avg_speed_kmh", "start_lat",
+    "start_lon", "end_lat", "end_lon", "distance_source", "reconstructed", "frozen",
+    "approx_time", "gap_seconds", "point_count", "manually_ended", "track_dropped",
+    "start_range_km", "end_range_km", "start_range_basis", "end_range_basis",
+)
 
 
 class TripRecorder:
@@ -369,7 +432,7 @@ class TripRecorder:
             self._store = store
         else:
             from homeassistant.helpers.storage import Store
-            self._store = Store(hass, STORE_VERSION, f"leapmotor_{vin}_trips")
+            self._store = Store(hass, STORE_VERSION, f"leapmotor_{vin}_trips", atomic_writes=True)
         # 轨迹存储上限(MB): 0 = 不限制。只清轨迹分片, 摘要永久保留(见 async_enforce_store_limit)。
         self.store_limit_mb = float(store_limit_mb or 0.0)
         # 分片存储: 可注入工厂(单测); 默认 HA Store; 无 hass 时退回内存替身
@@ -380,9 +443,17 @@ class TripRecorder:
         self._enforcing = False
         self.trips: list[Trip] = []
         self.discarded_trip_ids: set[str] = set()
+        # HA's Store and raw archive have separate commits. Keep actions beside
+        # the ledger that produced them, scoped by this recorder's VIN.
+        self.transition_lock = asyncio.Lock()
+        self.pending_deletes: dict[str, str | None] = {}  # id → shard month still to clean
+        self._pending_links: list[TripLink] = []
+        self._unsaved_track_months: set[str] = set()
+        self._sync_dirty = False
         self.gaps: list[dict[str, Any]] = []          # 无法归属的里程(期间充过电)
         self._active: Trip | None = None
         self._points: list[list[float]] = []
+        self._unthinned_km: float | None = None  # 首次压缩前计算，之后逐点累加
         # Unlike the HA map track, the active ledger retains repeated coordinates
         # and readings without GPS. It holds only the current drive's samples.
         self._active_samples: list[list] = []
@@ -390,7 +461,8 @@ class TripRecorder:
         self._last_frame_ts: float | None = None      # 车端时间戳(sts), 判重复帧
         self._last_moving_ts: float = 0.0             # 最后一次"确实在动"的帧时刻
         self._last_frame_wall: float = 0.0            # 最近一次收到帧的墙钟时间
-        self._last_fresh_wall: float = 0.0            # 最近一次收到**非重复帧**的墙钟时间(冻结兜底基准)
+        self._last_fresh_wall: float = 0.0            # 最近一次收到**非重复帧**的墙钟时间
+        self._last_trip_signal_wall = 0.0             # 只有行驶、停车或里程推进才延长行程
         self._parked_since: float | None = None
         self._last_odo: float | None = None
         self._last_soc: float | None = None
@@ -423,6 +495,20 @@ class TripRecorder:
             log.warning("行程记录: 规整了 %d 段历史补记行程(标注时间近似)", fixed)
             self._save_soon(delay=1)      # 立刻回写, 免得每次启动都重做一遍
         self.discarded_trip_ids = set(data.get("discarded_trip_ids") or [])
+        pending = data.get("pending_trip_deletes")
+        if isinstance(pending, dict):
+            self.pending_deletes = {
+                key: month for key, month in pending.items()
+                if month is None or isinstance(month, str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}", month)
+            }
+        self._pending_links = [
+            tuple(row) for row in data.get("pending_trip_links") or []
+            if isinstance(row, (list, tuple)) and len(row) == 5
+            and isinstance(row[0], str) and row[0]
+            and (row[1] is None or isinstance(row[1], str))
+            and row[2] in ("recording", "completed", "partial")
+            and all(value is None or type(value) is int for value in row[3:])
+        ]
         self.gaps = list(data.get("gaps") or [])
         self._last_odo = data.get("last_odo")
         self._last_soc = data.get("last_soc")
@@ -436,6 +522,7 @@ class TripRecorder:
         self._last_saved_frame_ts = self._last_frame_ts
         active = data.get("active")
         if isinstance(active, dict):
+            self._last_trip_signal_wall = float(data.get("last_trip_signal_wall") or self._last_fresh_wall)
             self._active = Trip(**{k: v for k, v in active.items()
                                    if k in Trip.__dataclass_fields__})
             self._points = list(active.get("points") or [])
@@ -459,10 +546,27 @@ class TripRecorder:
         if self._active:
             saved = data.get("active_samples")
             self._active_samples = list(saved if isinstance(saved, list) else self._points)
+            distance = data.get("active_unthinned_km")
+            if (coords_v == COORDS_VERSION and isinstance(distance, (int, float))
+                    and math.isfinite(distance) and distance >= 0):
+                self._unthinned_km = distance
         # ── 轨迹分片迁移(旧布局把轨迹点存在索引里) + 常驻月预热 ──
         migrated = await self._migrate_to_shards()
         if migrated:
             self._save_soon(delay=1)
+        # A delayed index callback may have run before a failing shard write.
+        # Recover retained points without replacing any sibling in the month.
+        recovery = data.get("pending_trip_tracks")
+        if isinstance(recovery, dict):
+            for tid, points in recovery.items():
+                trip = self.get(tid)
+                if not trip or not isinstance(points, list) or len(points) != trip.point_count:
+                    continue
+                month = self._trip_month(trip)
+                self._unsaved_track_months.add(month)
+                tracks = await self._load_shard(month)
+                tracks[tid] = trip.points = points
+                self._sync_dirty = True
         await self._prime_cache()
         log.info("行程记录: 已载入 %d 段历史行程, %d 条漏采记录", len(self.trips), len(self.gaps))
         # 空间上限: 用户调小上限后重载即生效(只清最老的月份轨迹, 摘要永久保留)
@@ -472,23 +576,37 @@ class TripRecorder:
         self._save_pending = False
         self._last_saved_frame_ts = self._last_frame_ts   # 落盘即"基准已保存"(心跳节流)
         active, points, last_moving_ts = self._active, self._points, self._last_moving_ts
+        # HA can flush delayed saves independently of explicit writes, including
+        # during shutdown. Only include tracks that have not committed yet.
+        recovery = {
+            tid: trip.points for tid, _, phase, _, _ in self._pending_links
+            if phase != "recording" and (trip := self.get(tid)) and trip.points
+            and self._trip_month(trip) in self._unsaved_track_months
+        } if self._unsaved_track_months else {}
         return {
             "trips": [t.summary() for t in self.trips],
             "discarded_trip_ids": sorted(self.discarded_trip_ids),
+            **({"pending_trip_deletes": dict(self.pending_deletes)} if self.pending_deletes else {}),
+            **({"pending_trip_links": list(self._pending_links)} if self._pending_links else {}),
+            **({"pending_trip_tracks": recovery} if recovery else {}),
             "gaps": self.gaps,
             "last_odo": self._last_odo,
             "last_soc": self._last_soc,
             "last_frame_ts": self._last_frame_ts,
             "manual_end_ts": self._manual_end_ts,
             "last_fresh_wall": self._last_fresh_wall or None,
+            **({"last_trip_signal_wall": self._last_trip_signal_wall} if active else {}),
             # 用"最后确实在动"的帧时刻: 重启后又遇冻结收尾时, 结束时刻要能回拨到它
             "last_moving_ts": last_moving_ts or None,
             # 坐标空间版本(见 COORDS_VERSION): 下次加载据此判断要不要迁移
             "coords_version": COORDS_VERSION,
             # 轨迹分片布局版本: 缺失 = 旧布局(轨迹点在 trips[].points 里), 加载时迁移
             "shard_version": SHARD_VERSION,
-            "active": {**asdict(active), "points": points} if active is not None else None,
-            "active_samples": self._active_samples if active is not None else [],
+            "active": {**active.summary(), "_end_range_candidate": active._end_range_candidate,
+                       "points": list(points)} if active is not None else None,
+            "active_samples": list(self._active_samples) if active is not None else [],
+            **({"active_unthinned_km": self._unthinned_km}
+               if active is not None and self._unthinned_km is not None else {}),
         }
 
     def _save_soon(self, delay: int = 5) -> None:
@@ -508,7 +626,7 @@ class TripRecorder:
         if self.hass is None:
             return _MemoryStore()
         from homeassistant.helpers.storage import Store
-        return Store(self.hass, SHARD_STORE_VERSION, self._shard_key(month))
+        return Store(self.hass, SHARD_STORE_VERSION, self._shard_key(month), atomic_writes=True)
 
     def _shard_store(self, month: str):
         store = self._shard_stores.get(month)
@@ -522,7 +640,9 @@ class TripRecorder:
 
     def _pinned_months(self) -> set[str]:
         """不许被 LRU 淘汰的月份: 当前月 + 最新一段行程所在月(传感器要同步读它的点)。"""
-        pinned = {month_key_of(time.time())}
+        pinned = {month_key_of(time.time()), *self._unsaved_track_months}
+        if self._active:
+            pinned.add(self._trip_month(self._active))
         if self.trips:
             pinned.add(self._trip_month(self.trips[-1]))
         return pinned
@@ -562,6 +682,9 @@ class TripRecorder:
             self._touch_month(month)
             return cached
         data = await self._shard_store(month).async_load() or {}
+        if month in self._shard_cache:
+            # A concurrent read or trip completion may have published a newer view.
+            return self._shard_cache[month]
         tracks = {str(k): v for k, v in (data.get("tracks") or {}).items() if isinstance(v, list)}
         self._shard_cache[month] = tracks
         self._hydrate_month(month)
@@ -624,7 +747,7 @@ class TripRecorder:
         for month, tracks in sorted(buckets.items()):
             merged = await self._load_shard(month)
             merged.update(tracks)
-            await self._shard_store(month).async_save(self._shard_dump(month))
+            await self._save_checked(self._shard_store(month), self._shard_dump(month))
             self._hydrate_month(month)                # 迁移完成后把点挂回内存镜像(传感器要用)
             for t in self.trips:                      # 回填点数(旧数据没有这个字段)
                 if t.id in tracks:
@@ -633,34 +756,170 @@ class TripRecorder:
                     total, len(buckets))
         return total
 
-    async def async_sync_discards(self, archive, vehicle_id: str) -> None:
-        if not self.discarded_trip_ids or not archive.ready:
+    @property
+    def pending_ledger_commit(self) -> bool:
+        """Do not let background migration publish uncommitted local changes."""
+        return self._sync_dirty
+
+    @property
+    def has_pending_sync(self) -> bool:
+        return bool(self._sync_dirty or self.pending_deletes or self.discarded_trip_ids or self._pending_links)
+
+    async def _save_checked(self, store, value: dict) -> None:
+        """HA Store logs certain write errors and can return without writing.
+
+        Verify critical file commits in the executor before trusting an ACK.
+        Normal delayed samples and database-backed stores need no readback.
+        """
+        path = getattr(store, "path", None)
+        if self.hass is None or not path:
+            await store.async_save(value)
             return
-        ids = tuple(self.discarded_trip_ids)
+        marker = uuid.uuid4().hex
+        await store.async_save({"_trip_commit": marker, **value})
+        if not await self.hass.async_add_executor_job(_contains_commit, path, marker):
+            raise OSError("Trip store did not commit the requested write")
+
+    async def _persist_transitions(self, *, deleting: Trip | None = None) -> None:
+        """Write newly completed tracks before the index and its delivery intents."""
+        for month in self._unsaved_track_months:
+            await self._save_checked(self._shard_store(month), self._shard_dump(month))
+        self._unsaved_track_months.clear()
+        snapshot = self._dump()
+        if deleting is not None:
+            month = self._trip_month(deleting) if deleting.point_count else None
+            snapshot["trips"] = [row for row in snapshot["trips"] if row["id"] != deleting.id]
+            snapshot["pending_trip_deletes"] = {**self.pending_deletes, deleting.id: month}
+        await self._save_checked(self._store, snapshot)
+        if deleting is not None:
+            self.trips = [trip for trip in self.trips if trip.id != deleting.id]
+            self.pending_deletes = dict(snapshot["pending_trip_deletes"])
+            self._usage_cache = None
+        self._sync_dirty = False
+
+    async def _cleanup_deleted_tracks(self) -> None:
+        for tid, month in self.pending_deletes.items():
+            if not month:
+                continue
+            try:
+                tracks = await self._load_shard(month)
+                if tid in tracks:
+                    updated = dict(tracks)
+                    del updated[tid]
+                    await self._save_checked(self._shard_store(month), {
+                        "version": SHARD_STORE_VERSION, "month": month, "tracks": updated,
+                    })
+                    tracks.pop(tid, None)
+                self.pending_deletes[tid] = None
+            except Exception as err:  # An unavailable shard must not block the archive tombstone.
+                log.warning("行程轨迹清理待重试: %s", type(err).__name__)
+
+    async def _publish_link(self, execute, archive, vehicle_id: str, link: TripLink) -> None:
+        tid, oid, phase, start, end = link
+        if tid in self.pending_deletes or tid in self.discarded_trip_ids:
+            return
+        if not oid and phase != "recording" and (trip := self.get(tid)) and trip.point_count:
+            # An archive outage can span a whole drive. Preserve only the
+            # points the HA card actually retained and label them as such.
+            if await execute(archive.run, "legacy_pending", vehicle_id, "trip", [tid], self.vin):
+                meta = {"started_at": trip.started_at, "ended_at": trip.ended_at,
+                        "partial": phase == "partial", "coordinate_version": COORDS_VERSION}
+                await execute(archive.run, "import_legacy", vehicle_id, "trip", tid,
+                              await self.track(tid), meta, self.vin)
         try:
-            await self.hass.async_add_executor_job(archive.run, "discard_trip_groups", vehicle_id, ids)
-        except Exception as err:
+            await execute(archive.run, "associate_observation", vehicle_id, "trip", *link, self.vin)
+        except ValueError as err:
+            if not oid or str(err) != "not_found":
+                raise
+            # An observation may have been deliberately removed. Never
+            # recreate it or attach the next poll's ID in its place.
+            await execute(archive.run, "app_scope", vehicle_id, self.vin)
+            await execute(archive.run, "associate_observation", vehicle_id,
+                          "trip", tid, None, phase, start, end, self.vin)
+
+    async def async_sync_pending(self, archive, vehicle_id: str, links: Sequence[TripLink] = (),
+                                 *, hass=None) -> None:
+        """Run under transition_lock (or during load). Replays are idempotent.
+
+        A normal recording tick keeps HA's existing delayed writes. Persist a
+        failed live link immediately, and every terminal change before publishing.
+        """
+        if not links and not self.has_pending_sync:
+            return
+        ready = bool(archive is not None and archive.ready and vehicle_id)
+        live_only = (not self.has_pending_sync and len(links) == 1
+                     and links[0][2] == "recording" and ready)
+        self._pending_links.extend(links)
+        if self._sync_dirty or (links and not live_only):
+            self._sync_dirty = True
+            for tid, _, phase, _, _ in links:
+                if phase != "recording" and (trip := self.get(tid)) and trip.point_count:
+                    self._unsaved_track_months.add(self._trip_month(trip))
+            await self._persist_transitions()
+        await self._cleanup_deleted_tracks()
+        if not ready:
+            return
+        execute = (hass or self.hass).async_add_executor_job
+        try:
+            if not live_only:
+                # Re-resolve the pair before replaying destructive actions, including
+                # across a reload where the archive or selected vehicle may differ.
+                await execute(archive.run, "app_scope", vehicle_id, self.vin)
+            for tid in self.pending_deletes:
+                await execute(archive.run, "delete_entity", vehicle_id, "record", tid, "trip", True)
+            if self.discarded_trip_ids:
+                await execute(archive.run, "discard_trip_groups", vehicle_id, tuple(self.discarded_trip_ids), self.vin)
+            for link in self._pending_links:
+                await self._publish_link(execute, archive, vehicle_id, link)
+        except (Exception, asyncio.CancelledError) as err:
+            if live_only:
+                self._sync_dirty = True
+                await self._persist_transitions()
+            if isinstance(err, asyncio.CancelledError):
+                raise
+            if isinstance(err, ValueError) and str(err) == "vehicle_unavailable":
+                # A mismatched binding must not disable the shared archive for
+                # other cars. Leave this recorder's actions pending.
+                log.warning("行程档案与车辆不匹配，保留待同步操作")
+                return
             archive.error = type(err).__name__
             archive.ready = False
             log.warning("同步行程分组待重试: %s", archive.error)
             return
-        self.discarded_trip_ids.difference_update(ids)
-        self._save_soon()
+        self.pending_deletes = {tid: month for tid, month in self.pending_deletes.items() if month}
+        self.discarded_trip_ids.clear()
+        self._pending_links.clear()
+        if not live_only:
+            self._save_soon()
 
     # ── 主入口: 每帧调用 ──
     def process(self, st, now: float | None = None, *, reev: bool | None = None,
-                frame_received: bool = True) -> None:
-        """处理一帧车况(速度/挡位/里程/SOC/位置)。异常不该影响轮询, 由调用方兜底。"""
+                frame_received: bool = True) -> bool:
+        """处理实收帧，返回该采样是否可关联到行程。缓存、旧帧和重复帧均不新增采样。"""
         now = now or time.time()
+        self.expire(now)
+        if not frame_received:
+            return False
         frame_ts = st.get("signal_time")
-        driving = bool(st.vehicle_state == "driving" or (st.get("speed") or 0) > 1)
+        if frame_ts is not None and (not math.isfinite(frame_ts) or frame_ts <= 0):
+            frame_ts = None
+        previous_frame_ts = self._last_frame_ts
+        if frame_ts is not None and previous_frame_ts and frame_ts < previous_frame_ts:
+            return False
+        motion = st.vehicle_state
+        driving = motion == "driving" or (st.get("speed") or 0) > 1
+        parked = not driving and motion == "parked"
+        plugged = not driving and (bool(st.charge_plugged) or bool(st.charging))
+        stale = frame_ts is not None and frame_ts == previous_frame_ts
+        # 允许同一车端时间的驻车或插枪修正确认停车，但不能用旧的 D 挡重复开段。
+        if stale and not (self._active and (parked or plugged)):
+            return False
         if self._manual_end_ts is not None:
             # A stale cloud response, including an older queued response after
             # restart, must never resurrect a recording that the phone closed.
-            timed = frame_ts is not None and math.isfinite(frame_ts) and frame_ts > 0
-            if (not frame_received or (timed and frame_ts <= self._manual_end_ts)
-                    or (not timed and driving)):
-                return
+            if ((frame_ts is not None and frame_ts <= self._manual_end_ts)
+                    or (frame_ts is None and driving)):
+                return False
             self._manual_end_ts = None
         # 补记的起点=最后一次**非重复帧**的墙钟(重复帧的数据是旧的, 不能当观测边界)
         prev_seen_wall = self._last_fresh_wall or None
@@ -668,10 +927,8 @@ class TripRecorder:
         self._last_frame_wall = now
         prev_pos = self._prev_pos                  # 更新前先留下"上一帧的位置"
         lat_now, lon_now = st.latitude_wgs, st.longitude_wgs
-        if lat_now is not None and lon_now is not None:
-            self._prev_pos = (lat_now, lon_now)    # 含重复帧: 它就是"最后已知位置"
-        previous_frame_ts = self._last_frame_ts
-        stale = frame_ts is not None and frame_ts == previous_frame_ts
+        if not stale and lat_now is not None and lon_now is not None:
+            self._prev_pos = (lat_now, lon_now)
         if frame_ts is not None:
             self._last_frame_ts = frame_ts
             # 帧基准落盘心跳: 重启后云端常先把**同一帧**再回一遍, 落过盘才认得出它是重复帧
@@ -683,11 +940,9 @@ class TripRecorder:
         if not stale:
             self._last_fresh_wall = now
         frame_time = (frame_ts / 1000.0) if frame_ts else now
-        # 续航只关联到有可信车端时间的实收帧；状态机仍按原规则处理缓存帧和墙钟回退。
-        range_frame = (frame_received and not stale and frame_ts is not None
-                       and math.isfinite(frame_ts) and frame_ts > 0)
-        soc = st.soc
-        odo = self._guard_odometer(st.get("odometer"), fresh=not stale, now=now)
+        range_frame = not stale and frame_ts is not None
+        soc = self._last_soc if stale else st.soc
+        odo = self._last_odo if stale else self._guard_odometer(st.get("odometer"), fresh=True, now=now)
         # 注意: `_last_soc` / `_last_odo` 是"**上一帧**的值", 漏采补记要拿它做对比,
         # 所以只能在函数末尾更新 —— 之前把它提前更新, 导致能耗算成 0、"期间充过电"判不出来。
         prev_soc, prev_odo = self._last_soc, self._last_odo
@@ -697,19 +952,16 @@ class TripRecorder:
             if driving:
                 # 起飞前如果里程已经跳过(云端在开车期间给的是旧帧), 先把那段漏采记上,
                 # 否则它会跟着这趟行程的 start_odo 一起被"吃掉", 里程就少算了。
-                if not stale:
-                    self._add_gap_or_reconstruct(
-                        prev_odo, odo, prev_soc, soc, (prev_seen_wall or prev_time), now, st,
-                        reason="行程开始前观测到里程跳变", prev_pos=prev_pos)
+                self._add_gap_or_reconstruct(
+                    prev_odo, odo, prev_soc, soc, (prev_seen_wall or prev_time), now, st,
+                    reason="行程开始前观测到里程跳变", prev_pos=prev_pos)
                 self._start(st, frame_time, now, odo)
-                if range_frame and (previous_frame_ts is None or not math.isfinite(previous_frame_ts)
-                                    or frame_ts > previous_frame_ts):
+                if range_frame:
                     km, basis = st.range_with_basis(reev=reev)
                     self._active.start_range_km = km
                     self._active.start_range_basis = basis
                     self._active._end_range_candidate = (frame_time, km, basis)
-                if not stale:
-                    self._add_point(st, now)
+                self._add_point(st, now)
                 if range_frame:
                     self._remember_active(st, frame_time, odo)
                 self._last_moving_ts = frame_time
@@ -721,54 +973,52 @@ class TripRecorder:
             if soc is not None:
                 self._last_soc = soc
             self._remember_frame(frame_time, st)
-            return
+            return True
 
         # ── 行程进行中 ──
         if not stale:
             self._remember_frame(frame_time, st)
         if range_frame:
             self._remember_active(st, frame_time, odo)
-        if driving:
+        advanced = not stale and odo is not None and prev_odo is not None and odo > prev_odo
+        if not stale and (driving or parked or plugged or advanced):
+            self._last_trip_signal_wall = now
+        if driving or (advanced and not parked and not plugged):
             self._parked_since = None
-            previous_moving_ts = self._last_moving_ts
-            if not stale:
-                self._add_point(st, now)
-                self._last_moving_ts = frame_time
-            else:
-                self._last_moving_ts = max(self._last_moving_ts, frame_time)
+            self._add_point(st, now)
+            self._last_moving_ts = max(self._last_moving_ts, frame_time)
             candidate = self._active._end_range_candidate
             if (range_frame and frame_time > self._active.started_at
                     and (candidate is None or frame_time > candidate[0])):
                 km, basis = st.range_with_basis(reev=reev)
                 self._active._end_range_candidate = (frame_time, km, basis)
             # 合并活动行程的写盘。只要有未保存的行驶观测，正常关机时 Store 就会落盘。
-            if not self._save_pending and (not stale or self._last_moving_ts != previous_moving_ts):
+            if not self._save_pending:
                 self._save_soon(delay=PERSIST_HEARTBEAT_SECONDS)
-        else:
+        elif parked or plugged:
             if self._parked_since is None:
                 self._parked_since = now
                 log.debug("车已停下, %d 秒内不再动就收尾这段行程", self._confirm_seconds())
             # 插枪 = 立即收尾(不用等 60 秒确认)。⚠️ 必须用 `charge_plugged` 的白名单判据:
             # 直接 `bool(charge_connection)` 会把 1149=5 当成"插着枪", 而 5 其实是**非连接**
             # (真机: 没插枪时 0↔5 交替) —— 那样会把正常停车当成插枪、行程被提前切断。
-            plugged = bool(st.charge_plugged) or bool(st.charging)
             if plugged or (now - self._parked_since) >= self._confirm_seconds():
-                self._finish(st, now, frozen=False, odo=odo)
-                self._last_odo = odo if odo is not None else prev_odo
-                if soc is not None:
-                    self._last_soc = soc
-                return
-
-        # ── 车端不再上报(冻结)兜底: 超过 FROZEN_LIMIT_SECONDS 没有新帧就强制收尾 ──
-        #    收尾时把结束时刻回拨到"最后一次确实在动"的那一帧, 免得把失联时间算进时长
-        if self._active is not None and self._last_fresh_wall \
-                and (now - self._last_fresh_wall) > FROZEN_LIMIT_SECONDS:
-            log.info("行程记录: %d 秒收不到新车端帧 -> 强制收尾(结束时刻回拨)",
-                     int(now - self._last_fresh_wall))
-            self._finish(st, now, frozen=True, odo=odo)
+                self._finish(None if stale else st, now, frozen=False, odo=odo)
+        else:
+            self._parked_since = None
         self._last_odo = odo if odo is not None else prev_odo
         if soc is not None:
             self._last_soc = soc
+        return not stale
+
+    def expire(self, now: float | None = None) -> bool:
+        """在没有新帧的情况下也能独立按最后一次移动收尾。"""
+        now = now or time.time()
+        if (self._active is None or not self._last_trip_signal_wall
+                or now - self._last_trip_signal_wall < FROZEN_LIMIT_SECONDS):
+            return False
+        self._finish(None, now, frozen=True)
+        return True
 
     def _remember_frame(self, frame_time: float, st) -> None:
         """记住这一帧的时间与位置 —— 补记行程时要用它当"起点观测"。
@@ -828,10 +1078,12 @@ class TripRecorder:
             start_lon=st.longitude_wgs,
         )
         self._points = []
+        self._unthinned_km = None
         self._active_samples = []
         self._started_wall = now
         self._last_moving_ts = frame_time
         self._last_fresh_wall = now
+        self._last_trip_signal_wall = now
         log.info("行程开始(%s @ %s, SOC %s%%)", self._active.id,
                  self._dt(frame_time), self._active.start_soc)
 
@@ -853,9 +1105,14 @@ class TripRecorder:
         # [lat, lon, speed], 卡片按长度兼容, 不受影响。
         speed = round(float(st.get("speed") or 0.0), 1)
         ts = round(float(now), 1) if now else None
+        if self._unthinned_km is not None and self._points:
+            last = self._points[-1]
+            self._unthinned_km += haversine_km(last[0], last[1], lat, lon)
         self._points.append([lat, lon, speed, ts, st.soc])
         if len(self._points) > MAX_TRACK_POINTS:
-            self._points = downsample(self._points, MAX_TRACK_POINTS)
+            if self._unthinned_km is None:
+                self._unthinned_km = track_length_km(self._points) or 0.0
+            _compact_track(self._points)
 
     def _remember_active(self, st, frame_time: float, odo: float | None) -> None:
         """Use vehicle report time for the live ledger and never carry GPS forward."""
@@ -871,7 +1128,7 @@ class TripRecorder:
             lat = lon = None
         self._active_samples.append([lat, lon, st.get("speed"), frame_time, st.soc, odo])
         if len(self._active_samples) > MAX_TRACK_POINTS:
-            self._active_samples = downsample(self._active_samples, MAX_TRACK_POINTS)
+            _compact_track(self._active_samples)
 
     def active_samples(self) -> list:
         return list(self._active_samples) if self._active is not None else []
@@ -905,8 +1162,8 @@ class TripRecorder:
             return
         if trip.point_count:
             month = self._trip_month(trip)
-            await self._shard_store(month).async_save(self._shard_dump(month))
-        await self._store.async_save(self._dump())
+            await self._save_checked(self._shard_store(month), self._shard_dump(month))
+        await self._save_checked(self._store, self._dump())
 
     def pause_capture(self, now: float) -> None:
         """Seal an interrupted drive at the last observed sample. Don't bridge an opt-out."""
@@ -928,8 +1185,12 @@ class TripRecorder:
             _, trip.end_range_km, trip.end_range_basis = candidate
         trip.end_soc = st.soc if st is not None and st.soc is not None else self._last_soc
         trip.end_odo = odo if odo is not None else self._last_odo   # 毛刺帧被过滤时用最后可信值, 不碰原始信号
-        trip.end_lat = st.latitude_wgs if st is not None else None
-        trip.end_lon = st.longitude_wgs if st is not None else None
+        if st is not None:
+            trip.end_lat, trip.end_lon = st.latitude_wgs, st.longitude_wgs
+        elif self._prev_pos:
+            trip.end_lat, trip.end_lon = self._prev_pos
+        elif self._points:
+            trip.end_lat, trip.end_lon = self._points[-1][:2]
         trip.frozen = frozen
         trip.points = self._points
         self._points = []
@@ -938,8 +1199,9 @@ class TripRecorder:
         odo_delta = None
         if trip.start_odo is not None and trip.end_odo is not None:
             odo_delta = trip.end_odo - trip.start_odo
-        trip.distance_km, trip.distance_source = pick_distance_with_source(
-            odo_delta, track_length_km(trip.points))
+        gps_km = self._unthinned_km if self._unthinned_km is not None else track_length_km(trip.points)
+        self._unthinned_km = None
+        trip.distance_km, trip.distance_source = pick_distance_with_source(odo_delta, gps_km)
         trip.duration_min = (trip.ended_at - trip.started_at) / 60.0
         if trip.start_soc is not None and trip.end_soc is not None:
             energy = (trip.start_soc - trip.end_soc) / 100.0 * self.capacity_kwh
@@ -952,6 +1214,7 @@ class TripRecorder:
 
         if not trip.manually_ended and trip.distance_km is not None and trip.distance_km < MIN_TRIP_KM:
             self.discarded_trip_ids.add(trip.id)
+            self._sync_dirty = True
             log.info("行程 %s 只有 %.2f km(< %.1f km), 丢弃(挪车)", trip.id,
                      trip.distance_km, MIN_TRIP_KM)
             self._save_soon()
@@ -1108,6 +1371,10 @@ class TripRecorder:
         """
         if not self.store_limit_mb or self._enforcing:
             return []
+        async with self.transition_lock:
+            return await self._enforce_store_limit()
+
+    async def _enforce_store_limit(self) -> list[str]:
         months = self._months_with_tracks()
         if not months:
             return []
@@ -1122,6 +1389,8 @@ class TripRecorder:
             for month in sorted(months):          # "YYYY-MM" 字典序 = 时间序(旧 → 新)
                 if total <= limit:
                     break
+                if month in self._unsaved_track_months:
+                    continue
                 if month == current:
                     log.warning("行程记录: 轨迹上限 %.0f MB 小于当月轨迹体积, 保留当月不清理",
                                 self.store_limit_mb)
@@ -1303,20 +1572,26 @@ class TripRecorder:
                 return t
         return None
 
-    async def delete(self, trip_id: str) -> bool:
-        """删一段行程: 摘要 + 它的轨迹(分片里同 id 的那份)。"""
-        victim = self.get(trip_id)
-        if victim is None:
-            return False
-        self.trips = [t for t in self.trips if t.id != trip_id]
-        if victim.point_count > 0:
-            month = self._trip_month(victim)
-            tracks = await self._load_shard(month)
-            if tracks.pop(trip_id, None) is not None:
-                await self._shard_store(month).async_save(self._shard_dump(month))
-        self._save_soon(delay=1)
-        self._usage_cache = None
-        return True
+    async def delete(self, trip_id: str, *, archive=None, vehicle_id="", hass=None) -> bool:
+        """Commit logical deletion and its intent together, then clean both copies."""
+        async with self.transition_lock:
+            victim = self.get(trip_id)
+            if victim is not None:
+                # A cancelled WebSocket must not undo a committed index. Keep
+                # the lock until the submitted transaction's outcome is known.
+                write = asyncio.create_task(self._persist_transitions(deleting=victim))
+                cancelled = None
+                while not write.done():
+                    try:
+                        await asyncio.shield(write)
+                    except asyncio.CancelledError as err:
+                        cancelled = err
+                write.result()
+                if cancelled:
+                    raise cancelled
+            if trip_id in self.pending_deletes:
+                await self.async_sync_pending(archive, vehicle_id, hass=hass)
+            return victim is not None
 
     async def track(self, trip_id: str, max_points: int = 0) -> list[list[float]]:
         """一段行程的轨迹点(按需读分片; max_points>0 时服务端等距抽稀)。"""

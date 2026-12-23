@@ -14,7 +14,7 @@ from urllib.parse import urlencode
 from .api import LeapmotorClient
 from .app_actions import action_code, can, encode, preparation, _seat_allowed
 from .app_journal import Journal, fingerprint
-from .app_models import (AppError, SEATS, cloud_data, fields, now_ms, project_state,
+from .app_models import (AppError, SEATS, cloud_data, coalesce, fields, now_ms, project_state,
                          require, uuid)
 from .app_plans import (appointments, charge_config, charge_edit, charge_payload, charge_values,
                         confirms_charge, edit_preheat, edit_preparation, preparation_view, preheat_view)
@@ -174,6 +174,7 @@ class ControlService:
     def __init__(self, path, *, journal=None):
         self.journal = journal if journal is not None else Journal(path)
         self._receipts = OrderedDict()
+        self._reading_receipts = {}
 
     async def request(self, operation, body, b, vehicle, check, refresh):
         coord = b.coordinator
@@ -222,13 +223,19 @@ class ControlService:
         if not row["receipt"]:
             return "pending"
         await check()
+        # Each caller passes its own binding and grant checks. Share only the
+        # outstanding read, never a previous answer or a delivery operation.
+        key = (id(b.coordinator), b.device_id, b.vehicle_ref, request_id, row["receipt"])
+        return await coalesce(self._reading_receipts, key, lambda: self._query_receipt(b, request_id, row))
+
+    async def _query_receipt(self, b, request_id, row):
         hint = self._receipts.get(request_id, {}).get("result", {})
         regional = row["kind"] in ("lock", "window") or hint.get("regionalResult") or "sendType" in hint
         status = await asyncio.to_thread(_read_status, b.coordinator, scoped_client(b.coordinator),
                                          row["receipt"], regional)
-        if status != "pending":
-            await asyncio.to_thread(self.journal.update, request_id, status)
-        return status
+        if status == "pending":
+            return status
+        return await asyncio.to_thread(self.journal.finish_receipt, b, request_id, row["receipt"], status)
 
     async def _submit(self, binding, vehicle, body, check, refresh):
         coord = binding.coordinator

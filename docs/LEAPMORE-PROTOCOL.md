@@ -19,9 +19,9 @@
 
 ### HA 局域网加密传输
 
-操作步骤见[按车授权](LEAPMORE-HA.md)。此模式对车辆接口做应用层加密。HTTP 管理网页、登录会话、页面中显示的长码仍可能被窃听或篡改。网络地址、流量大小和时间仍可见。只在可信的家庭网络中使用。旧 HA 同步与独立服务的传输方式保持原样。
+操作步骤见[按车授权](LEAPMORE-HA.md)。此模式对车辆接口做应用层加密。HTTP 管理网页、登录会话、页面中显示的长码仍可能被窃听或篡改。网络地址、流量大小和时间仍可见。只在可信网络中使用。旧 HA 同步与独立服务的传输方式保持原样。
 
-- 手机用 HA 的真实私网 IPv4 地址和端口，地址范围限 `10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`。服务核对 TCP 两端地址、请求端口、Host 和固定路径。拒绝代理标头、重定向接力和 URL 查询参数。请求的媒体类型为 `application/json`，最多 160 KiB。明文响应上限 12 MiB。
+- 手机填写 HA 的 IPv4 直连地址和实际端口，支持自定义网段和虚拟组网。客户端和集成都排除 0/8、回环、链路本地、组播和保留地址（首段 ≥ 224）。服务核对 TCP 两端地址、请求端口、Host 和固定路径。拒绝代理标头、重定向接力和 URL 查询参数。请求的媒体类型为 `application/json`，最多 160 KiB。明文响应上限 12 MiB。
 - 邀请长码形如 `lmi1.<id>.<key>`，配对成功后手机保存独立的 `lmd1.<id>.<key>` 设备凭据。`id` 为 16 字节公开标识，`key` 为 32 字节密钥，均用小写十六进制。两种凭据用途分离。用户先复制长码再提交 HA 表单。普通 12 位码不能用于本接口。
 - 请求 JSON 只含 `id`、`iv`、`data`。每次用新的 12 字节随机 IV，以 AES-256-GCM 加密 UTF-8 JSON，例如 `{"ts":1797700000000,"op":"info","params":{}}`。`ts` 为本次请求的 UTC 毫秒时间戳，`op` 为操作名，`params` 为参数对象。附加认证数据为 ASCII `LeapMore/lan/v1/request/<id>`。`iv` 和密文后接 16 字节认证标签形成的 `data` 使用标准 Base64。配对时以邀请密钥为凭证，`params` 省去 `code`，之后用设备密钥。请求中不传 HA 会话和设备密钥。
 - 响应只含新生成的 `iv` 与 `data`，附加认证数据为 ASCII `LeapMore/lan/v1/response/<id>/<请求的 Base64 IV>`。认证解密后得到 `{"result":...}` 或 `{"error":{"code":"..."}}`。只有通过验证的业务结果可用来更新授权。超时、外层 HTTP 错误与无效响应不得触发撤权或自动重发控车。
@@ -59,8 +59,9 @@
 - `freshness` 同时考虑云端采集与车辆实际报告时间。存在有效报告时间时，新采集的旧帧不能重新获得新鲜状态。
 
 - `info` 报告实例、协议兼容范围、重新认证提示和汇总状态。不能根据多车汇总判断当前车辆正在采集。
+- 0.4.1 起，完整与仅记录配对的 `info` 可返回 `backend_version`、`deployment`（`ha`、`docker` 或 `studio`）和 `managed_updates`（布尔值）。旧版本缺少字段时，手机只提示如何核查。升级操作需要独立管理令牌，设备令牌没有部署权限。
 - `vehicles` 提供车辆基本信息、`grants`、`commandRights`、`abilities`、`abilitySource`、`hvac`、`backendAccess` 等。手机必须结合当前权限显示入口。通过 `capabilities` 进一步判断动作是否可用及原因。部分授权不会获得完整车辆能力。
-- 有里程授权时可附带 `recording`。字段 `enabled` 表示自动记录配置，`collecting` 表示当前能否确认正在采集，`archiveReady` 表示本车档案可用。`lastSampleAt` 是最近一次有效新增观测在后端的接收时间，`gapCount` 是已检测的采集中断数。无法确认用 null。可选错误 `problem` 只允许 upstream_auth、rate_limited、archive_unavailable、unavailable 或 null。旧服务缺少该对象时请保留未知状态。
+- 有里程授权时可附带 `recording`。字段 `enabled` 表示自动记录配置，`collecting` 表示当前能否确认正在采集，`archiveReady` 表示本车档案可用。`lastSampleAt` 是最近一次有效新增观测在后端的接收时间，`gapCount` 是已检测的采集中断数。无法确认用 null。可选错误 `problem` 只允许 upstream_auth、rate_limited、archive_unavailable、unavailable 或 null。独立后端在自动关闭记录后可附带 `pauseReason`，仅在 `enabled=false` 时有效。取值为 `forbidden`（失去里程权限）、`vehicle_unavailable`（车辆不可用）或 `logout`（退出账号）。旧服务缺少 recording 时请保留未知状态。
 - `state` 接受可选布尔 `refresh`。返回车端原始上报 `reportedAt`、旧车采集回退 `recordingFallbackAt`、车况时间 `updatedAt`、服务接收 `receivedAt` 和位置、里程、控制可见性。新协议的时间戳以 UTC 毫秒计。未知测量使用 null，明确的零仍然有效。位置和里程权限变化后不得使用旧缓存补齐。
 - `bluetooth/status` 只接受 `vehicle_ref`，需要本机对该车同时具备 `state` 和 `bluetooth` 权限。响应示例为 `{"enrollment":"unsupported","reason":"device_binding_unverified","continuation":"unsupported","door_access":"allowed"}`。本机未获 `control` 时，`door_access` 为 `not_paired`。已获 `control` 但当前车辆权限中缺少门锁指令 110 时为 `not_granted`，包含时为 `allowed`。旧服务缺少新字段时请保留未知状态。此查询仅反映当次权限，不能用作授权凭据，不签发或续用蓝牙钥匙，也不返回账号、设备标识、密钥或车架号。具备完整授权的 Android 和 iOS 设备 可能收到 `paired-android-v1` 申请选项，详见下文。
 - `diagnostics/read_identity` 只读取身份关系和区域提示。

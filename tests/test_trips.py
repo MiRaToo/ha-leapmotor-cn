@@ -8,9 +8,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import pathlib
 import sys
 import time
+from dataclasses import asdict
+from types import SimpleNamespace
 
 import pytest
 
@@ -20,7 +23,7 @@ sys.path.insert(0, str(ROOT / "poller"))
 
 import api_client  # noqa: E402
 from trips import (  # noqa: E402
-    Trip, TripRecorder, downsample, haversine_km, month_key_of, pick_distance_km,
+    FROZEN_LIMIT_SECONDS, Trip, TripRecorder, downsample, haversine_km, month_key_of, pick_distance_km,
     reconstruction_duration_min, track_length_km,
 )
 
@@ -131,6 +134,72 @@ def test_haversine_sanity():
     assert 1.0 < haversine_km(31.0, 121.0, 31.01, 121.0) < 1.2   # 0.01° 纬度 ≈ 1.11 km
 
 
+def test_summary_is_byte_compatible_and_never_walks_the_track():
+    t = Trip(id="summary", started_at=T0, ended_at=T0 + 30, distance_km=2,
+             points=[[31, 121, 35, T0, 80]], point_count=1, _end_range_candidate=(T0, 255, "live"))
+    expected = asdict(t)
+    expected.pop("points")
+    expected.pop("_end_range_candidate")
+
+    class MustNotTraverse(list):
+        def __iter__(self):
+            pytest.fail("summary copied a track")
+
+    t.points = MustNotTraverse(t.points)
+    assert json.dumps(t.summary()) == json.dumps(expected)
+    rec = recorder()
+    rec.trips = [t]
+    assert rec._dump()["trips"] == rec.list_trips() == [expected]
+
+
+def test_eight_hour_track_balances_gaps_and_keeps_gps_distance_across_restart():
+    rec = recorder()
+    rec._active = Trip(id="long", started_at=T0)
+    source = []
+    for i in range(4800):
+        if i == 3240:
+            dumped = json.loads(json.dumps(rec._dump()))
+            rec = recorder()
+            rec._store.data = dumped
+            asyncio.run(rec.async_load())
+        at = T0 + 6 * i
+        lat, lon = round(31 + i * 1e-4, 6), round(121 + 0.003 * math.sin(i / 13), 6)
+        source.append([lat, lon])
+        st = SimpleNamespace(latitude_wgs=lat, longitude_wgs=lon, soc=80, get=lambda _: 40)
+        rec._add_point(st, at)
+        rec._remember_active(st, at, None)
+        rec._last_moving_ts = at
+        assert len(rec._points) <= 3000 and len(rec._active_samples) <= 3000
+    for points in (rec._points, rec.active_samples()):
+        assert points[0][3] == T0 and points[-1][3] == at
+        assert all(0 < b[3] - a[3] <= 12 for a, b in zip(points, points[1:]))
+    rec._finish(None, at, frozen=True)
+    trip, = rec.trips
+    assert trip.distance_source == "gps"
+    assert trip.distance_km == pytest.approx(track_length_km(source), abs=1e-9)
+    assert trip.distance_km > track_length_km(trip.points)
+    assert "active_unthinned_km" not in rec._dump()
+
+
+def test_track_compaction_preserves_critical_turns_and_real_gap_edges():
+    rec = recorder()
+    rec._active = Trip(id="long", started_at=T0)
+    for i in range(3600):
+        at = T0 + 6 * i + (600 if i >= 150 else 0)
+        lat, lon = 31 + min(i, 21) * 1e-4, 121 + max(0, i - 21) * 1e-4
+        st = SimpleNamespace(latitude_wgs=lat, longitude_wgs=lon, soc=80,
+                             get=lambda _: 0 if i == 77 else 40)
+        rec._add_point(st, at)
+        if 93 <= i <= 101:
+            st.latitude_wgs = st.longitude_wgs = None
+        rec._remember_active(st, at, None)
+    for points in (rec._points, rec.active_samples()):
+        kept = {p[3] - T0 for p in points}
+        assert {0, 21 * 6, 77 * 6, 149 * 6, 150 * 6 + 600} <= kept
+        assert max(b[3] - a[3] for a, b in zip(points, points[1:])) == 606
+    assert {p[3] - T0 for p in rec.active_samples() if p[0] is None} >= {93 * 6, 101 * 6}
+
+
 # ── 状态机 ──
 def test_full_trip_lifecycle():
     rec = recorder()
@@ -181,16 +250,19 @@ def test_short_trip_is_dropped():
     from types import SimpleNamespace
     calls = []
     async def enqueue(fn, *args):
+        if args[0] == "app_scope":
+            assert args[1:] == ("vehicle", restored.vin)
+            return
         calls.append(args)
         if len(calls) == 1:
             raise OSError("unavailable")
     restored.hass = SimpleNamespace(async_add_executor_job=enqueue)
     archive = SimpleNamespace(ready=True, run=object())
-    asyncio.run(restored.async_sync_discards(archive, "vehicle"))
+    asyncio.run(restored.async_sync_pending(archive, "vehicle"))
     assert not archive.ready and restored.discarded_trip_ids == set(ids)
     archive.ready = True
-    asyncio.run(restored.async_sync_discards(archive, "vehicle"))
-    assert calls == [("discard_trip_groups", "vehicle", ids)] * 2
+    asyncio.run(restored.async_sync_pending(archive, "vehicle"))
+    assert calls == [("discard_trip_groups", "vehicle", ids, restored.vin)] * 2
     assert restored._dump()["discarded_trip_ids"] == []
 
 
@@ -207,6 +279,21 @@ def test_stale_frames_do_not_add_points_but_still_end_trip():
         rec.process(frame(T0 + 60 + i * 6, odo=1000.5, soc=79, gear=0, speed=0,
                           sts=T0 * 1000), now=T0 + 60 + i * 6)
     assert rec.active is None, "重复帧仍要喂状态机 → 能收尾"
+
+
+def test_ha_same_time_park_confirms_without_counting_extra_trips_distance_or_energy():
+    rec = recorder()
+    rec.process(frame(T0, odo=1000, soc=80), now=T0)
+    rec.process(frame(T0 + 6, odo=1003, soc=79), now=T0 + 6)
+    parked = frame(T0 + 12, gear=0, speed=0, odo=1003, soc=79)
+    rec.process(parked, now=T0 + 12)
+    duplicate = frame(T0 + 12, gear=0, speed=0, odo=1006, soc=75)
+    for wall in (T0 + 72, T0 + 84, T0 + 96):
+        assert not rec.process(duplicate, now=wall)
+        assert rec.active is None
+    trip, = rec.trips
+    assert (trip.distance_km, trip.end_soc, trip.ended_at) == (3, 79, T0 + 6)
+    assert rec._last_odo == 1003 and rec._last_soc == 79
 
 
 def test_frozen_watchdog_ends_trip_and_rewinds_end_time():
@@ -255,7 +342,7 @@ def test_range_at_parking_confirmation_uses_last_moving_frame(last_range, end_ra
     assert (trip.end_range_km, trip.end_range_basis) == end_range
 
 
-def test_out_of_order_frame_can_rewind_ended_at_but_cannot_replace_range_candidate():
+def test_out_of_order_frame_cannot_rewind_ended_at_or_replace_range_candidate():
     rec = recorder()
     rec.process(frame(T0, range_signals={"2188": 240}), now=T0)
     rec.process(frame(T0 + 60, odo=1004, range_signals={"2188": 220}), now=T0 + 60)
@@ -264,11 +351,11 @@ def test_out_of_order_frame_can_rewind_ended_at_but_cannot_replace_range_candida
                       range_signals={"2188": 510}), now=T0 + 80)
 
     trip, = rec.trips
-    assert (trip.started_at, trip.ended_at, trip.frozen) == (T0, T0 + 30, False)
-    assert (trip.end_range_km, trip.end_range_basis) == (None, None)
+    assert (trip.started_at, trip.ended_at, trip.frozen) == (T0, T0 + 60, False)
+    assert (trip.end_range_km, trip.end_range_basis) == (220, "live")
 
 
-def test_frozen_end_keeps_original_range_and_repeated_frame_leaves_next_start_empty():
+def test_frozen_end_keeps_original_range_and_repeated_frame_cannot_restart():
     rec = recorder()
     rec.process(frame(T0, range_signals={"2188": 125.5}), now=T0)
     rec.process(frame(T0 + 60, odo=1002, range_signals={"2188": 110.75}), now=T0 + 60)
@@ -279,17 +366,81 @@ def test_frozen_end_keeps_original_range_and_repeated_frame_leaves_next_start_em
     assert (trip.end_range_km, trip.end_range_basis) == (110.75, "live")
 
     rec.process(duplicate, now=T0 + 1867)
-    assert rec.active.started_at == T0 + 60
-    assert (rec.active.start_range_km, rec.active.start_range_basis) == (None, None)
+    assert rec.active is None
 
 
-@pytest.mark.parametrize(("frame_received", "sts"), [(False, None), (True, 0)])
-def test_cached_or_untimed_frame_can_start_trip_without_range(frame_received, sts):
+def test_only_received_untimed_frame_can_start_trip_without_range():
     rec = recorder()
-    rec.process(frame(T0, sts=sts, range_signals={"2188": 125.5}), now=T0,
-                frame_received=frame_received)
+    untimed = frame(T0, sts=0, range_signals={"2188": 125.5})
+    rec.process(untimed, now=T0, frame_received=False)
+    assert rec.active is None
+    rec.process(untimed, now=T0)
     assert rec.active.started_at == T0
     assert (rec.active.start_range_km, rec.active.start_range_basis) == (None, None)
+
+
+def test_lost_signal_closes_at_ten_minutes_even_with_missing_motion_and_no_new_frame():
+    rec = recorder()
+    rec.process(frame(T0, odo=1000), now=T0)
+    rec.process(frame(T0 + 30, odo=1002), now=T0 + 30)
+    unknown = api_client.parse_car_state({"code": 0, "data": {"signalMap": {
+        "sts": int((T0 + 120) * 1000), "1318": 1002,
+    }}})
+    rec.process(unknown, now=T0 + 120)
+    resumed = recorder()
+    resumed._store.data = json.loads(json.dumps(rec._dump()))
+    asyncio.run(resumed.async_load())
+    rec = resumed
+    assert FROZEN_LIMIT_SECONDS == 600
+    assert not rec.expire(T0 + 629)
+    assert rec.expire(T0 + 630)
+    trip, = rec.trips
+    assert trip.ended_at == T0 + 30 and trip.frozen
+    assert not rec.expire(T0 + 631)
+
+
+def test_frozen_trip_does_not_reopen_after_restart_or_backdated_frame():
+    rec = recorder()
+    rec.process(frame(T0), now=T0)
+    rec.process(frame(T0 + 6, odo=1001), now=T0 + 6)
+    assert rec.expire(T0 + 606)
+    resumed = recorder()
+    resumed._store.data = json.loads(json.dumps(rec._dump()))
+    asyncio.run(resumed.async_load())
+    for seconds in (0, 6):
+        assert not resumed.process(frame(T0 + seconds, odo=1010), now=T0 + 620)
+    assert not resumed.process(frame(T0 + 7, odo=1010), now=T0 + 621, frame_received=False)
+    assert resumed.active is None and resumed._last_odo == 1001
+    assert resumed.process(frame(T0 + 8, odo=1001), now=T0 + 622)
+    assert resumed.active.started_at == T0 + 8
+    assert len(resumed.trips) == 1
+
+
+def test_duplicate_plug_confirmations_close_but_do_not_count_as_a_new_sample():
+    rec = recorder()
+    rec.process(frame(T0), now=T0)
+    rec.process(frame(T0 + 60, odo=1002), now=T0 + 60)
+    assert not rec.process(frame(T0 + 60, odo=1002, gear=0, speed=0, plug=2), now=T0 + 70)
+    assert rec.active is None
+    assert rec.trips[0].ended_at == T0 + 60
+
+
+def test_manual_end_preserves_short_trip_and_next_fresh_drive_still_records():
+    rec = recorder()
+    rec.process(frame(T0, odo=1000), now=T0)
+    last = frame(T0 + 30, odo=1000)
+    rec.process(last, now=T0 + 30)
+    active = rec.active
+    assert not rec.finish_current("other-trip", last, T0 + 40)
+    assert rec.finish_current(active.id, last, T0 + 40)
+    assert not rec.finish_current(active.id, last, T0 + 40)
+    completed, = rec.trips
+    assert completed.manually_ended and not completed.frozen
+    assert completed.ended_at == T0 + 30 and completed.distance_km == 0
+    rec.process(last, now=T0 + 60)
+    assert rec.active is None
+    rec.process(frame(T0 + 90, odo=1000), now=T0 + 90)
+    assert rec.active.id != active.id
 
 
 def test_reconstruct_when_odometer_jumps_while_parked():
@@ -738,6 +889,27 @@ class _FakeHass:
         task = asyncio.ensure_future(coro)
         self.tasks.append(task)
         return task
+
+
+def test_store_that_logs_instead_of_raising_cannot_ack_a_failed_write(tmp_path, monkeypatch):
+    store = _FileStore(tmp_path / "ledger")
+    rec = TripRecorder(_FakeHass(str(tmp_path)), "TESTVIN", store=store)
+    rec.trips = [Trip(id="retained", started_at=T0, ended_at=T0 + 120)]
+    asyncio.run(rec._persist_transitions())
+
+    async def log_only(_):
+        # Home Assistant Store catches WriteError and returns normally.
+        return None
+
+    with monkeypatch.context() as context:
+        context.setattr(store, "async_save", log_only)
+        with pytest.raises(OSError, match="did not commit"):
+            asyncio.run(rec.delete("retained"))
+        assert rec.get("retained") and not rec.pending_deletes
+        assert asyncio.run(store.async_load())["trips"][0]["id"] == "retained"
+    assert asyncio.run(rec.delete("retained"))
+    saved = asyncio.run(store.async_load())
+    assert not saved["trips"] and saved["pending_trip_deletes"] == {"retained": None}
 
 
 def test_real_fs_migration_backs_up_and_enforces_by_file_size(tmp_path):

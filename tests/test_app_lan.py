@@ -115,16 +115,18 @@ def restart(manager):
     return ha.Manager(manager.hass, manager.store, deepcopy(manager.store.saved))
 
 
-@pytest.mark.parametrize("network", ["10.2.3.4", "172.16.0.1", "172.31.255.254", "192.168.0.2"])
-def test_private_ipv4_host_bound_to_tcp_endpoint(network):
+@pytest.mark.parametrize("network", ["10.2.3.4", "172.16.0.1", "172.31.255.254", "192.168.0.2",
+                                     "100.64.0.1", "100.127.255.254", "100.128.0.1", "203.0.113.8"])
+def test_custom_ipv4_host_bound_to_tcp_endpoint(network):
+    lan._direct(Post({}, peer=network), False)
     lan._direct(Post({}, local=network, peer=network), False)
     lan._direct(Post({}, local=network, host=network, port=80), False)
 
 
-@pytest.mark.parametrize("address", ["127.0.0.1", "localhost", "172.15.255.255", "172.32.0.1", "100.64.0.1",
-                                   "169.254.2.8", "0.0.0.0", "8.8.8.8", "192.0.2.1", "192.169.0.1",
+@pytest.mark.parametrize("address", ["127.0.0.1", "localhost", "0.1.2.3",
+                                   "169.254.2.8", "0.0.0.0",
                                    "::1", "fd12::1", "::ffff:10.0.0.5", "224.0.0.1", "255.255.255.255"])
-def test_private_does_not_mean_all_nonpublic_addresses(address):
+def test_reject_non_server_addresses(address):
     for post in (Post({}, peer=address), Post({}, local=address)):
         with pytest.raises((ValueError, lan.AppError)):
             lan._direct(post, False)

@@ -27,6 +27,23 @@ def paired_scopes(scopes, *, history_only=False) -> frozenset[str]:
     return granted if valid_bluetooth_key_scopes(granted) else granted - {"bluetooth_key"}
 
 
+async def coalesce(inflight: dict[tuple, asyncio.Task], key: tuple, run):
+    """Share only outstanding reads. Cancelling one waiter must not cancel its peers."""
+    task = inflight.get(key)
+    if task is None or task.done():
+        task = asyncio.create_task(run())
+        inflight[key] = task
+
+        def finished(done):
+            if inflight.get(key) is done:
+                inflight.pop(key)
+            if not done.cancelled():
+                done.exception()  # All HTTP clients may have disconnected.
+
+        task.add_done_callback(finished)
+    return await asyncio.shield(task)
+
+
 class AppError(Exception):
     """Public protocol errors must never contain upstream messages or user parameters."""
 
@@ -410,6 +427,15 @@ class ArchiveSampleClock:
             self.last_sample_at = received
 
 
+def recording_pause_reason(options) -> str | None:
+    """Only an automatic switch-off, never transient sampling pauses or log text."""
+    if isinstance(options, dict) and options.get("record") is False:
+        reason = options.get("pause_reason")
+        if reason in ("forbidden", "vehicle_unavailable", "logout"):
+            return reason
+    return None
+
+
 def recording_status(coord) -> dict:
     """Only the paired vehicle's sampling facts. No exception, log or account text."""
     options = getattr(coord, "options", None)
@@ -444,6 +470,7 @@ def recording_status(coord) -> dict:
         collecting = False
     return {
         "enabled": enabled if type(enabled) is bool else None,
+        **({"pauseReason": reason} if (reason := recording_pause_reason(options)) else {}),
         "collecting": collecting if type(collecting) is bool else None,
         "archiveReady": archive if type(archive) is bool else None,
         "lastSampleAt": last if type(last) is int and 1_000_000_000_000 <= last <= now_ms() + 60_000 else None,

@@ -4,6 +4,7 @@ from __future__ import annotations
 from contextlib import closing
 import hashlib
 import json
+import logging
 from pathlib import Path
 import sqlite3
 
@@ -69,3 +70,18 @@ class Journal:
             WHERE request_id=? AND stage NOT IN ('confirmed','failed')""",
             (stage, receipt, now_ms(), request_id))
         require(changed == 1, "unavailable")
+
+    def finish_receipt(self, binding, request_id, receipt, stage):
+        """Only resolve an accepted delivery. Concurrent readers must agree after a restart too."""
+        require(stage in ("confirmed", "failed"), "unavailable")
+        changed = self._run("""UPDATE commands SET stage=?, updated_ms=?
+            WHERE request_id=? AND device_id=? AND vehicle_ref=? AND receipt=? AND stage='accepted'""",
+            (stage, now_ms(), request_id, binding.device_id, binding.vehicle_ref, receipt))
+        if changed == 1:
+            return stage
+        row = self.find(binding, request_id)
+        require(row is not None and row["receipt"] == receipt and
+                row["stage"] in ("confirmed", "failed"), "unavailable")
+        if row["stage"] != stage:
+            logging.getLogger(__name__).warning("Conflicting receipt results. Retaining the recorded outcome.")
+        return row["stage"]

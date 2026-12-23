@@ -66,6 +66,31 @@ def test_manifest_and_legacy_reply_are_backward_compatible(model):
     assert not model.service._packages._entries
 
 
+@pytest.mark.parametrize("car_type, expected", [(123, "123"), (123.0, "123"), ("00123", "00123")])
+def test_model_id_is_text_in_manifest_legacy_and_all_chunks(model, car_type, expected):
+    model.client.cloud["media"]["modelParam"]["carType"] = car_type
+    manifest = model.call("media/manifest")
+    assert manifest["picture"]["carType"] == expected
+    params = {"carType": expected, "year": 2025}
+    assert manifest["data"]["modelParam"] == model.call(METHOD)["modelParam"] == params
+    request = FIRST
+    while True:
+        part = model.call(METHOD, request)
+        assert part["modelParam"] == params
+        request = next_page(part)
+        if request["offset"] == part["h5_size"] + part["src_size"]:
+            break
+
+
+@pytest.mark.parametrize("car_type", [False, 0, -1, 1.2, 2**53, "  "])
+def test_invalid_model_id_cannot_enable_package_delivery(model, car_type):
+    model.client.cloud["media"]["modelParam"]["carType"] = car_type
+    assert "packageDelivery" not in model.call("media/manifest")["data"]
+    with denied("unavailable"):
+        model.call(METHOD, FIRST)
+    assert not model.downloads
+
+
 def test_large_pair_is_exact_at_package_boundary_without_full_base64_or_per_chunk_cloud(model, monkeypatch):
     h5 = model.blobs["private-h5"] = b"PK" + bytes(range(256)) * (13 * MIB // 256) + b"end-h5"
     src = model.blobs["private-src"] = b"PK" + b"b" * (13 * MIB + 37)

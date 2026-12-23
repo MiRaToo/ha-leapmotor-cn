@@ -390,12 +390,16 @@ async def _trips(method, c, p, location, history_only):
     previous = (tid, rec.trips[-1].id if rec.trips else None)
     now = time.time()
     require(rec.finish_current(tid, c.state, now), "conflict")
-    if hasattr(c, "_sync_associate_live_record"):
-        await c._sync_associate_live_record("trip", now, previous)
-    if hasattr(c, "flush_records"):
-        await c.flush_records()
+    if hasattr(c, "async_commit_trip_end"):
+        await c.async_commit_trip_end(tid, now, previous)
     else:
-        await rec.async_persist_finished(tid)
+        # Legacy host adapters manage their own flush order.
+        if hasattr(c, "_sync_associate_live_record"):
+            await c._sync_associate_live_record("trip", now, previous)
+        if hasattr(c, "flush_records"):
+            await c.flush_records()
+        else:
+            await rec.async_persist_finished(tid)
     return {"vin": c.vin, "ended": True}
 
 

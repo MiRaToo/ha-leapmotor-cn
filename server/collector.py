@@ -18,7 +18,7 @@ from .leap.energy_daily import (DailyEnergyV1Store, compose_days_v1, day_windows
                                 parse_getec_day_v1, trip_rows_by_windows_v1)
 from .leap.trips import TripRecorder
 from .simulation import demo_drive
-from .storage import Records
+from .storage import Records, finish_write
 
 ZONE = ZoneInfo("Asia/Shanghai")
 
@@ -57,11 +57,10 @@ class Collector:
         self.sampling = runtime.db.read(self._health_key, {})
         self._saved_sampling = self.sampling.copy()
         self._needs_reload = False
-        self._associations = None
+        self._outbox = "archive_links:" + ref
         self.vin = vehicle.vin
         self.sync_archive = runtime.archive
         self.sync_vehicle_id = ""
-        self._sync_last_observation_id = None
         self._poll = asyncio.Lock()
         self.app_frame_in_flight = False
         self._last_failure_at = 0.0
@@ -81,7 +80,7 @@ class Collector:
         self._retry_write_at = 0.0
         # A different VIN or a concurrent daily-statistics query must not commit
         # this vehicle's pending samples before the poll has finished.
-        self._record = Records(runtime.db)
+        self._record = Records(runtime.db, exclusive=True)
         self._location = False
         self._grant_revision = 0
         self._pending_pause = ""
@@ -134,7 +133,7 @@ class Collector:
         if not current.get("mileage") and self.options["record"]:
             self._pending_pause = "forbidden" if vehicle is not None else "vehicle_unavailable"
             self.record_problem = self._pending_pause
-            self.options["record"] = False
+            self.options.update(record=False, pause_reason=self._pending_pause)
             return True
         return False
 
@@ -152,6 +151,8 @@ class Collector:
                 if not self.interrupted:
                     await self._storage_failure(time.time())
             else:
+                if self.record_problem == self._pending_pause:
+                    self.record_problem = ""
                 self._pending_pause = ""
 
     @property
@@ -179,25 +180,34 @@ class Collector:
         if self._needs_reload:
             self._record.pending.clear()
             self._init_recorders()
+        # Replay the committed phase before loading a charge recorder, which
+        # seals any active session on restart. Never invent a replacement sample.
+        pending = await self._record.store(self._outbox).async_load()
+        if pending:
+            await self._publish_links(pending)
+            await self._record.store(self._outbox).async_remove()
         interrupted_charge = (await self.charges._store.async_load() or {}).get("active")
         for recorder in (self.trips, self.charges, self.charge_history_index):
             await recorder.async_load()
+        self.charges.attach_history(self.charge_history_index, official_available=True)
+        links = []
         if interrupted_charge and self.charges.sessions:
             # ChargeRecorder seals unfinished sessions on restart. Update the archive phase too.
             session = self.charges.sessions[-1]
             if session.get("id") == interrupted_charge.get("id") and session.get("ended_at"):
                 if self.interrupted and self.interrupted["reason"] == "storage_error":
                     session["reason"] = "写入中断"
-                await self.archive("associate_observation", self.sync_vehicle_id, "charge", session["id"],
-                                   None, "partial", int(session["started_at"] * 1000), int(session["ended_at"] * 1000))
-        self.charges.attach_history(self.charge_history_index, official_available=True)
+                links.append(("charge", session["id"], None, "partial", int(session["started_at"] * 1000),
+                              int(session["ended_at"] * 1000)))
+        if links or self.trips.discarded_trip_ids:
+            await self._commit_links(links)
         self._needs_reload = False
 
     async def start(self):
         self.sync_vehicle_id = await self.archive("ensure_vehicle", self.vin, self.vehicle.nick_name)
         await self._load_recorders()
         await self.daily.async_load()
-        await self.archive("set_migration_status", self.sync_vehicle_id, "complete")
+        await self.archive("set_migration_status", self.sync_vehicle_id, "complete", self.vin)
         now = time.time()
         uncertain = False
         if self.options["record"]:
@@ -210,7 +220,7 @@ class Collector:
                 await self.check_gap(now)
                 if not self.sampling.get("paused"):
                     uncertain = True
-                    self._remember_interruption(now, "unclean_shutdown")
+                    await self._remember_interruption(now, "unclean_shutdown")
         await self.recover_interruption(now)
         if self.options["record"]:
             if not uncertain:
@@ -228,7 +238,8 @@ class Collector:
 
     async def event(self, kind, **extra):
         await self.archive("add_capture_event", self.sync_vehicle_id,
-                           {"event": kind, "occurred_at_ms": now_ms(), "origin": "leapmotor_cloud", **extra})
+                           {"event": kind, "occurred_at_ms": now_ms(), "origin": "leapmotor_cloud", **extra},
+                           self.vin or "")
 
     def _driving(self):
         return bool(self.state and (self.state.vehicle_state == "driving" or (self.state.get("speed") or 0) > 0))
@@ -273,32 +284,68 @@ class Collector:
     async def checkpoint(self):
         """Do not mix an interrupted poll's callbacks into a clean shutdown or backup."""
         if self.interrupted:
-            self.runtime.db.write({self._health_key: self.sampling})
+            await self.runtime.db.record_io(self.runtime.db.write, {self._health_key: self.sampling})
         else:
             await self.flush_records()
 
-    async def _sync_associate_live_record(self, kind, now, before):
-        """Associate actual recorder transitions with a sample, including manual completion."""
-        trip = kind == "trip"
-        active = self.trips.active if trip else self.charges.active
-        completed = self.trips.trips if trip else self.charges.sessions
-        if trip and self.trips.discarded_trip_ids:
-            removed = tuple(self.trips.discarded_trip_ids)
-            await self.archive("discard_trip_groups", self.sync_vehicle_id, removed)
-            self.trips.discarded_trip_ids.difference_update(removed)
+    def _last_completed(self):
+        return {"trip": self.trips.trips[-1].id if self.trips.trips else None,
+                "charge": self.charges.sessions[-1]["id"] if self.charges.sessions else None}
+
+    def _links(self, before, observation=None):
+        """Freeze concrete transitions now, including multiple completions in one poll."""
+        links = []
+        for kind, previous in before.items():
+            trip = kind == "trip"
+            active = self.trips.active if trip else self.charges.active
+            completed = self.trips.trips if trip else self.charges.sessions
+            rows = [(active, True)] if active else []
+            for item in reversed(completed):
+                if (item.id if trip else item["id"]) == previous:
+                    break
+                rows.append((item, False))
+            for item, recording in rows:
+                row = item.summary() if trip else item
+                partial = row.get("partial") or row.get("frozen") or row.get("approx_time")
+                phase = "recording" if recording else "partial" if partial else "completed"
+                links.append((kind, row["id"], observation, phase, int(row["started_at"] * 1000),
+                              int(row["ended_at"] * 1000) if row.get("ended_at") else None))
+        return links
+
+    async def _publish_links(self, intent):
+        """Replays are safe: each (record, observation) and phase is idempotent."""
+        require(intent["version"] == 1 and intent["vehicle_id"] == self.sync_vehicle_id, "archive_unavailable")
+        if intent["discarded"]:
+            await self.archive("discard_trip_groups", self.sync_vehicle_id, intent["discarded"], self.vin)
+        for link in intent["links"]:
+            await self.archive("associate_observation", self.sync_vehicle_id, *link, self.vin)
+
+    async def _commit_links(self, links, *, accepted_sample=False):
+        # Under this VIN's poll lock, at most one delivery can be outstanding.
+        # The outbox and the ledger it describes share one SQLCipher transaction.
+        discarded = sorted(self.trips.discarded_trip_ids)
+        if not links and not discarded:
+            await self.flush_records(accepted_sample=accepted_sample)
+            return
+        intent = {"version": 1, "vehicle_id": self.sync_vehicle_id, "links": links, "discarded": discarded}
+        store = self._record.store(self._outbox)
+        store.async_delay_save(lambda: intent)
+        await self.flush_records(accepted_sample=accepted_sample)
+        await self._publish_links(intent)
+        if discarded:
+            self.trips.discarded_trip_ids.difference_update(discarded)
             self.trips._save_soon()
-        rows = [(active, True)] if active else []
-        for item in reversed(completed):
-            if (item.id if trip else item["id"]) == before[1]:
-                break
-            rows.append((item, False))
-        for item, recording in rows:
-            row = item.summary() if trip else item
-            partial = row.get("partial") or row.get("frozen") or row.get("approx_time")
-            phase = "recording" if recording else "partial" if partial else "completed"
-            await self.archive("associate_observation", self.sync_vehicle_id, kind, row["id"],
-                               self._sync_last_observation_id, phase, int(row["started_at"] * 1000),
-                               int(row["ended_at"] * 1000) if row.get("ended_at") else None)
+        await store.async_remove()
+
+    async def async_commit_trip_end(self, tid, now, previous):
+        # app_service holds _poll from the final authorization check to commit.
+        # Manual completion changes a boundary, never the last sample's owner.
+        require(tid == previous[0], "conflict")
+        try:
+            await finish_write(self._commit_links(self._links({"trip": previous[1]})))
+        except Exception:
+            await self._storage_failure(now)
+            raise
 
     def _save_health(self):
         self._record.store(self._health_key).async_delay_save(lambda: self.sampling)
@@ -307,7 +354,7 @@ class Collector:
     def interrupted(self):
         return self.sampling.get("interruption")
 
-    def _remember_interruption(self, now, reason="storage_error"):
+    async def _remember_interruption(self, now, reason="storage_error"):
         """Remember the first failed receipt even if both encrypted databases are full."""
         at = int(now * 1000)
         marker = self.interrupted
@@ -317,51 +364,51 @@ class Collector:
             continuing = self.sampling.get("paused") and self.sampling.get("pause_reason") == reason
             previous = self.sampling.get("gap_id") if continuing else None
             marker = {"id": previous or str(uuid4()), "reason": reason, "at": at}
-        if self._associations:
-            marker = {**marker, "associations": self._associations}
         self.sampling["interruption"] = {**marker, "through": max(at, marker.get("through", 0))}
         self._saved_sampling = self.sampling.copy()
         with suppress(Exception):
-            self.runtime.db.write({self._health_key: self.sampling})
+            await self.runtime.db.record_io(self.runtime.db.write, {self._health_key: self.sampling})
 
     async def _storage_failure(self, now):
         self.record_problem = "archive_unavailable"
         self._retry_write_at = time.monotonic() + 60
         self._record.pending.clear()
         self.sampling = self._saved_sampling.copy()
-        self._remember_interruption(now)
-        self._associations = self._sync_last_observation_id = None
         # A failed ledger transaction may have advanced the mutable odometer,
-        # track or charge integrator. Reload only committed rows before resuming.
+        # or the ledger committed an outbox that the archive has not applied.
+        # Mark both cases before even the interruption write can be cancelled.
         self._needs_reload = True
+        await self._remember_interruption(now)
         with suppress(Exception):
-            await self._load_recorders()
+            await finish_write(self._load_recorders())
 
-    async def _seal(self, now):
-        self._sync_last_observation_id = None
-        for kind, recorder, rows in (("trip", self.trips, self.trips.trips),
-                                     ("charge", self.charges, self.charges.sessions)):
-            previous = (rows[-1].id if kind == "trip" else rows[-1]["id"]) if rows else None
-            if kind == "trip":
-                recorder.pause_capture(now)
-            else:
-                recorder.pause_capture()
-            await self._sync_associate_live_record(kind, now, (None, previous))
+    def _seal(self, now):
+        previous = self._last_completed()
+        self.trips.pause_capture(now)
+        self.charges.pause_capture()
+        return self._links(previous)
 
     async def recover_interruption(self, now):
         marker = self.interrupted
-        if not marker:
-            return
+        if marker:
+            # Keep the poll lock until replay, sealing and the new boundary
+            # commit have all settled, even if a caller leaves mid-recovery.
+            await finish_write(self._recover_interruption(now, marker))
+
+    async def _recover_interruption(self, now, marker):
         try:
             if self._needs_reload:
                 await self._load_recorders()
             if associations := marker.get("associations"):
-                await self._link_sample(associations)
+                # v0.4.0 persisted the previous IDs on a handled disk error.
+                before = {key: associations[key] for key in ("trip", "charge")}
+                await self._commit_links(self._links(before, associations["observation"]))
             last = self.sampling.get("last_at") or marker["at"]
             end = max(last, marker["through"], int(now * 1000))
-            await self._seal(last / 1000)
             reason = marker["reason"]
-            await self.archive("record_interruption", self.sync_vehicle_id, marker["id"], marker["at"], reason)
+            await self.archive("record_interruption", self.sync_vehicle_id, marker["id"], marker["at"], reason,
+                               self.vin or "")
+            links = self._seal(last / 1000)
             if reason == "unclean_shutdown":
                 self.sampling.update(possible_gaps=self.sampling.get("possible_gaps", 0) + 1,
                                      possible_gap=[last, end])
@@ -376,7 +423,7 @@ class Collector:
                                  watermark=max(watermark, self.sampling.get("watermark") or 0))
             del self.sampling["interruption"]
             self._save_health()
-            await self.flush_records()
+            await self._commit_links(links)
             self.record_problem = self._pending_pause
         except Exception:
             await self._storage_failure(now)
@@ -395,10 +442,14 @@ class Collector:
         await self.recover_interruption(now)
         if self.sampling.get("paused") and not self.trips.active and not self.charges.active:
             return
-        await self._seal(now)
+        links = self._seal(now)
         self.sampling.update(paused=True, pause_reason=reason, watermark=int(now * 1000))
         self._save_health()
-        await self.flush_records()
+        try:
+            await finish_write(self._commit_links(links))
+        except Exception:
+            await self._storage_failure(now)
+            raise
 
     async def resume(self):
         await self.recover_interruption(time.time())
@@ -427,7 +478,7 @@ class Collector:
     async def capture(self, state, now, *, location):
         await self.recover_interruption(now)
         try:
-            await self._capture(state, now, location=location)
+            await finish_write(self._capture(state, now, location=location))
             self.record_problem = self._pending_pause
         except Exception:
             await self._storage_failure(now)
@@ -445,11 +496,10 @@ class Collector:
         if watermark and stamp <= watermark:
             return
         st = state if location else _without_location(state)
-        self._sync_last_observation_id = None
-        self._sync_last_observation_id = await self.archive(
+        observation = await self.archive(
             "ingest", self.sync_vehicle_id, st.raw_layout, {**st.native_raw, **(
                 {"1182": st.raw["1182"]} if "1182" in st.raw else {})},
-            st.source_timestamps, received, st.coordinate_system, self.interval())
+            st.source_timestamps, received, st.coordinate_system, self.interval(), self.vin)
         self.sampling.update(last_poll_at=received)
         if not stamp or stamp <= self.sampling.get("vehicle_at", 0) or received - stamp > 30 * 60_000:
             # Preserve the raw observation (including same-time corrections) for
@@ -458,27 +508,14 @@ class Collector:
             self._save_health()
             await self.flush_records()
             return
-        associations = {"observation": self._sync_last_observation_id, "at": now,
-                        "trip": self.trips.trips[-1].id if self.trips.trips else None,
-                        "charge": self.charges.sessions[-1]["id"] if self.charges.sessions else None}
+        before = self._last_completed()
         self.trips.process(st, now=now, reev=self.reev)
         self.charges.process(st, now=now)
         self.sampling.update(last_at=received, vehicle_at=stamp, interval=self.interval(),
                              samples=self.sampling.get("samples", 0) + 1,
                              paused=False, pause_reason="", watermark=None)
         self._save_health()
-        # Publish record IDs to the archive only after their ledger commits.
-        await self.flush_records(accepted_sample=True)
-        self._associations = associations
-        await self._link_sample(associations)
-        self._associations = None
-        if self._record.pending:  # Persist successful short-trip discards.
-            await self.flush_records()
-
-    async def _link_sample(self, associations):
-        self._sync_last_observation_id = associations["observation"]
-        for kind in ("trip", "charge"):
-            await self._sync_associate_live_record(kind, associations["at"], (None, associations[kind]))
+        await self._commit_links(self._links(before, observation), accepted_sample=True)
 
     def _current(self, vehicles):
         match = next((v for v in vehicles if v.vin == self.vin), None)

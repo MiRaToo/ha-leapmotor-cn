@@ -433,6 +433,37 @@ for (const name of CARDS) {
 
   // trips 专项: 时间窗口行 + 详情页的图例/图标钮
   if (name === "trips") {
+    const activeCard = window.document.createElement("leapmotor-trips");
+    window.document.body.appendChild(activeCard);
+    activeCard.setConfig({ type: "custom:leapmotor-trips" });
+    let endRequest, pendingDeletes = 0;
+    activeCard.hass = { ...fakeHass(), callWS: async request => {
+      if (request.type === "leapmotor/trips/end") { endRequest = request; return { ended: true }; }
+      if (request.type === "leapmotor/trips/delete") {
+        pendingDeletes = 1;
+        return { deleted: true, sync_pending: true };
+      }
+      if (request.type === "leapmotor/trips/list") return { trips: [], can_end_trip: true, pending_deletes: pendingDeletes,
+        active: endRequest ? null : { id: "live-trip", started_at: Date.now() / 1000 - 60 } };
+      return [];
+    } };
+    await new Promise(resolve => setTimeout(resolve, 60));
+    const endButton = activeCard.shadowRoot.querySelector(".active .end-trip");
+    if (!endButton || endButton.hidden || endButton.disabled) fail("trips: 活动行程缺少结束本段按钮");
+    else {
+      endButton.click();
+      await new Promise(resolve => setTimeout(resolve, 60));
+      if (endRequest?.trip_id !== "live-trip" || activeCard.shadowRoot.querySelector(".active.on")) fail("trips: 结束本段没有结算指定行程");
+      else ok("trips: 结束本段使用当前行程 ID 并刷新状态");
+    }
+    await activeCard._deleteTrip("live-trip");
+    const status = activeCard.shadowRoot.querySelector(".sync-status");
+    if (!status || status.hidden || !status.textContent.includes("自动重试")) fail("trips: 档案未确认时缺少删除待同步提示");
+    pendingDeletes = 0;
+    await activeCard._load();
+    if (!status?.hidden) fail("trips: 删除完成后待同步提示未清除");
+    else ok("trips: 待同步提示跟随档案确认结果");
+    activeCard.remove();
     const route=window.document.createElement("leapmotor-trips");window.document.body.appendChild(route);
     const ts=Math.floor(Date.now()/1000)-3600;
     const trip={id:"scrub",started_at:ts,ended_at:ts+60,point_count:3,distance_km:.3,duration_min:1,energy_kwh:.04,efficiency:13.3,start_lat:31.23,start_lon:121.47,end_lat:31.231,end_lon:121.471};
@@ -1999,6 +2030,23 @@ for (const name of CARDS) {
       await new Promise(r => setTimeout(r, 40));
       if (poseLog.some(m => m.t === 'vehicle')) fail('control: 未变化的车窗状态重复发送');
       else ok('control: 相同车辆姿态不重复发消息');
+      a.s01_window_commands = {close:'10', vent:'8', half:'5', open:'0'};
+      for (const [left, right, lf, rf] of [
+        [10, 0, 0, 1], [8, 5, .2, .5], [3, 7, .7, .3],
+        [null, 11, undefined, undefined], [-1, 10, undefined, undefined],
+      ]) {
+        a.reported_windows_percent = {left_front:left, right_front:right, left_rear:100, right_rear:100};
+        a.reported_windows_state = {'1':left === 10 ? 0 : 1, '2':1, '3':1, '4':1};
+        poseLog.length = 0;
+        el6._syncCar3dPose(true);
+        const pose = poseLog.find(m => m.t === 'vehicle');
+        if (!pose || pose.lf !== lf || pose.rf !== rf || 'lr' in pose || 'rr' in pose)
+          fail(`control: S01 前窗位置 ${left}/${right} 映射错误 ${JSON.stringify(pose)}`);
+        else ok(`control: S01 仅同步有效前窗开度 ${left}/${right}`);
+      }
+      delete a.s01_window_commands;
+      delete a.reported_windows_state;
+      delete a.reported_windows_percent;
       el6._postCar3d = originalPost;
     }
 

@@ -22,7 +22,7 @@ def files(root=ROOT, *, compose=False):
             continue
         source = line[1:]
         if not re.fullmatch(r"(?:LICENSE|server/(?:requirements\.txt|(?:leap/)?[a-z_]+\.py|"
-                            r"static/(?:admin\.css|admin\.js|index\.html|studio\.html))|custom_components/leapmotor/[a-z_]+\.py)", source):
+                            r"static/(?:admin\.css|admin\.js|index\.html|studio\.html))|custom_components/leapmotor/(?:[a-z_]+\.py|manifest\.json))", source):
             raise ValueError("构建清单包含未允许的文件")
         result[source] = source
     for name, relative in sorted(result.items()):
@@ -34,6 +34,10 @@ def files(root=ROOT, *, compose=False):
             # The guide moves from server/ to the root alongside LICENSE in both bundles.
             content = content.replace(b"](../LICENSE)", b"](LICENSE)")
         if name == "Dockerfile" and not compose and b"LEAPMORE_STUDIO_PROXY=" not in content:
+            entry = b'ENTRYPOINT ["python", "-m", "server"]'
+            if content.count(entry) != 1:
+                raise ValueError("魔搭启动入口已变化")
+            content = content.replace(entry, b'ENTRYPOINT ["python", "-m", "server.studio_boot"]')
             # ModelScope reserves Authorization for its own gateway.
             content = content.replace(b"WORKDIR /opt/leapmore",
                                       b"ENV LEAPMORE_STUDIO_PROXY=1 LEAPMORE_STUDIO_TEMPLATE=1\nWORKDIR /opt/leapmore")

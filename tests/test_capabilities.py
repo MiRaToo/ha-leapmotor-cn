@@ -1,6 +1,10 @@
+import ast
 import sys,time
 from pathlib import Path
 from types import SimpleNamespace
+
+import pytest
+
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"custom_components/leapmotor"))
 from capabilities import capability_view,pending_commands
 
@@ -79,3 +83,66 @@ def test_s01_front_window_confirmation():
     moving = CarState(signals={"window_state_1": 0, "window_state_2": 0,
                                "window_percent_left_front": 3, "window_percent_right_front": 5})
     assert control_values(moving, s01=True)["windows"] is None
+
+
+@pytest.fixture(scope="module")
+def vehicle_attributes():
+    """只加载传感器的真实属性方法，离线运行时无需启动 Home Assistant。"""
+    path = Path(__file__).resolve().parents[1] / "custom_components/leapmotor/sensor.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "LeapmotorVehicleState")
+    func = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "extra_state_attributes")
+    func.decorator_list = []
+    func.returns = None
+    for node in ast.walk(func):
+        if isinstance(node, ast.ImportFrom) and node.module == "capabilities":
+            node.level = 0
+    namespace = {}
+    exec(compile(ast.Module(body=[func], type_ignores=[]), str(path), "exec"), namespace)
+    return namespace[func.name]
+
+
+@pytest.mark.parametrize("left,right,left_pos,right_pos,expected", [
+    (-1, 0, 10, 10, None),
+    (0, None, 10, None, None),
+    (0, 0, 3, 5, None),
+    (0, 0, 10, 10, False),
+    (1, 0, 0, 10, True),
+])
+def test_s01_sensor_and_confirmation_agree(vehicle_attributes, left, right, left_pos, right_pos, expected):
+    from api_client import LeapmotorClient, Session, StateOverrides, parse_t03_car_state
+
+    signals = {"driverWindowStatus": left, "rightFrontWindowStatus": right,
+               "leftFrontWindowPercent": left_pos, "rightFrontWindowPercent": right_pos}
+    sample = {k: v for k, v in signals.items() if v is not None}
+    st = parse_t03_car_state({"code": 0, "data": {"signalMap": sample}}, "test")
+    overrides = StateOverrides()
+    now = int(time.time() * 1000)
+    overrides.remember("windows", False, now - 60_000)
+    st.collect_time = now + 1000
+    coordinator = SimpleNamespace(
+        car_state=st, vin="test", client=LeapmotorClient(Session(car_type="S01", car_vin="test")),
+        recall=overrides.recall, confirmation_pending=overrides.confirmation_pending,
+        control_unconfirmed=lambda: [],
+    )
+    attrs = vehicle_attributes(SimpleNamespace(coordinator=coordinator))
+    assert ("windows" in attrs["pending_commands"]) is (expected is not False)
+    assert attrs["reported_windows_open"] is expected
+    assert attrs["windows_open"] is expected
+    assert attrs["reported_windows_percent"]["left_front"] == left_pos
+    assert attrs["s01_window_commands"] == {"close": "10", "vent": "8", "half": "5", "open": "0"}
+
+
+def test_ordinary_vehicle_keeps_optimistic_close(vehicle_attributes):
+    from api_client import CarState, LeapmotorClient, Session
+
+    st = CarState(signals={f"window_state_{i}": 2 for i in range(1, 5)})
+    coordinator = SimpleNamespace(
+        car_state=st, vin="test", client=LeapmotorClient(Session(car_type="C10", car_vin="test")),
+        recall=lambda key: False if key == "windows" else None,
+        confirmation_pending=lambda *args: False, control_unconfirmed=lambda: [],
+    )
+    attrs = vehicle_attributes(SimpleNamespace(coordinator=coordinator))
+    assert attrs["reported_windows_open"] is True
+    assert attrs["windows_open"] is False
+    assert "s01_window_commands" not in attrs

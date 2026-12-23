@@ -9,18 +9,20 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/MiRaToo/ha-leapmotor-cn/releases/latest"><img alt="集成版本 v0.4.0" src="https://img.shields.io/badge/%E9%9B%86%E6%88%90%E7%89%88%E6%9C%AC-v0.4.0-brightgreen.svg"></a>
+  <a href="https://github.com/MiRaToo/ha-leapmotor-cn/releases/latest"><img alt="集成版本 v0.4.1" src="https://img.shields.io/badge/%E9%9B%86%E6%88%90%E7%89%88%E6%9C%AC-v0.4.1-brightgreen.svg"></a>
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-AGPL--3.0-blue"></a>
   <img alt="Home Assistant" src="https://img.shields.io/badge/Home%20Assistant-2024.11%2B-41BDF5?logo=homeassistant&logoColor=white">
 </p>
 
 这是一个非官方的 Home Assistant 自定义集成。集成通过零跑云端接口登录，提供车辆实体、行程与能耗记录，以及六张可直接加入 Lovelace 仪表盘的卡片。项目与零跑汽车及其关联公司无隶属、合作或背书关系。
 
-当前集成版本为 **v0.4.0**。
+当前集成版本为 **v0.4.1**。[查看本次更新说明](docs/releases/v0.4.1.md)
 
 代码托管：[GitHub](https://github.com/MiRaToo/ha-leapmotor-cn) · [GitCode 同步仓库](https://gitcode.com/MiraRato/ha-leapmotor-cn)。日常更新以 GitHub 为准，GitCode 通过仓库镜像自动同步代码、分支和标签。
 
 ## 魔搭免上传部署
+
+**已经有自己的空间？** 请看[如何更新魔搭创空间里的 LeapMore 后端](docs/STUDIO-UPDATE.md)，无需再次复制。
 
 **[打开部署模板，生成密文](https://modelscope.cn/studios/Sumitt/leapmore-backend)** · [已有密文，直接复制创空间](https://modelscope.cn/studios/fork?target=Sumitt/leapmore-backend)
 
@@ -28,7 +30,7 @@
 
 1. 登录魔搭，打开模板，点「生成两份密文」。将数据密钥和管理员密文分别备份，刷新页面后无法找回。
 2. 点「复制到我的魔搭」或空间顶部的「复制」。取一个英文名，选**非公开、Docker、免费 CPU**，把两份密文填到同名的密文变量，核对费用后点「复制创空间」。无需下载或上传源码。
-3. 等自己的空间显示「运行中」，在「内容」页用管理员密文解锁。默认是模拟车辆。确认空间非公开且有车主授权后，将运行变量 `LEAPMORE_SIMULATE` 设为 `0` 并重启，用零跑子账号登录一次，逐车开启记录。
+3. 等自己的空间显示「运行中」，在「内容」页用管理员密文解锁。默认是模拟车辆。确认空间非公开且有车主授权后，将运行变量 `LEAPMORE_SIMULATE` 设为 `0` 并重启，用零跑子账号登录一次。独立后端 0.4.1 起，有里程权限的新车默认开启记录，可在管理台逐车关闭。
 4. 点「配对新手机」并复制配对链接。在支持个人后端的 LeapMore 选择「连接个人后端 → 魔搭」，粘贴链接，再单独填写自己的[魔搭只读令牌](https://modelscope.cn/my/settings/token)。手机无需再登录零跑。已用手机登录的用户也可只同步记录。
 
 公开模板没有车辆或管理接口。令牌能读取你账号下的其他资源，只填在自己的手机上。免费资源可能休眠，期间会漏记，请定期备份。[完整教程与排查](server/STUDIO.md) · [自管 Docker](server/DOCKER.md)
@@ -73,13 +75,13 @@ T03 车况读取提供[尝试性兼容与验证说明](docs/T03-COMPATIBILITY.md
 
 ## LeapMore 个人后端（试用）
 
-请配合 [LeapMore 0.2.0](https://github.com/MiRaToo/LeapMore/releases/tag/v0.2.0) 使用。自管 Docker 的零跑短信登录在[后端管理网页](server/DOCKER.md#在网页用短信验证码登录)完成。模拟环境不显示手机号。手机只需填写个人后端地址和一次性配对码。
+建议配合 [LeapMore 0.2.1](https://github.com/MiRaToo/LeapMore/releases) 使用。通过 100.x 等自定义 IPv4 网段进行 HA 局域网 HTTP 加密配对时，需要同时升级 App 和集成。自管 Docker 的零跑短信登录在[后端管理网页](server/DOCKER.md#在网页用短信验证码登录)完成。模拟环境不显示手机号。手机只需填写个人后端地址和一次性配对码。
 
 有 HA 时可让手机[按车配对现有集成](docs/LEAPMORE-HA.md)。没有 HA 时可在本机用 [Docker 或魔搭创空间模板](docs/LEAPMORE-STANDALONE.md)运行独立服务。两者共用车辆接口。请在一处管理同一零跑子账号的登录与续期，避免会话冲突。
 
-首次完整连接默认勾选车辆支持的权限，配对后可按车、按设备调整远程控制、定位和媒体。钥匙需要在支持的手机上确认申请。只需要后端记录时，保留 LeapMore 手机登录，在「我的 → 记录与数据源 → 仅同步记录」连接 HA、魔搭或 Docker。控车和蓝牙仍走手机直连。需要历史轨迹时请在后端为仅记录码单独允许位置。
+首次完整连接默认勾选车辆支持的权限，配对后可按车、按设备调整远程控制、定位和媒体。钥匙需要在支持的手机上确认申请。只需要后端记录时，保留 LeapMore 手机登录，在「我的 → 记录同步 → 仅同步记录」连接 HA、魔搭或 Docker。控车和蓝牙仍走手机直连。需要历史轨迹时请在后端为仅记录码单独允许位置。
 
-手机可以继续直连，也可以只同步记录，或由后端负责车况和控车。新接口默认关闭，独立模板默认模拟。只有家庭内网 HTTP 的 HA 可在选项中生成局域网加密长码。手机无需输入 HA 令牌，管理网页和长码仍需可信网络。[蓝牙钥匙](docs/LEAPMORE-HA.md#蓝牙钥匙)支持由已配对的手机发起首绑和原机续用，仍需零跑云与车辆实测。自动签到仅在手机直连模式提供。魔搭实际常驻和数据持久性仍待验证。[其他托管方式的实验结果](docs/HOSTING-ALTERNATIVES.md)另列。
+手机可以继续直连，也可以只同步记录，或由后端负责车况和控车。新接口默认关闭，独立模板默认模拟。在可信家庭网络或虚拟组网中，使用 HTTP 直连的 HA 可在选项中生成局域网加密长码。手机无需输入 HA 令牌，管理网页和长码仍需可信网络。[蓝牙钥匙](docs/LEAPMORE-HA.md#蓝牙钥匙)支持由已配对的手机发起首绑和原机续用，仍需零跑云与车辆实测。自动签到仅在手机直连模式提供。魔搭实际常驻和数据持久性仍待验证。[其他托管方式的实验结果](docs/HOSTING-ALTERNATIVES.md)另列。
 
 ## 安装
 

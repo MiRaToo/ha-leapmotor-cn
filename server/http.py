@@ -35,7 +35,8 @@ _HEADERS = {
 }
 _STATUS = {"unauthorized": 401, "forbidden": 403, "history_only": 403, "upstream_auth": 409, "unsupported": 404,
            "rate_limited": 429, "delivery_unknown": 502, "unavailable": 503, "archive_unavailable": 503,
-           "upstream_unavailable": 503,
+           "upstream_unavailable": 503, "update_unavailable": 503, "update_conflict": 409,
+           "busy_recording": 409, "insufficient_space": 507, "invalid_update": 422,
            "not_found": 404, "conflict": 409, "expired": 410, "vehicle_unavailable": 409}
 
 
@@ -151,6 +152,7 @@ def create_app(config: Config, *, polling=True):
         application[_RUNTIME] = rt
         try:
             await rt.start(polling=polling)
+            rt.updates.ready()
             yield
         finally:
             await rt.close()
@@ -257,6 +259,8 @@ def create_app(config: Config, *, polling=True):
             raise AppError("unauthorized")
         method = request.match_info["operation"]
         limits.take("admin", 120)
+        if method in ("prepare", "updates"):
+            limits.take("updates", 12, 600)
         if method in ("login", "sms"):
             limits.take("login", 5, 600)
         rt = request.app[_RUNTIME]
