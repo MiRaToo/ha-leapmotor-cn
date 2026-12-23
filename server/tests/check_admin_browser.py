@@ -149,17 +149,32 @@ async def exercise_capacity(page, runtime):
         assert stored[target.vin]["capacity"] == target.trips.capacity_kwh == target.charges.capacity == capacity
         return [(stored[car.vin]["capacity"], stored[car.vin]["record"]) for car in cars]
 
-    # Pending changes on car 2 must neither be saved nor discarded by saving car 1.
+    # The switch commits immediately, even with unsaved (or invalid) capacity fields.
+    await page.click("#vehicles form:first-child summary")
+    await page.click("#vehicles form:nth-of-type(2) summary")
     await page.read(f"{second}.capacity.value = '52.37'")
     await page.click("#vehicles form:nth-of-type(2) input[type=checkbox]")
+    await page.wait("document.querySelector('#notice').textContent.includes('后台记录已关闭')")
+    assert runtime.db.read("vehicles")[cars[1].vin]["record"] is False
+    assert runtime.db.read("vehicles")[cars[1].vin]["capacity"] == 67
+    assert await page.read(f"{second}.capacity.value === '52.37' && !{second}.record.checked")
+    assert await page.read("document.querySelector('#record-count').textContent === '1 辆已开启'")
+    # If the write fails, re-read the server value and keep unsaved capacity.
+    await page.read("""window.originalFetch = window.fetch;
+        window.fetch = (url, init) => url.endsWith('/record')
+          ? Promise.reject(new TypeError('offline')) : originalFetch(url, init)""")
+    await page.click("#vehicles form:nth-of-type(2) input[type=checkbox]")
+    await page.wait("document.querySelector('#notice').textContent.includes('设置未生效')")
+    assert await page.read(f"{second}.capacity.value === '52.37' && !{second}.record.checked")
+    await page.read("window.fetch = window.originalFetch")
     await page.click("#vehicles form:first-child input[type=number]")
     await page.send("Input.insertText", text="28.45")
     before = await snapshot()
-    assert await save(1, 28.45) == [(28.45, True), (67, True)]
+    assert await save(1, 28.45) == [(28.45, True), (67, False)]
     assert await snapshot() == before
     assert await page.read(f"{second}.capacity.value === '52.37' && !{second}.record.checked")
 
-    # Deliberately pause car 2, then change its capacity alone. It must stay paused.
+    # A capacity-only update must leave car 2 paused.
     assert await save(2, 52.37) == [(28.45, True), (52.37, False)]
     before = await snapshot()
     await page.read(f"{second}.capacity.value = '52.39'")
@@ -212,6 +227,10 @@ async def exercise(page, client, cfg):
     assert await page.read("document.querySelector('#signin').hidden")
     await page.wait("document.querySelectorAll('#cars input').length === 2")
     await exercise_capacity(page, runtime)
+    # Both writes complete even if the second is issued before the first response.
+    await page.read("document.querySelectorAll('#vehicles input[role=switch]').forEach(el => el.click())")
+    await page.wait("Array.from(document.querySelectorAll('#vehicles input[role=switch]'), el => el.defaultChecked).join() === 'false,true'")
+    assert [entry["record"] for entry in runtime.db.read("vehicles").values()].count(True) == 1
     for number in (1, 2):
         await page.click(f"#cars label:nth-of-type({number}) input")
 

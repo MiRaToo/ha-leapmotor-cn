@@ -23,9 +23,9 @@ p,small,.caption{color:var(--muted)} p{margin-top:8px}small,.caption{font-size:1
 .intro h1{font-size:clamp(36px,5vw,56px);letter-spacing:-.05em}
 .intro>p:not(.kicker){max-width:25em;font-size:17px;line-height:1.85;margin-top:18px}
 .heading,.split{justify-content:space-between}
-.heading{margin:42px 0 12px}
+.heading{margin:32px 0 18px}
 .columns{display:grid;grid-template-columns:minmax(0,1.55fr) minmax(300px,1fr);gap:20px}
-.panel{padding:25px;border-radius:19px;border:1px solid var(--line);background:var(--box);margin:20px 0;box-shadow:0 4px 12px #1a324006}
+.panel{padding:25px;border-radius:16px;border:1px solid var(--line);background:var(--box);margin:20px 0;box-shadow:0 4px 12px #1a324006}
 #entry .panel{padding:32px}
 .row{align-items:flex-end;flex-wrap:wrap;gap:12px;margin:17px 0 0}
 .row label{flex:1;min-width:125px;margin:0}
@@ -35,7 +35,8 @@ input,button{font:inherit;border:1px solid var(--line);border-radius:11px;min-he
 input{display:block;color:var(--ink);background:var(--paper);width:100%;font-size:16px;margin-top:6px}
 button,a{cursor:pointer;font-weight:570;text-decoration:none;color:var(--brand)}
 button{display:inline-flex;align-items:center;justify-content:center;color:#fff;background:var(--brand);border-color:transparent}
-button:hover{filter:brightness(.95)}
+@media(hover:hover) and (pointer:fine){button:enabled:hover{filter:brightness(.95)}}
+button:enabled:active{transform:scale(.98)}
 button:disabled{opacity:.52;cursor:default}
 button.secondary{background:var(--box);border-color:var(--line);color:var(--brand)}
 button.link{background:none;color:var(--brand);padding:2px}
@@ -73,8 +74,66 @@ details input[type=file]{height:auto;font-size:14px}
 #notice.error{color:var(--alert);background:var(--box)}
 footer{padding-top:28px;padding-bottom:42px;font-size:13px;color:var(--muted)}
 :focus-visible{outline:3px solid #7eaaf0;outline-offset:3px}
+
+/* Dashboard navigation and per-vehicle recording controls */
+#connection{margin-top:6px}
+#overview{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));border-radius:16px;background:var(--box);border:1px solid var(--line)}
+#overview a{display:flex;align-items:center;gap:14px;margin:17px 0;padding:0 24px;color:var(--muted);font-size:13px;font-weight:500}
+#overview a+a{border-left:1px solid var(--line)}
+#overview strong{display:block;color:var(--ink);font-size:17px;font-weight:650}
+#overview .warning{color:var(--alert)}
+#overview svg{width:40px;height:40px;padding:9px;flex:none;border-radius:12px;background:var(--soft);stroke:var(--brand);stroke-width:1.8;stroke-linejoin:round;stroke-linecap:round;fill:none}
+@media(hover:hover) and (pointer:fine){#overview a:hover strong{color:var(--brand)}}
+.panel{scroll-margin-top:92px}
+.panel>p{font-size:14px}
+#test{margin-top:12px;padding:10px 15px;font-size:13px}
+#notice{box-shadow:0 4px 18px #14233a10}
+#record-panel,.vehicle,#pair-panel{min-width:0}
+.vehicle .split{align-items:flex-start}
+.vehicle .tag{display:inline-flex;align-items:center;gap:6px;font-size:13px;flex:none;line-height:1.6;padding:3px 10px;border-radius:20px;background:color-mix(in srgb,currentColor 9%,transparent)}
+.vehicle .tag::before{content:"";width:6px;height:6px;border-radius:100%;background:currentColor}
+.vehicle .idle{color:var(--muted)}
+.vehicle .waiting{color:var(--brand)}
+.vehicle details{padding-top:0;margin:0;border:0;font-size:14px}
+.vehicle summary{padding-top:12px;min-height:38px;font-weight:500}
+.vehicle .row+small{margin-top:10px}
+.record-option{display:flex;gap:12px;align-items:center;justify-content:space-between;cursor:pointer;min-height:44px;margin:10px 0 0}
+.record-option input[type=checkbox]{appearance:none;position:relative;background:var(--muted);height:26px;width:46px;border:none;border-radius:20px;cursor:pointer}
+.record-option input::before{content:"";position:absolute;top:3px;left:3px;background:white;width:20px;height:20px;border-radius:50%;box-shadow:0 1px 4px #14233a33}
+.record-option input:checked{background:var(--brand)}
+.record-option input:checked::before{transform:translateX(20px)}
+.record-option input:disabled{opacity:.5;cursor:default}
+@media(prefers-reduced-motion:no-preference){.record-option input::before{transition:transform .16s ease-out}}
+@media(forced-colors:active){.record-option input[type=checkbox]{appearance:auto}.record-option input::before{display:none}}
+.metrics{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));margin:15px 0 0;padding:12px 0;background:var(--paper);border-radius:12px;text-align:center}
+.metrics div+div{border-left:1px solid var(--line)}
+.metrics dt{font-size:12px;color:var(--muted)}
+.metrics dd{margin:2px 0 0;font-variant-numeric:tabular-nums;font-size:18px;font-weight:650;line-height:1.3}
+#cars label{background:var(--paper);border-radius:10px;padding:11px 12px;margin-bottom:0}
+#invite .option{min-height:34px}
+#scopes,#cars+fieldset{border-top:1px solid var(--line);padding-top:14px;position:relative}
+#invite legend{padding-right:10px}
+#invite small{margin-top:6px}
+#scopes .option{margin:4px 0}
+#make-code{margin-bottom:0}
+#invite #scope-note{margin-top:16px}
+@media(max-width:900px){#overview a{padding:0 14px;gap:8px}.columns{gap:14px}.panel{padding:18px}}
 @media(max-width:760px){main,.bar,footer{padding-left:17px;padding-right:17px}.bar{height:58px}
-#entry,.columns{display:block}#entry{min-height:0}.intro{margin:50px 5px 32px}.intro>p:not(.kicker){font-size:15px}
+#entry{display:block}
+.columns{display:flex;flex-direction:column;gap:0}
+.columns>.primary,.columns>aside{display:contents}
+#record-panel{order:-2}#pair-panel{order:-1}#account{order:1}
+.columns .panel{margin:14px 0 0}
+#overview a{display:block;text-align:center;font-size:12px;margin:13px 0;padding:0 2px}
+#overview strong{font-size:14px}
+#overview svg{display:none}
+#notice{top:5px;font-size:13px;padding:10px 14px}
+.heading{gap:8px}.heading button{flex:none;padding:8px 10px;font-size:14px}
+.vehicle .split{gap:8px}
+.vehicle .tag{font-size:12px;padding:3px 7px}
+.vehicle .metrics dd{font-size:16px}
+.vehicle summary{font-size:13px}
+#entry{min-height:0}.intro{margin:50px 5px 32px}.intro>p:not(.kicker){font-size:15px}
 .panel,#entry .panel{padding:19px;margin:14px 0}.heading{margin-top:28px}h1{font-size:29px}
 .brand{font-size:18px}.row{gap:8px}.bar{gap:10px}}
 @media(prefers-color-scheme:dark){:root{color-scheme:dark;--paper:#101820;--box:#192533;--ink:#e8eff8;--muted:#a3b2c3;--line:#354457;--soft:#213652;--brand:#8bbdff;--ok:#70dbbb;--alert:#ffaca6}button{color:#132336}}

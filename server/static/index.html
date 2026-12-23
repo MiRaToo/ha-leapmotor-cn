@@ -19,56 +19,75 @@
     <div id="notice" role="status" hidden></div>
     <section id="entry">
       <div class="intro">
-        <p class="kicker">LEAPMORE / 个人后端</p>
+        <p class="kicker">LeapMore 个人后端</p>
         <h1>车况与记录</h1>
-        <p>把采集留给后端。手机配对后，就能查看行程和充电记录，或在授权范围内控车。</p>
+        <p>在这里开启自动记录、配对手机，也可以随时调整每部手机能查看的数据。</p>
       </div>
       <form id="unlock" class="panel">
         <h2>解锁管理台</h2>
         <label>管理员密文<input id="admin" name="admin" type="password" autocomplete="current-password" required maxlength="128" placeholder="LEAPMORE_ADMIN_TOKEN"></label>
         <button type="submit">进入管理台</button>
-        <small>请使用部署时设置的管理员密文。不要在这里输入零跑密码或车辆操作密码。</small>
+        <small>填写部署时设置的 LEAPMORE_ADMIN_TOKEN。请勿输入零跑账号密码或车辆操作密码。</small>
       </form>
     </section>
     <div id="dashboard" hidden>
-      <div class="heading"><div><p class="kicker">我的后端</p><h1>车辆与设备</h1></div>
-        <button id="refresh" class="secondary">更新车辆</button>
+      <div class="heading"><div><h1>车辆与设备</h1><div id="connection" class="caption"></div></div>
+        <button id="refresh" class="secondary">刷新状态</button>
       </div>
-      <div id="connection" class="caption"></div>
+      <nav id="overview" aria-label="管理台快捷入口">
+        <a href="#record-panel">
+          <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 12h4l3-9 4 18 3-9h4"/></svg>
+          <span>自动记录<strong id="record-count"></strong></span>
+        </a>
+        <a id="phone-shortcut" href="#pair-panel">
+          <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="6" y="2" width="12" height="20" rx="3"/><path d="M11 18h2"/></svg>
+          <span>手机授权<strong id="phone-count"></strong></span>
+        </a>
+        <a href="#storage-panel">
+          <svg aria-hidden="true" viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14a8 3 0 0 0 16 0V5M4 12a8 3 0 0 0 16 0"/></svg>
+          <span>加密档案<strong id="archive-state"></strong></span>
+        </a>
+      </nav>
       <section id="test" class="info" hidden>
         <strong>模拟环境</strong>　这里的车辆、位置和指令全部是测试数据。模拟操作密码为 246810。切换到真实环境后，测试配对不会继续生效。
       </section>
       <section id="signin" class="panel" hidden>
-        <h2>在后端登录零跑子账号</h2>
-        <p>主账号留在官方 App。请使用已获车辆共享权限的子账号，并避免在其他设备重复登录。</p>
+        <h2>先登录零跑子账号</h2>
+        <p>请先在零跑官方 App 把车辆共享给子账号，再用子账号的手机号登录。主账号留在官方 App，子账号请勿在其他设备重复登录。</p>
+        <p><strong>首次接入且有里程权限的车辆会自动记录行程和充电。</strong>有定位权限时也会保存位置和轨迹。登录后可按车关闭。</p>
         <form id="sms" class="row"><label>手机号码<input id="phone" required type="tel" inputmode="numeric" autocomplete="tel" pattern="1[0-9]{10}" maxlength="11"></label>
           <button type="submit" class="secondary">发送验证码</button></form>
         <form id="login" class="row" hidden><label>短信验证码<input id="code" required inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{4,8}" maxlength="8"></label>
           <button type="submit">完成登录</button></form>
       </section>
       <div class="columns">
-        <div>
-          <section class="panel"><h2>后台记录</h2><p>按车设置采集。关闭后仍可在手机查询车况和控车，已有记录保留。</p><div id="vehicles"></div></section>
-          <section class="panel">
+        <div class="primary">
+          <section class="panel" id="record-panel">
+            <h2>后台记录</h2>
+            <p>有里程权限的新车默认开启。开关自动保存，关闭后保留已有记录。</p>
+            <div id="vehicles"></div>
+          </section>
+          <section class="panel" id="devices-panel">
             <h2>已配对的手机</h2>
-            <p>核对设备编号和车辆尾号后，可分别调整控车、位置和媒体，无需重新配对。仅同步记录的手机保留原授权。</p>
+            <p>核对手机编号和车辆尾号，即可调整权限。仅同步记录的手机保留原授权。</p>
             <p>撤销整部手机后，它将无法访问此后端。已下载的记录和蓝牙钥匙需要在对应设备上单独管理。</p>
             <div id="devices"></div>
           </section>
-          <section class="panel">
+          <section class="panel" id="storage-panel">
             <div class="split"><h2>档案存储</h2><button id="storage-refresh" class="secondary">刷新存储</button></div>
             <div id="storage" aria-live="polite"></div>
             <small>可用空间来自文件系统，可能与平台剩余配额不同。请同时核对平台用量。</small>
           </section>
         </div>
         <aside>
-          <section class="panel">
+          <section class="panel" id="pair-panel">
             <h2>配对新手机</h2>
+            <p>选好车辆和权限后生成配对码，再到手机上的 LeapMore 完成连接。</p>
             <form id="invite">
               <fieldset id="cars"><legend>选择车辆</legend></fieldset>
               <fieldset><legend>配对用途</legend>
                 <label class="option"><input type="checkbox" id="history-purpose">仅允许同步记录</label>
-                <small id="purpose-description">完整连接默认开启每辆车可用的全部权限。取消勾选会对所有选中的车辆生效。</small>
+                <small id="purpose-description">默认连接车况和控车。只想同步历史记录时，请勾选上方选项。</small>
               </fieldset>
               <fieldset id="scopes"><legend>允许这部手机访问</legend>
                 <label class="option"><input type="checkbox" checked disabled><span id="base-label">基础车况</span></label>
@@ -109,7 +128,7 @@
             <p>退出后停止采集并撤销所有手机授权，历史记录保留在当前实例。</p>
             <button id="logout" class="secondary danger">退出子账号</button>
           </section>
-          <section class="panel">
+          <section class="panel" id="backup-panel">
             <h2>备份与恢复</h2>
             <p>导出时会短暂停止接收新操作。请单独保管原数据密钥。备份不包含可用的零跑登录和手机授权。</p>
             <button id="backup" class="secondary">下载加密备份</button>
@@ -130,6 +149,6 @@
       </div>
     </div>
   </main>
-  <footer>管理密文只在当前页面使用。离开时请锁定管理台。</footer>
+  <footer>管理台闲置 10 分钟后自动锁定。使用公共设备时，请在离开前锁定管理台。</footer>
 </body>
 </html>

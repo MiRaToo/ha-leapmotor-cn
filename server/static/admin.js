@@ -9,9 +9,9 @@ const errors = {
   rate_limited: '请求过于频繁，请等待一段时间再试。零跑风控期间请至少等 15 分钟。',
   forbidden: '此账号没有对应权限，请在官方 App 检查共享设置。',
   history_only: '这部手机仅同步记录，不能在此更改授权。',
-  not_found: '这部手机已被撤销。请更新车辆和设备列表。',
+  not_found: '这部手机已被撤销。请点「刷新状态」更新列表。',
   upstream_auth: '零跑登录已失效或验证码不正确，请重新验证。',
-  upstream_unavailable: '暂时无法从零跑读取车辆列表。已有配对仍保留，请稍后更新车辆。',
+  upstream_unavailable: '暂时无法从零跑读取车辆列表。已有配对仍保留，请稍后点「刷新状态」。',
   vehicle_unavailable: '未发现可用车辆，请检查车辆共享状态。',
   expired: '验证码已过期，请重新申请。',
   invalid_format: '请核对填写的内容。',
@@ -90,7 +90,7 @@ function lock() {
   $('entry').hidden = false;
   $('dashboard').hidden = $('lock').hidden = $('login').hidden = true;
   $('mode').textContent = '个人后端';
-  $('connection').textContent = '';
+  for (const id of ['connection', 'record-count', 'phone-count', 'archive-state']) $(id).textContent = '';
   $('restored').hidden = true;
   $('restore-id').value = '';
   report('');
@@ -254,7 +254,7 @@ function updateInvitation(event) {
   $('base-label').textContent = history ? '获授权车辆列表' : '基础车况';
   $('purpose-description').textContent = history
     ? '只同步行程和充电记录，默认不含轨迹。手机继续直连零跑，不会获得后端实时车况、媒体、控车或蓝牙权限。'
-    : '完整连接默认开启每辆车可用的全部权限。取消勾选会对所有选中的车辆生效。';
+    : '默认授予每辆车可用的全部权限。下方调整会应用到所有选中的车辆。';
   const blocked = [], partial = [];
   let canIssue = Boolean(pairingTarget) && selected.length > 0;
   const checked = name => choices.some(box => box.value === name && box.checked);
@@ -285,7 +285,7 @@ function updateInvitation(event) {
     '授权只在零跑账号已有权限内生效。';
 }
 $('invite').addEventListener('change', updateInvitation);
-function render(status, savedVehicle = null) {
+function render(status) {
   setServiceAddress(status);
   renderStorage(status.storage);
   $('entry').hidden = true;
@@ -300,25 +300,19 @@ function render(status, savedVehicle = null) {
   $('account').hidden = status.simulated || !status.signed_in;
   $('refresh').hidden = !status.signed_in;
   $('mode').textContent = status.simulated ? '模拟环境' : '个人后端';
-  $('connection').textContent = (status.signed_in ? status.vehicles.length + ' 辆车' : '等待登录') +
-    '　·　' + status.devices.length + ' 部手机　·　' + (status.archive_ready ? '加密档案已就绪' : '请检查档案存储');
+  $('pair-panel').hidden = !status.vehicles.length || !$('signin').hidden;
+  $('devices-panel').hidden = !status.devices.length;
+  $('overview').hidden = !$('signin').hidden;
+  $('record-panel').hidden = !$('signin').hidden && !status.vehicles.length;
+  $('phone-shortcut').href = status.devices.length ? '#devices-panel' : status.vehicles.length ? '#pair-panel' : '#record-panel';
+  $('phone-count').textContent = status.devices.length ? status.devices.length + ' 部已配对' : status.vehicles.length ? '配对新手机' : '暂无设备';
+  $('archive-state').textContent = status.archive_ready ? '已就绪' : '检查存储';
+  $('archive-state').className = status.archive_ready ? '' : 'warning';
+  $('connection').textContent = !$('signin').hidden ? '登录后即可添加车辆和配对手机' :
+    status.vehicles.length ? '已连接 ' + status.vehicles.length + ' 辆车' : '尚未找到共享车辆';
   if (status.problem) report(errors[status.problem] || errors.unavailable, true);
   const selected = new Set(Array.from($('cars').querySelectorAll('input:checked'), el => el.value));
   $('cars').replaceChildren(node('legend', '选择车辆'));
-  // Saving one car refreshes the dashboard. Keep only unsaved edits on the other cars.
-  const drafts = new Map();
-  if (savedVehicle) {
-    for (const form of $('vehicles').querySelectorAll('form')) {
-      if (form.dataset.vehicle === savedVehicle) continue;
-      const { capacity, record } = form.elements;
-      drafts.set(form.dataset.vehicle, {
-        capacity: capacity.value !== capacity.defaultValue ? capacity.value : undefined,
-        record: record.checked !== record.defaultChecked ? record.checked : undefined,
-      });
-    }
-  }
-  $('vehicles').replaceChildren();
-  if (!status.vehicles.length) $('vehicles').append(node('p', '登录并获得车辆授权后可在此开启采集。'));
   for (const car of status.vehicles) {
     const title = car.name + ' · 尾号 ' + car.suffix;
     const choose = node('label', null, 'option'), box = node('input');
@@ -330,55 +324,169 @@ function render(status, savedVehicle = null) {
     box.checked = selected.has(car.vehicle_ref) || (!selected.size && status.vehicles.length === 1);
     choose.append(box, title);
     $('cars').append(choose);
-    const card = node('form', null, 'card'), row = node('div', null, 'split');
-    card.dataset.vehicle = car.vehicle_ref;
-    const draft = drafts.get(car.vehicle_ref);
-    const state = car.problem === 'archive_unavailable' ? '写入失败' : car.problem ? errors[car.problem] || '采集异常' : !car.record ? '未开启' :
-      !car.collecting ? '等待采集' : car.driving ? '行程中' : '采集中';
-    row.append(node('h3', title), node('span', state, car.problem ? 'tag warning' : 'tag'));
-    const choice = node('label', null, 'option'), record = node('input');
-    record.type = 'checkbox';
-    record.name = 'record';
-    record.defaultChecked = car.record;
-    record.disabled = !car.grants.mileage && !car.record;
-    if (!record.disabled && draft?.record != null) record.checked = draft.record;
-    choice.append(record, car.grants.mileage ? '后台采集车况并保存记录' : '未授予里程权限');
-    const options = node('div', null, 'row'), label = node('label', '可用电池容量（kWh）');
-    const capacity = node('input');
-    capacity.type = 'number';
-    capacity.name = 'capacity';
-    capacity.inputMode = 'decimal';
-    capacity.min = '1';
-    capacity.max = '300';
-    capacity.step = '0.01';
-    capacity.defaultValue = car.capacity;
-    if (draft?.capacity != null) capacity.value = draft.capacity;
-    capacity.required = true;
-    label.append(capacity);
-    options.append(label, node('button', '保存', 'secondary'));
-    card.append(row, node('p', car.model + ' · ' + (car.shared ? '共享车' : '车主车辆')),
-      node('small', '已记录 ' + car.trips + ' 段行程、' + car.charges + ' 次充电 · 采样 ' + car.samples + ' 次'),
-      node('small', '车辆上报 ' + (car.reported_at ? when(car.reported_at) : '暂无') + ' · 后端接收 ' + (car.received_at ? when(car.received_at) : '暂无')),
-      node('small', '最近有效采样 ' + (car.last_sample ? when(car.last_sample) : '暂无') + (car.record ? ' · 间隔 ' + car.interval + ' 秒' : '')),
-      ...(car.unchanged ? [node('small', '重复、过期或缺少时间的响应 ' + car.unchanged + ' 次，未计入有效采样。')] : []),
-      ...(car.problem === 'archive_unavailable' ? [node('small', '账本或档案暂时无法写入，请检查平台配额和存储权限。恢复后将记录中断。', 'warning')] : []),
-      ...(car.last_gap ? [node('small', '发现 ' + car.gap_count + ' 次采集中断。最近一次' +
-        (car.gap_reason === 'storage_error' ? '因写入失败，' : '') + '从 ' +
-        when(car.last_gap[0]) + ' 到 ' + when(car.last_gap[1]) + '，期间数据可能不完整。', 'warning')] : []),
-      ...(car.last_possible_gap ? [node('small', '检测到 ' + car.possible_gap_count + ' 次非正常结束。' +
-        '最近一次从 ' + when(car.last_possible_gap[0]) + ' 到 ' + when(car.last_possible_gap[1]) +
-        ' 缺少正常退出标记，采集可能中断，未计入已确认的中断。', 'warning')] : []),
-      choice, options, node('small', '容量与车型不符时可修改，支持两位小数。仅影响后端后续能耗估算，不改历史记录或 LeapMore 手机端的容量设置。'));
-    bind(card, 'submit', async () => {
-      const settings = { vehicle_ref: car.vehicle_ref, record: record.checked, capacity: Number(capacity.value) };
-      render(await send('record', settings), car.vehicle_ref);
-      report('已保存「' + title + '」的设置。可用电池容量 ' + settings.capacity + ' kWh，后台采集' +
-        (settings.record ? '已开启。' : '已关闭。'));
-    });
-    $('vehicles').append(card);
   }
   updateInvitation();
+  const drafts = new Map();
+  for (const form of $('vehicles').children || []) {
+    if (form.elements) drafts.set(form.dataset.vehicle, capacityDraft(form));
+  }
+  $('vehicles').replaceChildren();
+  if (!status.vehicles.length) {
+    $('vehicles').append(node('p', '请在零跑官方 App 把车辆共享给子账号，随后点「刷新状态」。'));
+  }
+  for (const car of status.vehicles) {
+    $('vehicles').append(recordForm(car, drafts.get(car.vehicle_ref)));
+  }
+  updateRecordCount();
   renderDevices(status);
+}
+
+const pauseReasons = {
+  forbidden: '里程权限被收回，已自动关闭记录。请在零跑官方 App 恢复共享权限，刷新状态后再开启。',
+  vehicle_unavailable: '此前无法访问这辆车，已自动关闭记录。请核对车辆授权后重新开启。',
+  logout: '退出零跑账号时已停止记录。如需继续记录，请重新开启。',
+};
+
+function recordStatus(car) {
+  if (!car.record && car.pause_reason && pauseReasons[car.pause_reason]) {
+    return ['已自动关闭', pauseReasons[car.pause_reason], 'warning'];
+  }
+  if (!car.record && !car.grants.mileage) {
+    return ['缺少权限', '请在零跑官方 App 给子账号共享里程权限，然后刷新状态。', 'warning'];
+  }
+  if (car.problem) {
+    return [car.record ? '需要处理' : '未开启', errors[car.problem] || errors.unavailable, 'warning'];
+  }
+  if (!car.record) return ['未开启', '开启后，即使手机不在线也能记录行程和充电。', 'idle'];
+  if (!car.collecting) return ['等待采集', '开关已开启，正在等待新的车况数据。', 'waiting'];
+  return [car.driving ? '行程中' : '采集中', '最近有效采样 ' + (car.last_sample ? when(car.last_sample) : '暂无'), 'active'];
+}
+
+function updateRecordCount() {
+  const forms = Array.from($('vehicles').children || []);
+  const count = forms.filter(form => form.elements?.record.defaultChecked).length;
+  $('record-count').textContent = count + ' 辆已开启';
+}
+
+// Only preserve unsaved capacity edits. A switch always reflects the server response.
+function capacityDraft(form, saved = false) {
+  const input = form.elements.capacity;
+  return {
+    capacity: !saved && input.value !== input.defaultValue ? input.value : undefined,
+    open: form.querySelector('details').open,
+  };
+}
+
+function recordForm(car, draft) {
+  const title = car.name + ' · 尾号 ' + car.suffix;
+  const card = node('form', null, 'card vehicle');
+  card.dataset.vehicle = car.vehicle_ref;
+  const heading = node('div', null, 'split');
+  const identity = node('div');
+  identity.append(node('h3', title), node('small', [car.model !== car.name && car.model,
+    car.shared ? '共享车辆' : '车主车辆'].filter(Boolean).join(' · ')));
+  const [state, hint, tone] = recordStatus(car);
+  heading.append(identity, node('span', state, 'tag ' + tone));
+  const choice = node('label', null, 'record-option');
+  const record = node('input');
+  record.type = 'checkbox';
+  record.name = 'record';
+  record.setAttribute('role', 'switch');
+  record.setAttribute('aria-label', title + ' 后台采集车况并保存记录');
+  record.defaultChecked = car.record;
+  record.disabled = !car.grants.mileage && !car.record;
+  choice.append('后台采集车况并保存记录', record);
+  const hintText = node('small', hint, tone === 'warning' ? 'warning' : '');
+  const stats = node('dl', null, 'metrics');
+  for (const [name, number] of [['行程', car.trips], ['充电', car.charges], ['采样', car.samples]]) {
+    const metric = node('div');
+    metric.append(node('dt', name), node('dd', number.toLocaleString('zh-CN')));
+    stats.append(metric);
+  }
+  const details = node('details');
+  details.open = !!draft?.open;
+  const summary = node('summary', '采集详情与电池容量 · ' + car.capacity + ' kWh');
+  details.append(summary,
+    node('small', '车辆上报　' + (car.reported_at ? when(car.reported_at) : '暂无')),
+    node('small', '后端接收　' + (car.received_at ? when(car.received_at) : '暂无')),
+    node('small', '有效采样　' + (car.last_sample ? when(car.last_sample) : '暂无') + (car.record ? ' · 间隔 ' + car.interval + ' 秒' : '')),
+    ...(car.unchanged ? [node('small', '重复、过期或缺少时间的响应 ' + car.unchanged + ' 次，未计入有效采样。')] : []),
+    ...(car.problem === 'archive_unavailable' ? [node('small', '账本或档案暂时无法写入，请检查平台配额和存储权限。恢复后将记录中断。', 'warning')] : []),
+    ...(car.last_gap ? [node('small', '发现 ' + car.gap_count + ' 次采集中断。最近一次' +
+        (car.gap_reason === 'storage_error' ? '因写入失败，' : '') + '从 ' +
+        when(car.last_gap[0]) + ' 到 ' + when(car.last_gap[1]) + '，期间数据可能不完整。', 'warning')] : []),
+    ...(car.last_possible_gap ? [node('small', '检测到 ' + car.possible_gap_count + ' 次非正常结束。' +
+        '最近一次从 ' + when(car.last_possible_gap[0]) + ' 到 ' + when(car.last_possible_gap[1]) +
+        ' 缺少正常退出标记，采集可能中断，未计入已确认的中断。', 'warning')] : []));
+  const options = node('div', null, 'row');
+  const label = node('label', '可用电池容量（kWh）');
+  const capacity = node('input');
+  capacity.type = 'number';
+  capacity.name = 'capacity';
+  capacity.inputMode = 'decimal';
+  capacity.min = '1';
+  capacity.max = '300';
+  capacity.step = '0.01';
+  capacity.defaultValue = car.capacity;
+  if (draft?.capacity != null) capacity.value = draft.capacity;
+  capacity.required = true;
+  label.append(capacity);
+  const save = node('button', '保存容量', 'secondary');
+  options.append(label, save);
+  details.append(options, node('small', '容量仅用于估算后续能耗，不影响已有记录和手机设置。可填 1 到 300，最多两位小数。'));
+  card.append(heading, choice, hintText, stats, details);
+  if (car.last_gap || car.last_possible_gap) {
+    summary.textContent += ' · 有中断提示';
+  }
+
+  // Send a single field so a capacity edit cannot switch recording on again.
+  async function persist(field, value) {
+    const message = field === 'record' ? (value ? '后台记录已开启' : '后台记录已关闭') : '已保存容量 ' + value + ' kWh';
+    report('正在保存「' + title + '」的设置…');
+    card.setAttribute('aria-busy', 'true');
+    hintText.textContent = '正在保存…';
+    record.disabled = save.disabled = capacity.disabled = true;
+    try {
+      let status, failure;
+      try {
+        status = await send('record', { vehicle_ref: car.vehicle_ref, [field]: value });
+      } catch (error) {
+        if (!card.isConnected || !admin) return;
+        // A lost response does not tell us whether the change reached the server.
+        failure = error;
+        status = await send('status');
+      }
+      if (!card.isConnected || !admin) return;
+      const saved = status.vehicles.find(item => item.vehicle_ref === car.vehicle_ref);
+      const matches = saved?.[field] === value;
+      if (!saved) {
+        render(status);
+      } else {
+        // Another vehicle may still be saving. Never replace its in-flight form.
+        const form = recordForm(saved, capacityDraft(card, matches && field === 'capacity'));
+        card.replaceWith(form);
+        updateRecordCount();
+        if (document.activeElement === document.body) {
+          (field === 'record' ? form.elements.record : form.querySelector('button')).focus({ preventScroll: true });
+        }
+      }
+      if (matches) report('「' + title + '」' + message + '。');
+      else report('「' + title + '」设置未生效。' + (errors[failure?.message] || '请核对车辆和权限后重试。'), true);
+    } catch (error) {
+      if (!card.isConnected || !admin) return;
+      record.checked = car.record;
+      hintText.textContent = '暂时无法确认设置。当前显示上次的状态，请点「刷新状态」核对。';
+      hintText.className = 'warning';
+      report(errors[error.message] || hintText.textContent, true);
+    } finally {
+      card.removeAttribute('aria-busy');
+      record.disabled = !car.grants.mileage && !car.record;
+      save.disabled = capacity.disabled = false;
+    }
+  }
+  bind(record, 'change', () => persist('record', record.checked));
+  bind(card, 'submit', () => persist('capacity', capacity.valueAsNumber));
+  return card;
 }
 function renderDevices(status) {
   $('devices').replaceChildren();
@@ -441,7 +549,7 @@ function renderDevices(status) {
         }
         if (needsLocation) description.append(node('small', '该车仅可发送目的地，需要位置权限。'));
         else if (!car || !car.grants.control || !car.grants.location) {
-          description.append(node('small', '部分权限暂不可用，请更新车辆并核对共享设置。'));
+          description.append(node('small', '部分权限暂不可用，请刷新状态并核对共享设置。'));
         }
         row.append(actions);
       }
@@ -469,9 +577,10 @@ bind($('sms'), 'submit', async () => {
 bind($('login'), 'submit', async () => {
   const code = $('code').value;
   $('code').value = '';
-  render(await send('login', { code }));
+  const status = await send('login', { code });
   $('phone').value = '';
-  report('已登录。请核对电池容量，按需开启后台记录。');
+  report('已登录。请核对各车的记录开关和电池容量。');
+  render(status);
 });
 bind($('invite'), 'submit', async () => {
   const target = pairingTarget;
@@ -537,7 +646,19 @@ bind($('copy'), 'click', async () => {
   try { await navigator.clipboard.writeText($('invitation').value); report('配对码已复制，请仅在本人的 LeapMore 中使用。'); }
   catch { $('invitation').select(); report('请复制选中的配对码。'); }
 });
-bind($('refresh'), 'click', async () => render(await send('refresh')));
+bind($('refresh'), 'click', async () => {
+  if ($('vehicles').querySelector('[aria-busy="true"]')) {
+    report('请等车辆设置保存后再刷新。');
+    return;
+  }
+  $('vehicles').inert = true;
+  report('正在刷新车辆和手机授权…');
+  try {
+    const status = await send('refresh');
+    report('已刷新车辆和手机授权。');
+    render(status);
+  } finally { $('vehicles').inert = false; }
+});
 bind($('logout'), 'click', async () => {
   if (!confirm('退出零跑子账号并撤销全部手机授权？将停止后台记录。')) return;
   render(await send('logout', { confirm: true }));
