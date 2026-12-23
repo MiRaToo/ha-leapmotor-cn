@@ -66,6 +66,13 @@ input[type=checkbox]{padding:0;margin:0;accent-color:var(--brand);width:18px;hei
 details{margin-top:18px;border-top:1px solid var(--line);padding-top:16px;overflow-wrap:anywhere}
 summary{cursor:pointer;font-weight:600;color:var(--brand)}
 details[open] summary{margin-bottom:10px}
+#backend-update{border:0;margin:-6px 0 14px;padding:0;font-size:14px}
+#backend-update summary{padding:8px 0}
+#backend-update[open]{background:var(--box);border:1px solid var(--line);border-radius:16px;padding:6px 18px 18px}
+#backend-update[open] summary{margin-bottom:0}
+#update-notes{background:var(--soft);border-radius:10px;padding:12px 12px 12px 2.4em}
+#update-message:empty{display:none}
+#update-guide,#update-redeploy{margin-top:12px}
 details input[type=file]{height:auto;font-size:14px}
 #restored{margin-top:16px}
 #invitation{font:15px/1.5 ui-monospace,monospace;color:var(--brand)}

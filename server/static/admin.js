@@ -1,6 +1,7 @@
 'use strict';
 const $ = id => document.getElementById(id);
-let admin = '', timeout, expiry;
+let admin = '', timeout, expiry, session = 0;
+let updates = null;
 let pairingTarget = null, pairingLink = '', validUntil = 0;
 const excludedScopes = new Set();
 let knownDevices = new Set();
@@ -21,6 +22,11 @@ const errors = {
   invalid_backup: '备份文件不完整，或数据密钥和运行模式与备份不一致。',
   conflict: '此实例已绑定其他账号。请登录原子账号，或为另一个账号使用独立数据目录。',
   archive_unavailable: '后端暂时无法写入档案，请检查存储配额。',
+  busy_recording: '正在记录行程或充电，请等记录结束后再试。',
+  invalid_update: '新版未通过校验，请重新检查更新。',
+  update_unavailable: '暂时无法获取更新，请稍后再试。',
+  insufficient_space: '可用存储不足，请先扩容。不要删除原数据目录。',
+  update_conflict: '更新状态已变化，请重新检查更新。',
   unavailable: '服务暂时不可用，请检查后端状态。',
 };
 function report(text, problem = false) {
@@ -90,6 +96,12 @@ function ticketActive() {
 }
 function lock() {
   admin = '';
+  session++;
+  updates = null;
+  $('backend-update').hidden = true;
+  $('backend-update').open = $('update-backed-up').checked = false;
+  $('update-notes').replaceChildren();
+  $('update-title').textContent = $('update-message').textContent = '';
   setServiceAddress(null);
   excludedScopes.clear();
   knownDevices.clear();
@@ -157,7 +169,7 @@ bind($('restore'), 'submit', async () => {
   await confirmTransfer('已导入独立目录。当前实例未切换。');
 });
 async function send(method, body = {}) {
-  const secret = admin;
+  const secret = admin, requestSession = session;
   if (!secret) throw new Error('locked');
   const response = await fetch('./admin/v1/' + method, {
     method: 'POST', headers: { 'X-LeapMore-Authorization': 'Bearer ' + secret, 'Content-Type': 'application/json' },
@@ -165,7 +177,7 @@ async function send(method, body = {}) {
     signal: AbortSignal.timeout(90_000),
   });
   const data = await response.json();
-  if (!admin || secret !== admin) throw new Error('locked');
+  if (!admin || secret !== admin || requestSession !== session) throw new Error('locked');
   if (response.status === 401) lock();
   if (data.error || !response.ok) throw new Error(data.error?.code ?? 'unavailable');
   keepUnlocked();
@@ -344,6 +356,105 @@ function showArchiveState(status) {
   $('storage-health').hidden = status.archive_ready;
 }
 
+const stableVersion = value => typeof value === 'string' && /^(?:0|[1-9]\d{0,8})(?:\.(?:0|[1-9]\d{0,8})){2}$/.test(value);
+function newerVersion(value, current) {
+  if (!stableVersion(value)) return false;
+  const parts = current.split('.').map(Number);
+  for (const [i, part] of value.split('.').map(Number).entries()) {
+    if (part !== parts[i]) return part > parts[i];
+  }
+  return false;
+}
+function updateStatus(status) {
+  const current = status?.backend_version;
+  if (!stableVersion(current) || !['studio', 'docker'].includes(status.deployment)) return null;
+  const managed = status.deployment === 'studio' && status.managed_updates === true;
+  const pending = managed && newerVersion(status.update_pending, current) ? status.update_pending : '';
+  return { current, managed, pending, deployment: status.deployment, result: status.update_result };
+}
+function drawUpdate() {
+  const { current, managed, deployment, pending, latest, result, busy, error, notes } = updates;
+  const available = !pending && newerVersion(latest, current);
+  const title = pending ? '已准备 ' + pending + '，请重新部署' : available ? '可更新至 ' + latest :
+    result === 'failed' ? '上次更新未完成' : latest ? '暂无新版' : '检查更新';
+  $('update-title').textContent = '后端 ' + current + ' · ' + title;
+  const last = result === 'failed' ? '上次更新未完成，仍在运行 ' + current + '。请检查存储后重试。' :
+    result === 'updated' ? '已更新至 ' + current + '，请核对历史记录和手机授权。' :
+    result === 'cancelled' ? '已取消准备的更新。' : '';
+  $('update-message').textContent = [pending ? '' : last, error || busy].filter(Boolean).join(' ');
+  $('update-message').className = error || (!pending && !busy && result === 'failed') ? 'warning' : '';
+  $('update-notes').hidden = !available || !notes.length;
+  $('update-notes').replaceChildren(...notes.map(line => node('li', line)));
+  $('update-guide').hidden = !available;
+  $('update-method').textContent = managed ? '点击「准备更新」，等校验完成后再按提示重新部署。' :
+    deployment === 'docker' ? '在原部署目录更新程序文件，保留 .env、项目名和原数据卷。使用官方部署包时，在该目录运行 docker compose up -d --build。' :
+    '此空间需要手动更新。请按新版说明在原非公开创空间更新代码并重新部署，勿重新复制。';
+  $('update-consent').hidden = $('update-prepare').hidden = !managed || !available;
+  $('update-backed-up').disabled = $('update-check').disabled = $('update-cancel').disabled = !!busy;
+  $('update-prepare').disabled = !!busy || !$('update-backed-up').checked;
+  $('update-redeploy').hidden = $('update-cancel').hidden = !pending;
+}
+// Keep background checks separate from the pairing form and dashboard notices.
+async function runUpdate(action, manual = false) {
+  const state = updates;
+  if (!state || state.busy || !admin) return;
+  const checking = action === 'updates', preparing = action === 'prepare';
+  if (!checking && !state.managed) return;
+  if (preparing && (state.pending || !newerVersion(state.latest, state.current) || !$('update-backed-up').checked)) return;
+  if (action === 'cancelupdate' && !state.pending) return;
+  state.busy = checking ? '正在检查更新…' : preparing ? '正在下载并校验，请稍候…' : '正在取消…';
+  state.error = '';
+  $('update-backed-up').checked = false;
+  drawUpdate();
+  try {
+    if (checking && manual) {
+      const status = updateStatus(await send('status'));
+      if (updates !== state) return;
+      if (!status) throw new Error('update_unavailable');
+      Object.assign(state, status);
+    }
+    const response = await send(action, preparing ? { version: state.latest } : manual ? { manual: true } : {});
+    if (updates !== state) return;
+    if (checking) {
+      if (!stableVersion(response?.version)) throw new Error('update_unavailable');
+      state.latest = response.version;
+      state.notes = Array.isArray(response.notes) ? response.notes.filter(line => typeof line === 'string' && line.trim())
+        .slice(0, 8).map(line => line.slice(0, 400)) : [];
+    } else if (preparing) {
+      if (response?.version !== state.latest) throw new Error('update_conflict');
+      state.pending = state.latest;
+    } else {
+      if (!response || typeof response !== 'object' || Array.isArray(response)) throw new Error('update_conflict');
+      state.pending = '';
+      state.result = 'cancelled';
+    }
+  } catch (error) {
+    // If the reply was lost the server may already have cancelled. Re-read status before advising a redeploy.
+    if (action === 'cancelupdate') state.pending = '';
+    state.latest = '';
+    state.notes = [];
+    state.error = errors[error.message] || (checking ? errors.update_unavailable : '无法确认操作结果，请重新检查更新。');
+  } finally {
+    if (updates === state) {
+      state.busy = '';
+      drawUpdate();
+    }
+  }
+}
+function startUpdateCheck(status) {
+  if (updates || !admin) return;
+  const info = updateStatus(status);
+  if (!info) return;
+  updates = { ...info, latest: '', notes: [] };
+  $('backend-update').hidden = false;
+  $('backend-update').open = !!info.pending || info.result === 'failed';
+  return runUpdate('updates');
+}
+$('update-backed-up').addEventListener('change', () => { if (updates) drawUpdate(); });
+$('update-check').addEventListener('click', () => runUpdate('updates', true));
+$('update-prepare').addEventListener('click', () => runUpdate('prepare'));
+$('update-cancel').addEventListener('click', () => runUpdate('cancelupdate'));
+
 function render(status) {
   setServiceAddress(status);
   renderStorage(status.storage);
@@ -401,6 +512,7 @@ function render(status) {
   }
   updateRecordCount();
   renderDevices(status);
+  void startUpdateCheck(status);
 }
 
 const pauseReasons = {

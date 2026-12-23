@@ -471,3 +471,131 @@ test('pairing instructions follow the transport and the requested phone mode', a
   assert.equal(elements['manual-fields'].open, false);
   assert.equal(elements['studio-help'].hidden, false);
 });
+
+const studioStatus = { backend_version: '0.4.9', deployment: 'studio', managed_updates: true };
+
+test('a managed update requires an explicit backup check, exact version, and separate redeployment', async () => {
+  const { context, elements } = invitationForm();
+  const calls = [], notes = [];
+  elements['update-notes'].replaceChildren = (...items) => notes.splice(0, notes.length, ...items);
+  elements.notice.textContent = '配对码已生成';
+  context.send = async (op, body) => {
+    calls.push([op, JSON.parse(JSON.stringify(body ?? {}))]);
+    if (op === 'status') return studioStatus;
+    if (op === 'updates') return { version: '0.4.10', notes: ['<script>test</script>', 12] };
+    return op === 'prepare' ? { version: body.version } : {};
+  };
+  await context.startUpdateCheck(studioStatus);
+  await context.startUpdateCheck(studioStatus);
+  assert.match(elements['update-title'].textContent, /可更新至 0\.4\.10/);
+  assert.deepEqual(notes.map(note => note.textContent), ['<script>test</script>']);
+  assert.equal(elements['update-prepare'].hidden, false);
+  assert.equal(elements['update-prepare'].disabled, true);
+  await elements['update-prepare'].click();
+  assert.deepEqual(calls, [['updates', {}]]);
+  elements['update-backed-up'].checked = true;
+  elements['update-backed-up'].change();
+  assert.equal(elements['update-prepare'].disabled, false);
+  await Promise.all([elements['update-prepare'].click(), elements['update-prepare'].click()]);
+  assert.equal(elements['update-redeploy'].hidden, false);
+  assert.equal(elements['update-guide'].hidden, true);
+  assert.equal(elements['update-backed-up'].checked, false);
+  assert.match(elements['update-title'].textContent, /后端 0\.4\.9 .*已准备 0\.4\.10/);
+  await elements['update-cancel'].click();
+  assert.equal(elements['update-redeploy'].hidden, true);
+  assert.match(elements['update-message'].textContent, /已取消/);
+  await elements['update-check'].click();
+  assert.deepEqual(calls.slice(1), [['prepare', { version: '0.4.10' }], ['cancelupdate', {}],
+    ['status', {}], ['updates', { manual: true }]]);
+  assert.equal(elements.notice.textContent, '配对码已生成');
+});
+
+test('older dashboards skip checks, Docker and unmanaged Studios only show manual instructions', async () => {
+  for (const deployment of ['studio', 'docker']) {
+    const { context, elements } = invitationForm();
+    const calls = [];
+    context.send = async op => { calls.push(op); return { version: '1.0.0' }; };
+    await context.startUpdateCheck({});
+    assert.equal(calls.length, 0);
+    await context.startUpdateCheck({ ...studioStatus, deployment, managed_updates: deployment === 'docker' });
+    assert.match(elements['update-method'].textContent, deployment === 'docker' ? /原数据卷/ : /手动更新/);
+    assert.equal(elements['update-prepare'].hidden, true);
+    assert.equal(elements['update-cancel'].hidden, true);
+    elements['update-backed-up'].checked = true;
+    await elements['update-prepare'].click();
+    await elements['update-cancel'].click();
+    assert.deepEqual(calls, ['updates']);
+  }
+});
+
+test('older, malformed, or unreachable releases never offer an upgrade, and pending work survives offline checks', async () => {
+  const { context, elements } = invitationForm();
+  for (const version of ['0.4.8', '0.4.9', '0.5.0-rc.1', '1.2', '2.0.0/invalid', undefined]) {
+    context.send = async op => op === 'status' ? studioStatus : { version };
+    await context.startUpdateCheck(studioStatus);
+    await elements['update-check'].click();
+    assert.equal(elements['update-guide'].hidden, true);
+    assert.equal(elements['update-prepare'].hidden, true);
+    assert.doesNotMatch(elements['update-title'].textContent, /可更新/);
+  }
+  context.send = async op => {
+    if (op === 'status') return { ...studioStatus, update_pending: '0.5.0' };
+    throw new Error('update_unavailable');
+  };
+  await elements['update-check'].click();
+  assert.match(elements['update-message'].textContent, /暂时无法/);
+  assert.match(elements['update-title'].textContent, /已准备 0\.5\.0/);
+  assert.equal(elements['update-cancel'].hidden, false);
+  assert.equal(elements['update-redeploy'].hidden, false);
+});
+
+test('an interrupted or rejected preparation never claims a successful deployment', async () => {
+  for (const problem of ['busy_recording', 'invalid_update', 'insufficient_space', 'update_conflict', 'mismatch']) {
+    const { context, elements } = invitationForm();
+    context.send = async op => {
+      if (op === 'updates') return { version: '0.5.0' };
+      if (problem === 'mismatch') return { version: '0.5.1' };
+      throw new Error(problem);
+    };
+    await context.startUpdateCheck({ ...studioStatus, update_result: 'failed' });
+    assert.match(elements['update-message'].textContent, /上次更新未完成/);
+    elements['update-backed-up'].checked = true;
+    await elements['update-prepare'].click();
+    assert.equal(elements['update-message'].className, 'warning');
+    assert.equal(elements['update-redeploy'].hidden, true);
+    assert.equal(elements['update-backed-up'].checked, false);
+    assert.equal(elements['update-check'].disabled, false);
+  }
+});
+
+test('a delayed 401 from a prior check cannot lock or overwrite a new session with the same admin token', async () => {
+  const { context, elements } = invitationForm();
+  let finish;
+  context.fetch = () => new Promise(resolve => { finish = resolve; });
+  const previous = context.startUpdateCheck(studioStatus);
+  context.lock();
+  runInNewContext("admin = 'fixture-admin'", context);
+  context.fetch = async () => ({ ok: true, status: 200, json: async () => ({ result: { version: '0.6.0' } }) });
+  await context.startUpdateCheck({ ...studioStatus, update_pending: '0.5.0' });
+  finish({ ok: false, status: 401, json: async () => ({ error: { code: 'unauthorized' } }) });
+  await previous;
+  assert.equal(elements['backend-update'].hidden, false);
+  assert.equal(elements['backend-update'].open, true);
+  assert.match(elements['update-title'].textContent, /已准备 0\.5\.0/);
+});
+
+test('a lost cancel reply requires a fresh status before recommending a redeploy', async () => {
+  const { context, elements } = invitationForm();
+  const status = { ...studioStatus, update_pending: '0.5.0' };
+  context.send = async op => {
+    if (op === 'status') return status;
+    if (op === 'cancelupdate') throw new Error('interrupted');
+    return { version: '0.5.0' };
+  };
+  await context.startUpdateCheck(status);
+  await elements['update-cancel'].click();
+  assert.match(elements['update-message'].textContent, /无法确认/);
+  assert.equal(elements['update-redeploy'].hidden, true);
+  await elements['update-check'].click();
+  assert.equal(elements['update-redeploy'].hidden, false);
+});

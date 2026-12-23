@@ -40,6 +40,28 @@
       <div class="heading"><div><h1>车辆与设备</h1><div id="connection" class="caption"></div></div>
         <button id="refresh" class="secondary">刷新状态</button>
       </div>
+      <details id="backend-update" hidden>
+        <summary><span id="update-title" aria-live="polite"></span></summary>
+        <p id="update-message" role="status"></p>
+        <ul id="update-notes" hidden></ul>
+        <div id="update-guide" hidden>
+          <ol>
+            <li>等行程和充电结束后，<a href="#backup-panel">下载加密备份</a>，另存原数据密钥。备份不能恢复手机配对，请保留原存储。</li>
+            <li id="update-method"></li>
+            <li>保留原环境变量、密钥和数据目录。服务恢复后，核对版本、记录和已配对手机，无需重新配对。</li>
+          </ol>
+          <label class="option" id="update-consent" hidden><input id="update-backed-up" type="checkbox" autocomplete="off">我已保存备份和原数据密钥</label>
+        </div>
+        <ol id="update-redeploy" hidden>
+          <li>新版已准备好，当前版本仍在运行。请等行程和充电结束后，回到自己原来的非公开创空间，选择「重新部署」。</li>
+          <li>不要重新复制空间、重置环境变量或清空存储。等状态变为「运行中」，重新打开管理台核对版本、记录和已配对手机，无需重新配对。</li>
+        </ol>
+        <div class="row">
+          <button id="update-prepare" hidden disabled>准备更新</button>
+          <button id="update-cancel" class="secondary" hidden>取消已准备的更新</button>
+          <button id="update-check" class="secondary">检查更新</button>
+        </div>
+      </details>
       <nav id="overview" aria-label="管理台快捷入口">
         <a href="#record-panel">
           <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 12h4l3-9 4 18 3-9h4"/></svg>
