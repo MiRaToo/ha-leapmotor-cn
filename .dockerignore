@@ -30,6 +30,9 @@
 !server/collector.py
 !server/http.py
 !server/runtime.py
+!server/studio_boot.py
+!server/updates.py
+!custom_components/leapmotor/manifest.json
 !server/simulation.py
 !server/storage.py
 !server/studio_template.py

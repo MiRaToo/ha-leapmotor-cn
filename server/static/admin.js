@@ -373,12 +373,14 @@ function updateStatus(status) {
   return { current, managed, pending, deployment: status.deployment, result: status.update_result };
 }
 function drawUpdate() {
-  const { current, managed, deployment, pending, latest, result, busy, error, notes } = updates;
+  const { current, deployment, pending, latest, result, busy, error, notes } = updates;
+  const managed = updates.managed && updates.compatible !== false && result !== 'rolled_back';
   const available = !pending && newerVersion(latest, current);
   const title = pending ? '已准备 ' + pending + '，请重新部署' : available ? '可更新至 ' + latest :
     result === 'failed' ? '上次更新未完成' : latest ? '暂无新版' : '检查更新';
   $('update-title').textContent = '后端 ' + current + ' · ' + title;
   const last = result === 'failed' ? '上次更新未完成，仍在运行 ' + current + '。请检查存储后重试。' :
+    result === 'rolled_back' ? '已回到上一版本。请移除 LEAPMORE_UPDATE_ROLLBACK 并重新部署后再更新。' :
     result === 'updated' ? '已更新至 ' + current + '，请核对历史记录和手机授权。' :
     result === 'cancelled' ? '已取消准备的更新。' : '';
   $('update-message').textContent = [pending ? '' : last, error || busy].filter(Boolean).join(' ');
@@ -417,6 +419,7 @@ async function runUpdate(action, manual = false) {
     if (updates !== state) return;
     if (checking) {
       if (!stableVersion(response?.version)) throw new Error('update_unavailable');
+      state.compatible = response.compatible !== false;
       state.latest = response.version;
       state.notes = Array.isArray(response.notes) ? response.notes.filter(line => typeof line === 'string' && line.trim())
         .slice(0, 8).map(line => line.slice(0, 400)) : [];
@@ -448,6 +451,7 @@ function startUpdateCheck(status) {
   updates = { ...info, latest: '', notes: [] };
   $('backend-update').hidden = false;
   $('backend-update').open = !!info.pending || info.result === 'failed';
+  if (status.simulated) return drawUpdate();
   return runUpdate('updates');
 }
 $('update-backed-up').addEventListener('change', () => { if (updates) drawUpdate(); });

@@ -9,6 +9,7 @@ import time
 from uuid import uuid4
 
 from .account import Account
+from .updates import Updates
 from .backup import backup_marker, snapshot, storage_health
 from .collector import Collector
 from .leap.app_journal import Journal
@@ -38,7 +39,9 @@ class Runtime:
             self.archive = ProtectedArchive(config.directory / "archive.sqlite", config.key)
             path = config.directory / "commands.sqlite"
             journal = Journal(path, connect=partial(open_database, key=config.key))
+            self.updates = Updates(config)
             self.service = AppService(self.db.instance, path, self.resolve, journal=journal,
+                                      deployment=self.updates.deployment, managed_updates=self.updates.managed,
                                       phone_provider=CloudPhoneProvider(), resolve_access=self.resolve_access)
         except BaseException:
             self.lock.close()
@@ -373,7 +376,7 @@ class Runtime:
                 "problem": ("archive_unavailable" if collector.interrupted else
                             collector.car_state_problem or collector.record_problem),
             })
-        return {"simulated": self.config.simulation, "signed_in": bool(self.account.client),
+        return {**self.updates.status(), "simulated": self.config.simulation, "signed_in": bool(self.account.client),
                 "scenario": self.config.scenario if self.config.simulation else None,
                 "scenario_started_at": int((self.db.read("scenario_start") or 0) * 1000) or None,
                 "problem": "upstream_auth" if self.db.read("reauth") else
@@ -386,6 +389,9 @@ class Runtime:
         if method == "status":
             fields(params)
             return self.status()
+        if method in ("updates", "prepare", "cancelupdate"):
+            with self.activity():
+                return await self.updates.handle(method, params, self)
         if method == "revoke":
             return self.db.revoke(params)
         async with self._admin:

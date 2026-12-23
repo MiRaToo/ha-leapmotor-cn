@@ -599,3 +599,18 @@ test('a lost cancel reply requires a fresh status before recommending a redeploy
   await elements['update-check'].click();
   assert.equal(elements['update-redeploy'].hidden, false);
 });
+
+test('simulation checks on request only and incompatible dependency updates require manual deployment', async () => {
+  const { context, elements } = invitationForm();
+  const calls = [];
+  context.send = async op => {
+    calls.push(op);
+    return op === 'status' ? studioStatus : { version: '0.5.0', compatible: false };
+  };
+  await context.startUpdateCheck({ ...studioStatus, simulated: true });
+  assert.deepEqual(calls, []);
+  await elements['update-check'].click();
+  assert.deepEqual(calls, ['status', 'updates']);
+  assert.equal(elements['update-prepare'].hidden, true);
+  assert.match(elements['update-method'].textContent, /手动更新/);
+});

@@ -7,6 +7,7 @@ can select an upstream method, account, URL, credential or command number.
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from pathlib import Path
@@ -30,12 +31,18 @@ OPERATIONS = frozenset({
 })
 
 
+BACKEND_VERSION = json.loads(Path(__file__).with_name("manifest.json").read_text(encoding="utf-8"))["version"]
+
+
 class AppService:
     def __init__(self, instance_id: str, journal_path: str | Path,
                  resolve: Callable[[str], Awaitable[list[Binding]]], *, journal=None,
+                 deployment: str = "ha", managed_updates: bool = False,
                  key_issuer: KeyIssuer | None = None, phone_provider=None,
                  resolve_access: Callable[[str], Awaitable[list[Binding]]] | None = None):
         self.instance_id = instance_id
+        self.deployment = deployment
+        self.managed_updates = managed_updates
         self.resolve = resolve
         self._resolve_access = resolve_access
         self.journal_path = Path(journal_path)
@@ -197,6 +204,8 @@ class AppService:
                     for b in bindings)
                 return {
                     "instance_id": self.instance_id, "protocol_version": 1,
+                    "backend_version": BACKEND_VERSION, "deployment": self.deployment,
+                    "managed_updates": self.managed_updates,
                     "min_protocol_version": 1, "bluetooth_enrollment": PHONE_PROTOCOL if paired else "unsupported",
                     "upstream_auth_required": any(bool(b.coordinator.session_problem) for b in bindings),
                     "archive_ready": all(bool(getattr(getattr(b.coordinator, "sync_archive", None),
