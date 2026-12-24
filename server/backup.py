@@ -16,6 +16,7 @@ from tempfile import TemporaryDirectory
 from uuid import uuid4
 from zipfile import ZIP_STORED, ZipFile
 
+from .leap.app_journal import Journal
 from .storage import Config, Database, ProcessLock, check_installation, open_database
 
 MAX_BYTES = 2 * 1024**3
@@ -115,6 +116,25 @@ def _signature(key, body):
     return hmac.digest(key, b"leapmore/backup/v1\x00" + body, "sha256")
 
 
+def _journal_tables(db):
+    """The optional journal initializes Bluetooth and command tables independently."""
+    layouts = {
+        "commands": ("request_id", "device_id", "vehicle_ref", "digest", "kind",
+                     "created_ms", "stage", "receipt", "updated_ms"),
+        "phone_enrollments": ("slot", "target", "stage", "updated_ms"),
+    }
+    names = []
+    for kind, name in db.execute("SELECT type,name FROM sqlite_schema WHERE sql IS NOT NULL"):
+        _check(kind == "table" and name in layouts)
+        columns = db.execute("SELECT name,pk FROM pragma_table_info(?) ORDER BY cid", (name,)).fetchall()
+        _check(tuple(row[0] for row in columns) == layouts[name] and columns[0][1] == 1)
+        names.append(name)
+    # An initialized empty database has only its header page. Never silently
+    # normalize a journal with missing schema but previously allocated pages.
+    _check(names or db.execute("PRAGMA page_count").fetchone()[0] == 1)
+    return names
+
+
 def _validate(db, name):
     _check(db.execute("PRAGMA integrity_check").fetchone()[0] == "ok")
     _check(db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (_TABLES[name],)).fetchone())
@@ -161,6 +181,10 @@ def _database_copy(config: Config, target: Path):
         dst.execute("PRAGMA journal_mode=DELETE")
         if name == "service.sqlite":
             _offline_identity(dst, config.simulation)
+        elif name == "commands.sqlite" and "commands" not in _journal_tables(dst):
+            # Only the encrypted working copy gets a table. Older v1 importers
+            # require it even when the owner has only queried Bluetooth status.
+            Journal.ensure_schema(dst)
         _validate(dst, name)
     target.chmod(0o600)
 

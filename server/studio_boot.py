@@ -13,6 +13,7 @@ import sys
 from tempfile import TemporaryDirectory, mkdtemp
 
 from .__main__ import _startup_message, main
+from .backup import _journal_tables
 from .storage import Config, ProcessLock, check_installation, open_database
 from .studio_template import needs_setup
 from .updates import BACKEND_VERSION, Updates, check_bundle, check_space, version
@@ -55,15 +56,17 @@ def _snapshot(config):
     check_installation(config)
     tables = {"service": ("settings", "devices", "device_history", "device_phone_keys", "invitations"),
               "archive": ("metadata", "vehicles", "records", "observations", "record_observations",
-                          "record_memberships", "record_membership_items"), "commands": ("commands",)}
+                          "record_memberships", "record_membership_items"), "commands": ()}
     result = {}
     for name, names in tables.items():
         path = config.directory / (name + ".sqlite")
         if name == "commands" and not path.exists():
             continue
         with closing(open_database(path, config.key, existing=True)) as db:
+            if name == "commands":
+                names = _journal_tables(db)
             for table in names:
-                if name == "service" or table in ("metadata", "vehicles"):
+                if name == "service" or table in ("metadata", "vehicles", "phone_enrollments"):
                     rows = db.execute(f"SELECT * FROM {table} ORDER BY 1")
                     digest = sha256()
                     for row in rows:
