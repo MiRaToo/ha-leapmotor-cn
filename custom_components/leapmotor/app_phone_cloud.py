@@ -27,6 +27,8 @@ class Prepared:
     origin: str
     identity: tuple
     phone_public_key: bytes
+    protocol_minor: int | None = None
+    calibration: str | None = None
 
     @property
     def installation(self):
@@ -67,15 +69,53 @@ def _success(response, *, submitted=False):
     return response.get("data", response)
 
 
+def _protocol_minor(version):
+    # Only explicit Bluetooth versions identify the two supported wire formats.
+    if not isinstance(version, str) or not re.fullmatch(r"(?:1\.[89]|2\.[0-9]{1,3})(?:\.[0-9]{1,3})?", version):
+        return None
+    return 8 if version.startswith("1.8") else 9
+
+
+def _calibration(text):
+    if not isinstance(text, str) or not re.fullmatch(r"[0-9]{1,3};[0-9]{1,3}\.[0-9]{2};[0-9]{1,3};[0-9]{1,3}", text):
+        return None
+    distance, coefficient, unlock, lock = map(int, text.replace(".", "").split(";"))
+    if 1 <= distance <= 255 and 1 <= coefficient <= 65535 and 1 <= unlock <= lock - 4 and lock <= 255:
+        return text
+    return None
+
+
+def _profile(*rows, version, prepared=None):
+    """Keep only unambiguous hints from existing VIN-scoped reads."""
+    versions = {_protocol_minor(version)}
+    calibrations = set()
+    if prepared:
+        versions.add(prepared.protocol_minor)
+        calibrations.add(prepared.calibration)
+    for row in rows:
+        info = row.get("bluetoothInfo")
+        if isinstance(info, str) and len(info) <= 256 and info.isprintable():
+            versions.add(_protocol_minor(info.rsplit(",", 1)[-1].strip()))
+        calibrations.add(_calibration(row.get("anchorPointParams")))
+    versions.discard(None)
+    calibrations.discard(None)
+    return (versions.pop() if len(versions) == 1 else None,
+            calibrations.pop() if len(calibrations) == 1 else None)
+
+
 def _prepare(client, vin, phone_key, discovery=False):
     # Both direct clients use this configuration to look up a Bluetooth address.
-    data = _success(client.car_call(api.EP_VEHICLE_CONFIG, {
+    response = client.car_call(api.EP_VEHICLE_CONFIG, {
         "appVersion": client.session.version, "osType": "Android", "vin": vin,
-    }))
+    })
+    data = _success(response)
     require(isinstance(data, dict) and data.get("vin", vin) == vin, "vehicle_unavailable")
     config = data.get("config")
     section = config.get("4") if isinstance(config, dict) else None
-    raw = section.get("mac") if isinstance(section, dict) else None
+    bluetooth = section if isinstance(section, dict) else {}
+    require(all(row.get("vin", vin) == vin for row in (response, config, bluetooth) if isinstance(row, dict)),
+            "vehicle_unavailable")
+    raw = bluetooth.get("mac")
     # CoreBluetooth does not expose a peripheral MAC. Only an explicitly negotiated
     # iOS first enrollment may use a VIN-confirmed, successful config without a hint.
     # Mismatched VINs, invalid addresses and failed requests always stop here.
@@ -95,7 +135,8 @@ def _prepare(client, vin, phone_key, discovery=False):
             and re.fullmatch(r"(?:[a-zA-Z0-9-]+\.)+leapmotor\.(?:com|cn)", parsed.hostname or ""), "unavailable")
     recipient = base64.b64decode(phone_key, validate=True)
     require(len(recipient) == 91, "forbidden")
-    return Prepared(address, origin, _identity(client), recipient)
+    minor, calibration = _profile(response, data, bluetooth, version=bluetooth.get("version"))
+    return Prepared(address, origin, _identity(client), recipient, minor, calibration)
 
 
 def _synchronize(client, prepared):
@@ -151,6 +192,11 @@ def _activation(reply, prepared):
     # protocol. They are only present in the sealed reply to that phone.
     require(re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", account), "delivery_unknown")
     hint = {"address": prepared.address} if prepared.address else {"discovery": "corebluetooth-v1"}
+    minor, calibration = _profile(reply, data, grant, version=grant.get("protocolVersion"), prepared=prepared)
+    if minor is not None:
+        hint["protocolMinor"] = minor
+    if calibration is not None:
+        hint["calibration"] = calibration
     return {**material, "keyType": int(kind), **hint,
             "account": account, "installation": target}
 

@@ -340,3 +340,27 @@ def test_vehicle_validity_does_not_extend_share_or_replay_legacy_grants(tmp_path
             with pytest.raises(AppError):
                 await lab.call("status", params)
     asyncio.run(run())
+
+
+def test_optional_vehicle_hints_only_in_sealed_activation(tmp_path):
+    async def run():
+        lab = Lab(tmp_path)
+        profile = {"protocolMinor": 9, "calibration": "69;1.00;04;21"}
+
+        async def enroll(*args):
+            return dict(profile, only_a_fixture="synthetic-data-not-a-key")
+
+        lab.provider.enroll = enroll
+        receipt = await lab.approve()
+        reply = await lab.call("complete", lab.phone.request(receipt))
+        pending = lab.phone.read(reply)
+        assert profile.items() <= pending["activation"].items()
+        assert not profile.keys() & pending.keys()
+        lease = await lab.approve("continue")
+        continued = lab.phone.read(await lab.call("complete", lab.phone.request(lease)))
+        assert "activation" not in continued and not profile.keys() & continued.keys()
+        stored = (tmp_path / "commands.sqlite").read_bytes()
+        for field in (*profile.keys(), profile["calibration"]):
+            assert field.encode() not in stored
+
+    asyncio.run(run())

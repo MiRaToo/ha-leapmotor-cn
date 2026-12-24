@@ -186,3 +186,71 @@ def test_discovery_does_not_allow_invalid_configuration(lab, config):
     with pytest.raises(AppError):
         asyncio.run(lab.provider.prepare(lab.host, CAR, lab.key, discovery=True))
     assert lab.calls == ["config"]
+
+
+@pytest.mark.parametrize("version,minor", [
+    ("1.8", 8), ("1.8.2", 8), ("1.9", 9), ("1.9.0", 9), ("2.0.0", 9), ("2.10", 9),
+])
+def test_existing_config_supplies_optional_bluetooth_profile(lab, version, minor):
+    lab.config["data"]["config"]["4"].update(version=version, anchorPointParams="69;1.00;04;21")
+    activation = run(lab)
+    assert activation["protocolMinor"] == minor
+    assert activation["calibration"] == "69;1.00;04;21"
+    assert lab.calls == ["config", "route", "open", "post", "closed"]
+
+
+def test_certificate_metadata_without_mac_in_corebluetooth_mode(lab):
+    lab.config["data"]["config"] = {}
+    lab.response["data"].update(bluetoothInfo="non-public,2.0.0", anchorPointParams="56;2.00;08;16")
+
+    async def enroll():
+        prepared = await lab.provider.prepare(lab.host, CAR, lab.key, discovery=True)
+        return await lab.provider.enroll(lab.host, CAR, prepared)
+
+    activation = asyncio.run(enroll())
+    assert activation["protocolMinor"] == 9 and activation["calibration"] == "56;2.00;08;16"
+    assert "address" not in activation and activation["discovery"] == "corebluetooth-v1"
+    assert "non-public" not in str(activation)
+    assert lab.calls == ["config", "route", "open", "post", "closed"]
+
+
+def test_conflicting_hints_are_omitted_without_reissuing(lab):
+    lab.config["data"]["config"]["4"].update(version="1.8", anchorPointParams="69;1.00;04;21")
+    lab.response["data"]["bluetoothKey"] = dict(MOCK, protocolVersion="2.0.0", anchorPointParams="56;2.00;08;16")
+    activation = run(lab)
+    assert "protocolMinor" not in activation and "calibration" not in activation
+    assert activation["signResult"] == MOCK["signResult"]
+    assert lab.calls.count("post") == 1
+
+
+def test_missing_config_vin_keeps_legacy_address_and_valid_certificate_hints(lab):
+    lab.config["data"].pop("vin")
+    lab.response["data"]["bluetoothKey"] = dict(MOCK, protocolVersion="1.9", anchorPointParams="255;655.35;251;255")
+    activation = run(lab)
+    assert activation["address"] == "0A:01:02:AB:CD:20"
+    assert activation["protocolMinor"] == 9 and activation["calibration"] == "255;655.35;251;255"
+
+
+@pytest.mark.parametrize("version,bad", [
+    (None, False), (1.9, {}), ("", []), ("1.7", "0;2.00;08;16"), ("3.0", "256;2.00;08;16"),
+    ("1.8-dev", "56;0.00;08;16"), ("1.9.0.1", "56;655.36;08;16"), ("2", "56;2.00;0;16"),
+    ("2.x", "56;2.00;08;11"), ("1.90", "56;2.00;08;256"), ("1.9\n", "56;2.00;08;16\n"),
+    ("v2.0", "56;2.0;08;16"), ("2.1-beta", "56;2.00;08;16;extra"), ("１.９", "５６;2.00;08;16"),
+])
+def test_bad_optional_metadata_does_not_break_legacy_enrollment(lab, version, bad):
+    lab.config["data"].update(version="2.0.0")  # unrelated firmware version
+    lab.config["data"]["config"]["4"].update(version=version, anchorPointParams=bad)
+    lab.response["data"]["bluetoothKey"] = dict(MOCK, version="1.8", protocolMinor=9, calibration="56;2.00;08;16")
+    activation = run(lab)
+    assert "protocolMinor" not in activation and "calibration" not in activation
+    assert activation["keyType"] == 1 and lab.calls.count("post") == 1
+
+
+@pytest.mark.parametrize("scope", ["reply", "config", "bluetooth"])
+def test_wrong_vehicle_in_config_stops_before_request(lab, scope):
+    config = lab.config["data"]["config"]
+    row = {"reply": lab.config, "config": config, "bluetooth": config["4"]}[scope]
+    row.update(vin="TEST0000000000002", anchorPointParams="56;2.00;08;16")
+    with pytest.raises(AppError, match="^vehicle_unavailable$"):
+        run(lab)
+    assert lab.calls == ["config"]
