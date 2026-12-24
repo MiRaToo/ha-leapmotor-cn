@@ -216,7 +216,7 @@ class Runtime:
         result = self.db.resolve(token, self.vehicles)
         # An existing phone is still authorized while startup waits for the network.
         if not result and not self.vehicles and self.problem in (
-                "unavailable", "upstream_unavailable", "rate_limited", "upstream_auth", "forbidden", "vehicle_unavailable"):
+                "unavailable", "upstream_unavailable", "rate_limited", "waf_blocked", "upstream_auth", "forbidden", "vehicle_unavailable"):
             raise AppError(self.problem)
         return result
 
@@ -234,7 +234,7 @@ class Runtime:
     @property
     def can_poll(self):
         return bool(not self._maintenance and not self._stopping and self.account.client
-                    and not self.account.blocked and not self.db.read("reauth"))
+                    and not self.account.blocked and not self.account.waf_stage and not self.db.read("reauth"))
 
     def _schedule_vehicle(self, car, *, repair=False):
         """One scheduled operation per VIN. A slow sibling must not own the loop."""
@@ -294,7 +294,7 @@ class Runtime:
                             default=time.monotonic() + 60)
             if not self.vehicles and self.account.client:
                 next_poll = min(next_poll, self._next_list)
-            delay = 60 if self.account.blocked or self.db.read("reauth") else max(
+            delay = 60 if self.account.blocked or self.account.waf_stage or self.db.read("reauth") else max(
                 1, min(60, next_poll - time.monotonic()))
             if not self._stopping:
                 with suppress(TimeoutError):
@@ -382,12 +382,14 @@ class Runtime:
                              if collector.sampling.get("gap_end") else None,
                 "charges": len(collector.charges.sessions), "driving": bool(collector.trips.active),
                 "problem": ("archive_unavailable" if collector.interrupted else
+                            "waf_blocked" if self.account.waf_stage and collector.options["record"] else
                             collector.car_state_problem or collector.record_problem),
             })
         return {**self.updates.status(), "simulated": self.config.simulation, "signed_in": bool(self.account.client),
                 "scenario": self.config.scenario if self.config.simulation else None,
                 "scenario_started_at": int((self.db.read("scenario_start") or 0) * 1000) or None,
                 "problem": "upstream_auth" if self.db.read("reauth") else
+                "waf_blocked" if self.account.waf_stage == "vehicle_list" else
                 "rate_limited" if self.account.blocked else self.problem,
                 "checked_at": checked_at, "archive_ready": self.archive.ready,
                 "storage": storage_health(self.db, checked_at),

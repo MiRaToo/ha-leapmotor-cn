@@ -456,10 +456,12 @@ def recording_status(coord) -> dict:
         last = getattr(getattr(coord, "app_sample_clock", None), "last_sample_at", None)
         gaps = None
     problems = [getattr(coord, key, None) for key in ("session_problem", "car_state_problem", "record_problem")]
-    cooldown = getattr(coord, "_rate_limited_until", None)
+    cooling_down = any(type(deadline) in (int, float) and deadline > time.time()
+                       for deadline in (getattr(coord, "_rate_limited_until", None),
+                                        getattr(coord, "_waf_blocked_until", None)))
     if "upstream_auth" in problems:
         problem = "upstream_auth"
-    elif "rate_limited" in problems or (type(cooldown) in (int, float) and cooldown > time.time()):
+    elif "waf_blocked" in problems or "rate_limited" in problems or cooling_down:
         problem = "rate_limited"
     elif archive is False or "archive_unavailable" in problems:
         problem = "archive_unavailable"

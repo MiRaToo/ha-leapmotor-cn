@@ -34,7 +34,7 @@ _HEADERS = {
     "X-Frame-Options": "DENY",
 }
 _STATUS = {"unauthorized": 401, "forbidden": 403, "history_only": 403, "upstream_auth": 409, "unsupported": 404,
-           "rate_limited": 429, "delivery_unknown": 502, "unavailable": 503, "archive_unavailable": 503,
+           "rate_limited": 429, "waf_blocked": 429, "delivery_unknown": 502, "unavailable": 503, "archive_unavailable": 503,
            "upstream_unavailable": 503, "update_unavailable": 503, "update_conflict": 409,
            "busy_recording": 409, "insufficient_space": 507, "invalid_update": 422,
            "not_found": 404, "conflict": 409, "expired": 410, "vehicle_unavailable": 409}

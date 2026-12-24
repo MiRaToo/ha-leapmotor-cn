@@ -60,6 +60,7 @@ class AuthContext:
     revision: int = 0
     last_renew: float = 0.0
     rate_limited_until: float = 0.0
+    waf_blocked_until: float = 0.0
     coordinators: WeakSet[Any] = field(default_factory=WeakSet)
 
 
@@ -162,6 +163,7 @@ def attach(coordinator: Any) -> AuthContext:
     coordinator._auth_revision = context.revision
     coordinator._rate_limited_until = max(
         getattr(coordinator, "_rate_limited_until", 0.0), context.rate_limited_until)
+    coordinator._waf_blocked_until = context.waf_blocked_until
     return context
 
 

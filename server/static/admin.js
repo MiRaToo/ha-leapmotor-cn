@@ -11,6 +11,7 @@ let historyLocation = false;
 const errors = {
   unauthorized: '管理员密文无效，请核对部署设置。',
   rate_limited: '请求过于频繁，请等待一段时间再试。零跑风控期间请至少等 15 分钟。',
+  waf_blocked: '车辆服务暂时限制访问。请稍后再试，避免反复刷新或登录，无需重新配对。',
   forbidden: '此账号没有对应权限，请在官方 App 检查共享设置。',
   history_only: '这部手机仅同步记录，不能在此更改授权。',
   not_found: '这部手机已被撤销。请点「刷新车辆列表」更新列表。',
@@ -339,7 +340,7 @@ function updateGuide() {
     $(id).ariaCurrent = index === step ? 'step' : null;
   });
   const action = signingIn ? ['用收到车辆共享的手机号登录。', '去登录', '#signin'] :
-    missingCar ? ['还没找到车辆，请检查共享后刷新车辆列表。', '查看说明', '#record-panel'] :
+    missingCar ? ['请先查看「后台记录」中的车辆提示。', '查看说明', '#record-panel'] :
     !selected ? ['选好要连接的车辆，再核对手机权限。', '去选车', '#pair-panel'] :
     phone ? ['配对码已生成，请在手机上完成连接。', '查看步骤', '#ticket'] :
     $('make-code').disabled ? ['所选车辆缺少必要权限，请检查授权。', '查看原因', '#pair-panel'] :
@@ -485,7 +486,8 @@ function render(status) {
   $('phone-count').textContent = status.devices.length ? status.devices.length + ' 部已配对' : status.vehicles.length ? '配对新手机' : '暂无设备';
   showArchiveState(status);
   $('connection').textContent = !$('signin').hidden ? '登录后即可添加车辆和配对手机' :
-    status.vehicles.length ? '已连接 ' + status.vehicles.length + ' 辆车' : '尚未找到共享车辆';
+    status.vehicles.length ? '已连接 ' + status.vehicles.length + ' 辆车' :
+    status.problem === 'waf_blocked' ? '暂时无法获取车辆列表' : '尚未找到共享车辆';
   if (status.problem) report(accountHint(status.problem), true);
   const selected = new Set(Array.from($('cars').querySelectorAll('input:checked'), el => el.value));
   $('cars').replaceChildren(node('legend', status.vehicles.length === 1 ? '选择车辆' : '选择车辆（可多选）'));
@@ -509,6 +511,7 @@ function render(status) {
 
 function accountHint(problem) {
   if (!problem) return '请在零跑官方 App 把车辆共享给子账号，随后点「刷新车辆列表」。';
+  if (problem === 'waf_blocked') return '车辆服务暂时限制访问，车辆列表未能更新。请稍后再查看，无需重新登录或配对。';
   if (problem === 'unavailable') return '上次更新车辆信息未完成，请检查后台网络，稍后点「刷新车辆列表」。';
   return errors[problem] || '暂时无法核对车辆，请稍后点「刷新车辆列表」。';
 }
@@ -564,11 +567,14 @@ function recordStatus(car, status) {
     return ['核对授权', '请在零跑官方 App 确认已共享这辆车和里程权限，再点「刷新车辆列表」核对记录开关。', 'warning'];
   }
   if (!car.record) return ['未开启', '打开上方开关即可自动记录行程和充电，已有记录会保留。', 'idle'];
+  if (status.problem === 'waf_blocked' || car.problem === 'waf_blocked') {
+    return ['访问受限', '车辆服务暂时限制访问。后台会自动重试，请勿反复刷新或登录。', 'waiting'];
+  }
   if (status.problem === 'rate_limited' || car.problem === 'rate_limited') {
     return ['等待重试', '零跑暂时限制了请求。请等待后台自动重试，避免反复刷新或登录。', 'waiting'];
   }
   if (car.problem) {
-    const reason = car.problem === 'upstream_unavailable' ? '暂时无法向零跑核对车辆列表。' :
+    const reason = h.stage === 'vehicle_list' || car.problem === 'upstream_unavailable' ? '暂时无法向零跑核对车辆列表。' :
       readFailures[h.read_error] || '上次未能从零跑读取车况。';
     return ['读取失败', reason + (h.retry_at || h.reading ? '' : '后台会自动重试。'), 'warning'];
   }
@@ -592,17 +598,24 @@ function gapHistory(car) {
 
 function diagnosisLines(car, status, tone) {
   const h = car.health || {}, lines = [];
+  const blocked = status.problem === 'waf_blocked' || car.problem === 'waf_blocked';
+  const limited = status.problem === 'rate_limited' || car.problem === 'rate_limited';
   if (h.reading) lines.push('后台正在读取车况，请稍后再诊断。');
-  if (h.retry_at && car.problem !== 'rate_limited' && status.problem !== 'rate_limited') {
-    lines.push('后台会自动重试，无需重新配对。');
-  }
-  if (car.record && (car.problem === 'unavailable' || car.problem === 'upstream_unavailable' ||
-      h.delayed || h.moving_or_charging && skipped[h.sample])) {
-    lines.push('先看零跑官方 App 的车况是否更新。若只有这里停更，' +
-      (isStudio() ? '请检查魔搭空间是否休眠或重启。' : '请检查容器是否重启，以及后端网络是否正常。'));
+  if (blocked && tone === 'waiting') {
+    const step = status.problem === 'waf_blocked' || h.stage === 'vehicle_list' ? '核对车辆列表' :
+      h.stage === 'signal' ? '读取车况' : '访问车辆服务';
+    lines.push('后台' + step + '时收到了防火墙拦截页面。请保留现有配对，' +
+      (h.retry_at ? '预计重试时间过后' : '稍后') + '再点「一键诊断」。');
+  } else if (car.record && !blocked && !limited && status.problem !== 'upstream_auth' &&
+      status.archive_ready !== false && (!car.problem || ['unavailable', 'upstream_unavailable'].includes(car.problem))) {
+    if (h.retry_at) lines.push('后台会自动重试，无需重新配对。');
+    if (car.problem || h.delayed || h.moving_or_charging && skipped[h.sample]) {
+      lines.push('先看零跑官方 App 的车况是否更新。若只有这里停更，' +
+        (isStudio() ? '请检查魔搭空间是否休眠或重启，以及后端网络是否正常。' : '请检查容器是否重启，以及后端网络是否正常。'));
+    }
   }
   if (status.storage?.warnings?.includes('low_space')) lines.push('备份临时空间可能不足，请查看「档案存储」。');
-  if (car.record && status.problem && !['upstream_auth', 'rate_limited'].includes(status.problem) &&
+  if (car.record && status.problem && !blocked && !limited && status.problem !== 'upstream_auth' &&
       !car.problem) lines.push(accountHint(status.problem));
   if (tone === 'active' && !lines.length) lines.push('后台已保存车况。手机缺记录时，请核对所选车辆，在「我的 → 记录同步」点「立即同步」。');
   return lines;
@@ -625,7 +638,9 @@ function historySummary(car) {
   const skippedCount = car.unchanged ? '累计跳过 ' + car.unchanged + ' 次，含重复、过旧或缺少时间的车况，不代表连续失败。' : '';
   const gaps = car.last_gap ? '历史中断 ' + car.gap_count + ' 次，' +
     (car.last_sample >= car.last_gap[1] ? '最近一次中断后已有新数据。' : '最近一次中断后尚无新数据。') : '';
-  return skippedCount + gaps;
+  const possible = car.last_possible_gap && (!car.last_gap || car.last_possible_gap[1] > car.last_gap[1])
+    ? '后台缺少正常退出记录，可能有采集空档。' : '';
+  return skippedCount + gaps + possible;
 }
 
 function updateRecordCount() {
@@ -674,7 +689,7 @@ function recordForm(car, draft, status, diagnose = false) {
   const summary = node('summary', '采集详情与电池容量 · ' + car.capacity + ' kWh');
   details.append(summary,
     ...(!diagnose ? [samplingTimes(car, status.checked_at)] : []),
-    ...(car.record ? [node('small', '当前采集间隔 ' + car.interval + ' 秒。')] : []),
+    ...(car.record && !car.health?.retry_at ? [node('small', '当前采集间隔 ' + car.interval + ' 秒。')] : []),
     ...(car.unchanged ? [node('small', '累计跳过 ' + car.unchanged + ' 次重复、过旧或缺少有效时间的车况。停车时重复收到相同车况很常见。')] : []),
     ...(car.last_gap ? [node('small', gapHistory(car))] : []),
     ...(car.last_possible_gap ? [node('small', '历史上有 ' + car.possible_gap_count + ' 次可能中断。最近一次从 ' +

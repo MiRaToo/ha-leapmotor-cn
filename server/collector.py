@@ -73,6 +73,7 @@ class Collector:
         self.app_frame_in_flight = False
         self._last_failure_at = 0.0
         self._read_error = ""
+        self._read_stage = ""
         self._failed_at = None
         self._sample_result = ""
         self._energy_lock = asyncio.Lock()
@@ -142,12 +143,13 @@ class Collector:
         """Read-only admin snapshot. Never refresh credentials or request a car frame."""
         enabled = self.options["record"]
         retry = None
-        blocked = self.runtime.account.blocked
+        account = self.runtime.account
+        blocked = account.blocked or bool(account.waf_stage)
         if enabled and not self.app_frame_in_flight and (blocked or self.car_state_problem and self.runtime.can_poll):
             # Both the account cooldown and the per-car backoff must expire.
             due = now + int((self._next - time.monotonic()) * 1000)
             if blocked:
-                due = max(due, int(self._rate_limited_until * 1000))
+                due = max(due, int(max(self._rate_limited_until, account.signal_waf_until) * 1000))
             if due > now:
                 retry = due
         # A newly enabled recorder may still have an old frame from an earlier manual read.
@@ -156,6 +158,7 @@ class Collector:
             receipt = max(receipt, self.sampling.get("watermark") or 0)
         delayed = bool(enabled and receipt and now - receipt > self._gap_limit_ms(self.interval()))
         return {
+            "stage": account.waf_stage or self._read_stage,
             "read_error": self._read_error, "failed_at": self._failed_at,
             "retry_at": retry, "reading": self.app_frame_in_flight,
             "delayed": delayed, "sample": self._sample_result,
@@ -215,6 +218,10 @@ class Collector:
     @property
     def _rate_limited_until(self):
         return self.runtime.account._blocked_until
+
+    @property
+    def _waf_blocked_until(self):
+        return self.runtime.account.signal_waf_until
 
     def _enter_rate_limit(self, _reason):
         self.runtime.account.rate_limited()
@@ -583,13 +590,26 @@ class Collector:
                 and (not self.vehicle.car_id or self.vehicle.car_id == match.car_id), "vehicle_unavailable")
         return project_vehicle(Binding(self.ref, "recorder", SCOPES, self), match)
 
-    async def _fetch(self):
-        items = await self.async_app_vehicles()
+    async def _fetch(self, verified=None):
+        self._read_stage = "vehicle_list"
+        # Reuse only the list obtained in this very phone request. Never
+        # transfer it across a poll queue, cooldown or a new grant lookup.
+        task = self.runtime._grants_task
+        if (verified is not None and verified is self.runtime._latest and task and task.done()
+                and not task.cancelled() and task.exception() is None and not self.runtime.account.blocked
+                and not self.runtime.db.read("reauth")):
+            items = verified
+        else:
+            items = await self.async_app_vehicles()
         vehicle = self._current(items)
         for attempt in range(2):
             revision = self._grant_revision
             client = self.client
+            self._read_stage = "signal"
+            require(not self.runtime.account.waf_stage, "waf_blocked")
             st = await asyncio.to_thread(client.get_car_state, self.vin)
+            if getattr(st, "waf_blocked", False):
+                self.runtime.account.block_waf()
             response = {"code": st.resp_code}
             if api.is_rate_limited(response):
                 self.runtime.account.rate_limited()
@@ -598,11 +618,14 @@ class Collector:
                     self.runtime.account.problem = "upstream_auth"
                     self.runtime.db.write({"reauth": True})
                     raise AppError("upstream_auth")
+                self._read_stage = "vehicle_list"
                 items = await self.runtime.current_grants(rejected=client.session.car_token)
                 vehicle = self._current(items)
                 continue
             if not st.raw and self.vehicle.car_type == "T03":
                 st = await asyncio.to_thread(client.try_t03_car_state, self.vin, st.resp_code) or st
+                if getattr(st, "waf_blocked", False):
+                    self.runtime.account.block_waf()
             response = {"code": st.resp_code}
             if api.is_rate_limited(response):
                 self.runtime.account.rate_limited()
@@ -622,8 +645,16 @@ class Collector:
             return st, {k: v and latest["grants"][k] for k, v in vehicle["grants"].items()}
         raise AppError("upstream_auth")
 
-    async def async_refresh(self, *, scheduled=False):
+    async def refresh_with_grants(self, items):
+        if self._poll.locked():
+            await self.async_refresh()
+        else:
+            await self.async_refresh(verified=items)
+
+    async def async_refresh(self, *, scheduled=False, verified=None):
         requested = time.monotonic()
+        if self._poll.locked() or self._pending_pause:
+            verified = None
         async with self._poll:
             await self.finish_pending_pause()
             # A view may have ended, access may have changed, or a manual read
@@ -635,9 +666,10 @@ class Collector:
                 return
             if self._last_failure_at > requested and self.car_state_problem:
                 raise AppError(self.car_state_problem)
+            require(not self.runtime.account.waf_stage, "waf_blocked")
             self.app_frame_in_flight = True
             try:
-                state, grants = await self._fetch()
+                state, grants = await self._fetch(verified)
             except Exception as exc:
                 await self.finish_pending_pause()
                 self.last_update_success = False
@@ -647,7 +679,8 @@ class Collector:
                                     "timeout" if isinstance(exc, TimeoutError) else
                                     "network" if isinstance(exc, ConnectionError) else "")
                 self._failures = min(self._failures + 1, 6)
-                self._next = time.monotonic() + max(self.interval(), 15 * 2**self._failures)
+                delay = 15 * 60 if self.car_state_problem == "waf_blocked" else max(self.interval(), 15 * 2**self._failures)
+                self._next = time.monotonic() + delay
                 if self.options["record"]:
                     if self.car_state_problem in ("forbidden", "vehicle_unavailable", "upstream_auth"):
                         await self.pause(self.car_state_problem)
@@ -669,7 +702,7 @@ class Collector:
             self._completed = time.monotonic()
             self.car_state_problem = ""
             self._failed_at = None
-            self._read_error = self._sample_result = ""
+            self._read_stage = self._read_error = self._sample_result = ""
             self._failures = 0
             # Freshness starts at publication, not after archive and ledger I/O.
             self._next = self._completed + self.interval()

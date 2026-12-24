@@ -30,6 +30,8 @@ from .api import (
     resolve_reev,
     is_auth_error,
     is_rate_limited,
+    is_waf_blocked,
+    WAFBlockedError,
     is_signature_error,
     LeapmotorClient,
     parse_lastweek_ec,
@@ -89,6 +91,7 @@ from .energy_daily import (
 ACCOUNT_RENEW_SKEW_SECONDS = 1800
 
 log = logging.getLogger(__name__)
+WAF_NOTICE = "车辆服务暂时限制访问，冷却后会自动重试，无需重新登录"
 
 
 def token_expiry(token: str) -> int:
@@ -194,6 +197,7 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._lastweek_ec_fetching = False
         # ── 轮询档位 ──
         self._rate_limited_until = 0.0          # 限流/风控冷却截止时刻
+        self._waf_blocked_until = 0.0           # 明确的拦截页要求暂停读取，普通限流仍用慢档
         self._launch_boost_until = 0.0          # 出发提速(解锁/上电/非P)的截止时刻
         self._short_stop_until = 0.0            # 短停快档的截止时刻(行程刚结束后的一段时间)
         self._launch_hint_prev = False
@@ -388,6 +392,17 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """
         self._apply_options()
         t0 = time.monotonic()
+        if time.time() < self._waf_blocked_until:
+            # Manual refresh and newly attached vehicles must respect the same
+            # deadline without extending it or registering a phantom sample.
+            self.car_state_problem = WAF_NOTICE
+            self._adapt_poll_interval()
+            return self._build_result()
+        if self._waf_blocked_until:
+            # Restore the regular cadence even if the first renewal after the
+            # cooldown fails before reaching the frame reader.
+            self._waf_blocked_until = 0.0
+            self._adapt_poll_interval()
         archive = getattr(self, "sync_archive", None)
         # Another car can recover the shared archive before this entry has
         # registered its VIN. This entry still needs its own scoped identifier.
@@ -406,6 +421,9 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         try:
             try:
                 result = await self._collect()
+            except WAFBlockedError:
+                self._pause_for_waf(vehicle_list=True)
+                result = self._build_result()
             except ConfigEntryAuthFailed:
                 raise
             except Exception as err:  # noqa: BLE001
@@ -429,7 +447,7 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         finally:
             # 官方充电记录(App 1.23.05): 低频只读同步, 失败不影响本轮轮询。
             official = getattr(self, "official_charges", None)
-            if official is not None and self.charges is not None:
+            if official is not None and self.charges is not None and time.time() >= self._waf_blocked_until:
                 try:
                     if official.due():
                         self.hass.async_create_task(self.async_sync_official_charges())
@@ -533,6 +551,8 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         list_revision = self._auth_revision
         try:
             vehicles = await self.hass.async_add_executor_job(self.client.get_vehicle_list)
+        except WAFBlockedError:
+            raise
         except Exception as err:  # noqa: BLE001
             # 车端 token 赶在续期节流窗口里过期 → 立刻强制续期一次再重试, 避免"失明"十几分钟
             expired = token_expiry(self.session.car_token) < time.time() + 60
@@ -556,6 +576,8 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # (get_vehicle_list 只返回列表, 把错误码吞掉了)
             raw = await self.hass.async_add_executor_job(
                 self.client.global_call, EP_VEHICLE_LIST)
+            if is_waf_blocked(raw):
+                raise WAFBlockedError()
             self._last_resp = raw
             if is_auth_error(raw):
                 # ★ 账号 token 过期**不再等于必须短信重登**: 先用 refreshToken 免短信续期
@@ -616,7 +638,12 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # `car_state_problem`(会出现在「会话状态」传感器上, 不再静默)。
         state = None
         why = "未知原因"
+        waf_blocked = False
         for attempt in (1, 2):
+            if time.time() < getattr(self, "_waf_blocked_until", 0):
+                # Another vehicle on this account has already received a block page.
+                self._adapt_poll_interval()
+                return
             request_revision = self._auth_revision
             code = None
             try:
@@ -625,6 +652,9 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             except Exception as err:  # noqa: BLE001
                 state, why = None, f"{type(err).__name__}: {err}"
             else:
+                if getattr(state, "waf_blocked", False):
+                    waf_blocked = True
+                    break
                 if state is not None and state.raw:
                     break
                 code = getattr(state, "resp_code", None)
@@ -647,7 +677,7 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     log.warning("车况拉取为空(%s), 原样重试一次(不换 token)", why)
         # 保留原来的两次读取和签名续期；只有从未正常读过的 T03 才尝试国内区域路由。
         compatibility_limited = False
-        if (not (state is not None and state.raw)
+        if (not waf_blocked and not (state is not None and state.raw)
                 and str(self.session.car_type or "").strip().upper() == "T03"):
             try:
                 compatibility = await self.hass.async_add_executor_job(
@@ -656,13 +686,18 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 log.warning("T03 车况兼容读取未完成: %s", type(err).__name__)
             else:
                 if compatibility is not None:
-                    if compatibility.raw:
+                    if getattr(compatibility, "waf_blocked", False):
+                        waf_blocked = True
+                    elif compatibility.raw:
                         state = compatibility
                     else:
                         why += f"; T03 兼容读取未取得有效车况(code={compatibility.resp_code})"
                         if is_rate_limited({"code": compatibility.resp_code}):
                             self._enter_rate_limit("T03 车况兼容接口返回风控/限流提示")
                             compatibility_limited = True
+        if waf_blocked:
+            self._pause_for_waf(vehicle_list=False)
+            state = None
         sync_archive = getattr(self, "sync_archive", None)
         # A failed poll must never associate an earlier observation with a new frame.
         self._sync_last_observation_id = ""
@@ -738,15 +773,16 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # 或已恢复后残留的"已过期"通知), 并把提醒标记复位。
             await self._clear_stale_session_notices()
         else:
-            self.car_state_problem = f"车况未取到({why})"
-            log.warning("本轮没取到车况, 沿用上一份数据: %s", why)
+            if not waf_blocked:
+                self.car_state_problem = f"车况未取到({why})"
+                log.warning("本轮没取到车况, 沿用上一份数据: %s", why)
             if sync_archive is not None and sync_archive.ready:
                 try:
                     await self.hass.async_add_executor_job(
                         sync_archive.run, "add_capture_event", getattr(self, "sync_vehicle_id", ""),
                         {"event":"poll_failed", "occurred_at_ms":int(time.time()*1000),
                          "origin":"leapmotor_cloud", "request_result":"no_valid_frame",
-                         "business_code":getattr(state, "resp_code", None),
+                         "business_code":"waf_blocked" if waf_blocked else getattr(state, "resp_code", None),
                          "sampling_interval_seconds":int(self.update_interval.total_seconds()) if self.update_interval else None},
                         self.vin or "")
                 except Exception as err:
@@ -776,7 +812,8 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # Leave photos/energy/config due for HA's next periodic update.
         quick_task = getattr(self, "_app_quick_task", None)
         quick = quick_task is not None and quick_task is asyncio.current_task()
-        if not quick and not self.light_first_refresh and not compatibility_limited:
+        if (not quick and not self.light_first_refresh and not compatibility_limited
+                and time.time() >= getattr(self, "_waf_blocked_until", 0)):
             # 重数据(里程/能耗/配置)有**自己的节奏**(`HEAVY_REFRESH_SECONDS`), 与轮询档位无关:
             # 短停快档/出发提速时轮询会到 6 秒, 但这些数据在 10 分钟内几乎不变 ——
             # 跟着高频拉纯属浪费(它们还会顺带触发 HA 的写库与前端刷新)。
@@ -1059,6 +1096,23 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._photo_force = True
         self._last_heavy = 0.0
 
+    def _pause_for_waf(self, *, vehicle_list: bool) -> None:
+        """Block collection across this login. Only a list block prevents verifying history grants."""
+        until = time.time() + RATE_LIMIT_COOLDOWN_SECONDS
+        context = getattr(self, "_auth_context", None)
+        if context is not None:
+            context.waf_blocked_until = max(context.waf_blocked_until, until)
+            if vehicle_list:
+                context.rate_limited_until = max(context.rate_limited_until, until)
+        for peer in tuple(context.coordinators) if context is not None else (self,):
+            peer._waf_blocked_until = max(peer._waf_blocked_until, until)
+            if vehicle_list:
+                peer._rate_limited_until = max(peer._rate_limited_until, until)
+            peer.car_state_problem = WAF_NOTICE
+            peer._adapt_poll_interval()
+        log.warning("%s请求被拦截，暂停采集 %d 秒", "车辆列表" if vehicle_list else "车况",
+                    RATE_LIMIT_COOLDOWN_SECONDS)
+
     def _enter_rate_limit(self, why: str) -> None:
         """命中限流/风控 -> 退避一段时间(期间用慢档), 并写在诊断属性里。"""
         now = time.time()
@@ -1130,6 +1184,9 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         实际从未生效 —— 现在它在每轮 `_refresh_car_data()` 末尾都会跑。
         """
         now = time.time()
+        if now < self._waf_blocked_until:
+            self.update_interval = timedelta_seconds(math.ceil(self._waf_blocked_until - now))
+            return
         opts = self.entry.options
         parked = int(opts.get(CONF_POLL_SECONDS) or DEFAULT_POLL_SECONDS)
         trip = int(opts.get(CONF_DRIVING_POLL_SECONDS) or DEFAULT_DRIVING_POLL_SECONDS)
@@ -1812,8 +1869,10 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """Read fresh grants without changing the HA entity capability cache."""
         from .account_runtime import async_refresh_account, async_renew
         from .api import _extract_vehicles
-        from .app_models import check_vehicle_list_transport, cloud_data
+        from .app_models import AppError, check_vehicle_list_transport, cloud_data
 
+        if time.time() < self._rate_limited_until:
+            raise AppError("rate_limited")
         await async_renew(self)
         revision = self._auth_revision
         response = await self.hass.async_add_executor_job(self.client.global_call, EP_VEHICLE_LIST)
@@ -1823,6 +1882,9 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         elif is_signature_error(response):
             if await async_renew(self, force=True, observed_revision=revision):
                 response = await self.hass.async_add_executor_job(self.client.global_call, EP_VEHICLE_LIST)
+        if is_waf_blocked(response):
+            self._pause_for_waf(vehicle_list=True)
+            raise AppError("rate_limited")
         if is_rate_limited(response):
             self._enter_rate_limit("LeapMore 车辆权限读取限流")
         check_vehicle_list_transport(response)

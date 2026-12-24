@@ -340,7 +340,13 @@ class AppService:
 
             async def refresh():
                 await check()
-                read = getattr(active, "async_app_refresh", active.async_refresh)
+                if getattr(active, "_waf_blocked_until", 0) > time.time():
+                    raise AppError("waf_blocked")
+                if hasattr(active, "refresh_with_grants"):
+                    async def read():
+                        await active.refresh_with_grants(items)
+                else:
+                    read = getattr(active, "async_app_refresh", active.async_refresh)
                 await coalesce(self._inflight, (id(active), "state"), read)
                 await check()
 
@@ -429,6 +435,10 @@ class AppService:
             raise
         except AppError as error:
             outcome = error.code
+            if error.code == "waf_blocked":
+                # v1 clients already understand rate_limited. Do not feed a
+                # signal-only cooldown back into account-wide rate limiting.
+                raise AppError("rate_limited") from None
             if (error.code == "rate_limited" and active is not None
                     and getattr(active, "_rate_limited_until", 0) <= time.time()
                     and hasattr(active, "_enter_rate_limit")):

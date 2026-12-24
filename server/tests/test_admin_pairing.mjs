@@ -58,6 +58,47 @@ test('diagnosis offers distinct actions for login, grants, rate limit, write and
   assert.match(recordStatus(car, {})[1], /刷新车辆列表/);
 });
 
+test('a blocked read explains the affected step and retry without blaming the host or login', () => {
+  const { accountHint, recordStatus, diagnosisLines, samplingTimes } = diagnostics(true);
+  const now = Date.parse('2026-12-24T18:24:38');
+  const car = { record: true, grants: { mileage: true }, problem: 'waf_blocked',
+    health: { stage: 'signal', retry_at: now + 900000, delayed: true, moving_or_charging: true, sample: 'repeated' } };
+  const [label, hint, tone] = recordStatus(car, {});
+  assert.equal(label, '访问受限');
+  assert.match(hint, /自动重试.*请勿反复刷新/);
+  const advice = diagnosisLines(car, {}, tone).join('');
+  assert.match(advice, /读取车况.*防火墙.*保留现有配对.*预计重试/);
+  assert.doesNotMatch(advice, /休眠|重启|账号|登录|共享|IP|封禁|容器/);
+  assert.deepEqual(Array.from(samplingTimes(car, now).children.slice(-2), e => e.textContent),
+    ['预计重试', '18:39:38']);
+  car.health = { stage: 'vehicle_list' };
+  const listAdvice = diagnosisLines(car, {}, tone).join('');
+  assert.match(listAdvice, /核对车辆列表.*防火墙/);
+  assert.doesNotMatch(listAdvice, /预计重试/);
+  car.problem = '';
+  const status = { problem: 'waf_blocked' };
+  assert.equal(recordStatus(car, status)[0], label);
+  assert.match(accountHint(status.problem), /限制访问.*车辆列表/);
+  assert.doesNotMatch(accountHint(status.problem), /刷新车辆列表|确认共享/);
+  car.record = false;
+  assert.equal(recordStatus(car, status)[0], '未开启');
+  assert.equal(diagnosisLines(car, status, 'idle').length, 0);
+});
+
+test('only suspected outages prompt a host check, even when old samples are delayed', () => {
+  const { recordStatus, diagnosisLines, historySummary } = diagnostics(true);
+  const car = { record: true, grants: { mileage: true }, health: { delayed: true, stage: 'vehicle_list' } };
+  assert.match(diagnosisLines(car, {}, 'warning').join(''), /是否休眠或重启/);
+  for (const problem of ['rate_limited', 'upstream_auth', 'forbidden', 'archive_unavailable']) {
+    car.problem = problem;
+    assert.doesNotMatch(diagnosisLines(car, {}, recordStatus(car, {})[2]).join(''), /休眠|重启|防火墙/);
+  }
+  car.problem = 'unavailable';
+  assert.match(recordStatus(car, {})[1], /核对车辆列表/);
+  assert.equal(recordStatus(car, { problem: 'upstream_auth' })[0], '登录失效');
+  assert.match(historySummary({ last_possible_gap: [1, 2] }), /可能有采集空档/);
+});
+
 test('storage estimates use real backup sizes and handle missing, declining and over-limit data', () => {
   let values, warnings;
   const context = {
