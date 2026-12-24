@@ -103,53 +103,70 @@ class Subject:
 
 
 @dataclass(frozen=True, repr=False)
+class Registration:
+    target: str
+    stage: str
+    updated: int
+
+    def revision(self, subject):
+        return fingerprint([subject.slot, subject.grant_id, self.target, self.stage, self.updated])
+
+
+@dataclass(frozen=True, repr=False)
 class Reservation:
     subject: Subject
     request: str
     purpose: str
     expires: int
     deadline: int
+    prior: Registration | None
     discovery: bool = False
 
 
 class PhoneApprovals:
     """One enrolled phone per account and vehicle. Never copy an existing key."""
 
-    def __init__(self, journal, provider):
+    def __init__(self, journal, provider, phone_registered=None):
+        self.phone_registered = phone_registered
         self.journal, self.provider = journal, provider
         self.receipts: dict[str, Reservation] = {}
         self.inflight = set()
         self.used = {}
 
-    def _slot(self, subject, action="read"):
-        # Same DB/key/lifetime as the existing command journal, separate table.
-        # Persist a marker before the only call with potentially irreversible effects.
+    def _slot(self, subject, action="read", expected=None, prior=None):
+        # The registration is a concurrency guard, not proof of local storage or BLE authentication.
+        # Keep 0.4.x rows readable. Compare the exact generation approved by the user.
         with closing(self.journal._connect()) as db, db:
             db.execute("""CREATE TABLE IF NOT EXISTS phone_enrollments (
                        slot TEXT PRIMARY KEY, target TEXT NOT NULL, stage TEXT NOT NULL, updated_ms INTEGER NOT NULL)""")
             if action != "read":
                 db.execute("BEGIN IMMEDIATE")
-            row = db.execute("SELECT target,stage FROM phone_enrollments WHERE slot=?", (subject.slot,)).fetchone()
-            if row and row[0] != subject.target:
-                return "other"
+            row = db.execute("SELECT target,stage,updated_ms FROM phone_enrollments WHERE slot=?",
+                             (subject.slot,)).fetchone()
+            current = Registration(*row) if row else None
             if action == "read":
-                return row[1] if row else "none"
-            if action == "start":
-                require(row is None, "conflict")
-                db.execute("INSERT INTO phone_enrollments VALUES(?,?,?,?)",
-                           (subject.slot, subject.target, "submitted", now_ms()))
-            elif action == "accepted":
-                db.execute("INSERT OR REPLACE INTO phone_enrollments VALUES(?,?,?,?)",
-                           (subject.slot, subject.target, "active", now_ms()))
-            elif action == "denied":
-                db.execute("DELETE FROM phone_enrollments WHERE slot=? AND target=? AND stage='submitted'",
-                           (subject.slot, subject.target))
-            return action
+                return current
+            require(current == expected, "conflict")
+            if action == "denied":
+                if prior is None:
+                    db.execute("DELETE FROM phone_enrollments WHERE slot=?", (subject.slot,))
+                    return None
+                target, stage = prior.target, prior.stage
+            else:
+                require(action in ("submitted", "sealed", "continued"))
+                target, stage = subject.target, action
+            updated = max(now_ms(), current.updated + 1 if current else 0)
+            db.execute("INSERT OR REPLACE INTO phone_enrollments VALUES(?,?,?,?)",
+                       (subject.slot, target, stage, updated))
+            return Registration(target, stage, updated)
 
-    async def _record(self, subject, action="read"):
-        result = await asyncio.to_thread(self._slot, subject, action)
-        require(action == "read" or result == action, "conflict")
-        return result
+    async def _record(self, subject, *args):
+        return await asyncio.to_thread(self._slot, subject, *args)
+
+    async def _can_transfer(self, prior):
+        # Revocation of the previous installation is mandatory. Missing/failed
+        # lookups must never authorize a move.
+        return self.phone_registered is not None and await self.phone_registered(prior.target) is False
 
     @property
     def supports_discovery(self):
@@ -158,11 +175,13 @@ class PhoneApprovals:
     async def request(self, operation, body, instance, b, token, vehicle, check, *, trace=None):
         status = operation == "bluetooth/status"
         if status:
-            fields(body)
+            fields(body, optional=("recovery",))
+            if "recovery" in body:
+                require(body["recovery"] == "manual-v1", "unsupported")
         else:
             require(operation in ("bluetooth/authorize", "bluetooth/complete"), "unsupported")
             fields(body, ("request_id", "grant_id", "purpose") + (("receipt_id", "previous", "recipient", "signature")
-                   if operation == "bluetooth/complete" else ()), optional=("discovery",) if operation == "bluetooth/authorize" else ())
+                   if operation == "bluetooth/complete" else ()), optional=("discovery", "recovery_id") if operation == "bluetooth/authorize" else ())
             if "discovery" in body:
                 require(body["purpose"] == "enroll" and self.supports_discovery
                         and body["discovery"] == "corebluetooth-v1", "unsupported")
@@ -185,8 +204,11 @@ class PhoneApprovals:
             return unavailable("account_unavailable")
         subject = Subject.current(instance, b, token, vehicle)
         current = await self._record(subject)
-        if current == "other":
+        transfer = current is not None and current.target != subject.target
+        if transfer and ((status and "recovery" not in body) or not await self._can_transfer(current)):
             return unavailable("phone_already_bound")
+        if current:
+            require(current.stage in ("submitted", "active", "sealed", "continued"), "conflict")
 
         async def verify(*, upstream=False):
             await check(upstream=upstream)
@@ -201,21 +223,30 @@ class PhoneApprovals:
         until = min(limit, subject.share_until or limit)
         require(now < until, "forbidden")
         if status:
-            return {"door_access": door, "delegation": PROTOCOL, "grant_id": subject.grant_id, "valid_until": until,
-                    "enrollment": "available" if current == "none" else "unsupported", "continuation": "available"}
+            result = {"door_access": door, "delegation": PROTOCOL, "grant_id": subject.grant_id,
+                      "valid_until": until, "enrollment": "available" if current is None else "unsupported",
+                      "continuation": "unsupported" if transfer else "available"}
+            if current and "recovery" in body:
+                result["recovery"] = "transfer" if transfer else current.stage
+                result["recovery_id"] = current.revision(subject)
+            return result
 
         purpose, rid = body["purpose"], body["request_id"]
         require(subject.grant_id == body["grant_id"], "forbidden")
-        require(purpose == "continue" or current == "none", "conflict")
+        require(not transfer or purpose == "enroll", "forbidden")
         self.receipts = {k: v for k, v in self.receipts.items() if v.expires > now}
         self.used = {k: expiry for k, expiry in self.used.items() if expiry > now}
         require(subject.slot not in self.inflight, "conflict")
         if operation == "bluetooth/authorize":
-            require(rid not in self.used and not any(r.subject == subject for r in self.receipts.values()), "conflict")
+            if current and purpose == "enroll":
+                require(body.get("recovery_id") == current.revision(subject), "conflict")
+            else:
+                require("recovery_id" not in body, "conflict")
+            require(rid not in self.used and not any(r.subject.slot == subject.slot for r in self.receipts.values()), "conflict")
             require(len(self.used) < 1024 and len(self.receipts) < 64, "rate_limited")
             receipt = str(uuid4())
             expiry = min(until, now + RECEIPT_TTL)
-            self.receipts[receipt] = Reservation(subject, rid, purpose, expiry, until, "discovery" in body)
+            self.receipts[receipt] = Reservation(subject, rid, purpose, expiry, until, current, "discovery" in body)
             self.used[rid] = now + 300_000
             return {"purpose": purpose, "grant_id": subject.grant_id, "request_id": rid, "receipt_id": receipt,
                     "expires_at": expiry, "valid_until": until}
@@ -226,6 +257,7 @@ class PhoneApprovals:
         reservation = self.receipts.get(receipt)
         require(reservation and reservation.subject == subject and reservation.request == rid
                 and reservation.purpose == purpose and reservation.expires > now, "forbidden")
+        require(reservation.prior == current, "conflict")
         previous = subject.previous(receipt, vehicle) if purpose == "continue" else "-"
         require(hmac.compare_digest(previous.encode(), body["previous"].encode()), "binding_mismatch")
         recipient = await asyncio.to_thread(_verify, b.phone_key, body)
@@ -251,11 +283,13 @@ class PhoneApprovals:
                 if trace:
                     trace.enter("service")
                 await confirm(upstream=True)
-                await self._record(subject, "start")
+                if transfer:
+                    require(await self._can_transfer(current), "forbidden")
+                submitted = await self._record(subject, "submitted", current)
                 try:
                     await confirm()
                 except BaseException:
-                    await self._record(subject, "denied")
+                    await self._record(subject, "denied", submitted, current)
                     raise
                 try:
                     if trace:
@@ -263,7 +297,7 @@ class PhoneApprovals:
                     payload["activation"] = await self.provider.enroll(b.coordinator, vehicle, prepared)
                 except AppError as exc:
                     if exc.code in ("forbidden", "upstream_auth", "rate_limited"):
-                        await self._record(subject, "denied")
+                        await self._record(subject, "denied", submitted, current)
                     raise
             if trace:
                 trace.enter("service")
@@ -271,7 +305,13 @@ class PhoneApprovals:
             if trace:
                 trace.enter("envelope")
             sealed = await asyncio.to_thread(_seal, recipient, payload)
-            await self._record(subject, "accepted")
+            # Sealing a response does not prove the handset received it. An
+            # interrupted delivery stays recoverable, including after restart.
+            if purpose == "enroll":
+                await self._record(subject, "sealed", submitted)
+            else:
+                # A successful continuation invalidates earlier manual recovery offers.
+                await self._record(subject, "continued", current)
             await verify()
             require(now_ms() < reservation.expires, "expired")
             return {"sealed": sealed}

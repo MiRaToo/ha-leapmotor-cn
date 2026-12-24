@@ -38,7 +38,7 @@ class AppService:
     def __init__(self, instance_id: str, journal_path: str | Path,
                  resolve: Callable[[str], Awaitable[list[Binding]]], *, journal=None,
                  deployment: str = "ha", managed_updates: bool = False,
-                 key_issuer: KeyIssuer | None = None, phone_provider=None,
+                 key_issuer: KeyIssuer | None = None, phone_provider=None, phone_registered=None,
                  resolve_access: Callable[[str], Awaitable[list[Binding]]] | None = None):
         self.instance_id = instance_id
         self.deployment = deployment
@@ -49,7 +49,7 @@ class AppService:
         self.journal = journal
         self._bluetooth = BluetoothApprovals(key_issuer)
         self._recent = RecentRequests()
-        self._phones = PhoneApprovals(journal or Journal(self.journal_path), phone_provider) if phone_provider else None
+        self._phones = PhoneApprovals(journal or Journal(self.journal_path), phone_provider, phone_registered) if phone_provider else None
         self._controls = None
         self._queries = None
         self._packages = None
@@ -235,10 +235,12 @@ class AppService:
                 for vehicle in results:
                     binding = next(b for b in bindings if b.vehicle_ref == vehicle["id"])
                     await self._check(token, binding, vehicle["vin"])
-                    if (self._phones and self._bluetooth.issuer is None and self._phones.supports_discovery
+                    if (self._phones and self._bluetooth.issuer is None
                             and binding.phone_key and not binding.history_only
                             and {"control", "bluetooth", "bluetooth_key"} <= binding.scopes):
-                        vehicle["backendAccess"]["keyDiscovery"] = "corebluetooth-v1"
+                        vehicle["backendAccess"]["keyRecovery"] = "manual-v1"
+                        if self._phones.supports_discovery:
+                            vehicle["backendAccess"]["keyDiscovery"] = "corebluetooth-v1"
                     if vehicle["grants"]["mileage"]:
                         vehicle["recording"] = recording_status(binding.coordinator)
                 return results

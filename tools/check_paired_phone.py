@@ -31,7 +31,9 @@ class TestApproval:
     async def enroll(self, coordinator, vehicle, prepared):
         assert self.ready(coordinator) and prepared == "local-fixture"
         self.count += 1
-        assert self.count == 1
+        import os
+        # Only the lost-record scenario exercises a second, explicitly approved sync.
+        assert self.count <= (2 if os.environ.get("LEAPMORE_TEST_RECOVERY") == "1" else 1)
         print("SIMULATED_APPROVAL", flush=True)
         return {"fixture": "not-a-vehicle-key"}
 

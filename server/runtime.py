@@ -42,7 +42,8 @@ class Runtime:
             self.updates = Updates(config)
             self.service = AppService(self.db.instance, path, self.resolve, journal=journal,
                                       deployment=self.updates.deployment, managed_updates=self.updates.managed,
-                                      phone_provider=CloudPhoneProvider(), resolve_access=self.resolve_access)
+                                      phone_provider=CloudPhoneProvider(), resolve_access=self.resolve_access,
+                                      phone_registered=self._phone_registered)
         except BaseException:
             self.lock.close()
             raise
@@ -205,6 +206,11 @@ class Runtime:
         self.vehicles = available
         self.problem = "" if available else "vehicle_unavailable"
         self._wake.set()
+
+    async def _phone_registered(self, target):
+        from .leap.app_journal import fingerprint
+        rows = self.db.connection.execute("SELECT phone_key FROM device_phone_keys")
+        return any(fingerprint([row[0]]) == target for row in rows)
 
     async def resolve(self, token):
         result = self.db.resolve(token, self.vehicles)
