@@ -21,7 +21,7 @@ from .app_models import (AppError, Binding, HISTORY_SCOPES, SCOPES, VIEW_SECONDS
                          project_state, project_vehicle, recording_status, require, uuid)
 
 OPERATIONS = frozenset({
-    "info", "vehicles", "state", "capabilities", "devices/access", "diagnostics/read_identity", "diagnostics/summary",
+    "info", "vehicles", "state", "capabilities", "settings/powertrain", "devices/access", "diagnostics/read_identity", "diagnostics/summary",
     "bluetooth/status", "bluetooth/authorize", "bluetooth/complete", "plans/charge", "plans/preheat", "plans/preparation",
     "control/verify", "control/submit", "control/status", "control/charge-plan",
     "statistics/energy", "statistics/mileage-days", "statistics/mileage-summary",
@@ -250,7 +250,7 @@ class AppService:
             active = b.coordinator
             group = operation.split("/")[0]
             scope = {"control": "control", "statistics": "mileage", "media": "media",
-                     "bluetooth": "bluetooth", "history": "mileage"}.get(group, "state")
+                     "bluetooth": "bluetooth", "history": "mileage", "settings": "mileage"}.get(group, "state")
             require({"state", scope} <= b.scopes, "forbidden")
             if operation == "diagnostics/summary":
                 fields(params, ("vehicle_ref",))
@@ -347,7 +347,16 @@ class AppService:
             if scope in ("control", "mileage"):
                 require(vehicle["grants"][scope], "forbidden")
             body = {k: v for k, v in params.items() if k != "vehicle_ref"}
-            if operation == "state":
+            if operation == "settings/powertrain":
+                # Only complete control + mileage pairings may edit this VIN's recorder.
+                fields(body, ("preference", "expected"))
+                require(vehicle.get("powertrainWritable") is True and not b.history_only, "forbidden")
+                require(all(body[k] in ("auto", "bev", "reev") for k in ("preference", "expected")))
+                require(active.energy_pref() == body["expected"], "conflict")
+                if body["preference"] != body["expected"]:
+                    active.set_powertrain(body["preference"])
+                result = {"preference": active.energy_pref()}
+            elif operation == "state":
                 fields(body, optional=("refresh", "view_id"))
                 require(type(body.get("refresh", False)) is bool)
                 due = getattr(active, "app_refresh_due", active.state is None)

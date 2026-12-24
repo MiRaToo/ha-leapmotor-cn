@@ -533,3 +533,34 @@ async def test_standalone_bluetooth_query_is_not_phone_enrollment(client, rt, co
                               {**args, "purpose": purpose, "request_id": str(uuid4()), "grant_id": str(uuid4())},
                               token, status=404)
         assert error == {"code": "unsupported"}
+
+
+def test_powertrain_changes_only_paired_vehicle_and_survives_restart(tmp_path):
+    async def run():
+        cfg = settings(tmp_path)
+        async with TestClient(TestServer(create_app(cfg, polling=False))) as client:
+            rt = client.app[_RUNTIME]
+            ref = next(iter(rt.vehicles))
+            car = rt.vehicles[ref]
+            before = rt.db.read("vehicles", {})
+            token = (await pair(client, rt, ["state", "control", "mileage"], ref=ref))["token"]
+            args = {"vehicle_ref": ref, "expected": "auto", "preference": "bev"}
+            vehicle, = await perform(client, "vehicles", token=token)
+            assert vehicle["powertrainWritable"] and vehicle["powertrainPreference"] == "auto"
+            history = {"vehicle_ref": ref, "vin": car.vin}
+            original = (await perform(client, "history/trips/list", history, token))["trips"]
+            assert original
+            result = await perform(client, "settings/powertrain", args, token)
+            assert result == {"preference": "bev"} and not car.reev
+            before[car.vin]["powertrain"] = "bev"
+            assert rt.db.read("vehicles", {}) == before
+            assert not rt.account.client.sent
+        async with TestClient(TestServer(create_app(cfg, polling=False))) as client:
+            vehicle, = await perform(client, "vehicles", token=token)
+            assert vehicle["powertrainPreference"] == vehicle["declaredPowertrain"] == "bev"
+            assert (await perform(client, "history/trips/list", history, token))["trips"] == original
+            for value, expected in (("reev", "bev"), ("auto", "reev")):
+                result = await perform(client, "settings/powertrain",
+                                       {**args, "expected": expected, "preference": value}, token)
+                assert result["preference"] == value
+    asyncio.run(run())

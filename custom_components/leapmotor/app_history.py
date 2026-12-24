@@ -332,6 +332,15 @@ def _summary(row, location, *, soc_recorder=False):
     for key in ("start_soc", "end_soc", "energy_kwh", "efficiency"):
         if key in result:
             result[key] = num(result[key], 0, 100 if key.endswith("_soc") else math.inf)
+    for side in ("start", "end"):
+        for kind in ("bev", "reev"):
+            prefix = f"{side}_{kind}_"
+            km = num(row.get(prefix + "km"), 0)
+            basis = row.get(prefix + "basis")
+            if km is not None and basis in ("live", "t03:expected", "CLTC:ev", "WLTC:ev", "CLTC:total",
+                                              "WLTC:total", "CLTC:combined", "WLTC:combined", "live:combined"):
+                result[prefix + "km"] = km
+                result[prefix + "basis"] = basis
     start, end = result.get("start_soc"), result.get("end_soc")
     if (soc_recorder and start is not None and end is not None and start > end
             and (result.get("energy_kwh") or 0) > 0):

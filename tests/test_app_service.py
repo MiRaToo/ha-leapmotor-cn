@@ -1617,3 +1617,20 @@ def test_slow_foreground_authorization_cannot_reopen_a_departed_or_revoked_view(
         assert not host.refreshes and not host.app_views.active
 
     asyncio.run(run())
+
+
+def test_powertrain_setting_requires_current_grant_and_matching_preference(host):
+    saved = ["auto"]
+    host.energy_pref = lambda: saved[-1]
+    host.set_powertrain = saved.append
+    args = {"preference": "bev", "expected": "auto"}
+    assert host.call("settings/powertrain", args) == {"preference": "bev"}
+    assert host.call("vehicles")[0]["declaredPowertrain"] == "bev"
+    for change in ({"preference": "reev"}, {"preference": "typo"}, {"vin": VIN}):
+        with pytest.raises(AppError):
+            host.call("settings/powertrain", {**args, **change})
+    host.allow("state", "mileage")
+    assert not host.call("vehicles")[0]["powertrainWritable"]
+    with pytest.raises(AppError):
+        host.call("settings/powertrain", {"preference": "reev", "expected": "bev"})
+    assert saved == ["auto", "bev"]

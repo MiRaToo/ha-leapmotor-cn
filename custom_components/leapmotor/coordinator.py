@@ -25,6 +25,7 @@ from .api import (
     EP_VEHICLE_LIST,
     choose_poll_seconds,
     command_failed,
+    is_c10,
     is_reev,
     resolve_reev,
     is_auth_error,
@@ -800,6 +801,9 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         log.warning("行程账本待重试: %s", type(err).__name__)
                     before = self._sync_group_marker("trip")
                     accepted = self.trips.process(self.state, now=now, reev=self.reev,
+                                                  c10=is_c10(getattr(self.vehicle, "car_type", "") or
+                                                             getattr(self.session, "car_type", ""),
+                                                             getattr(self.vehicle, "series_name", "")),
                                                   frame_received=state is not None and bool(state.raw))
                     await self._sync_associate_live_record("trip", now, before, include_observation=accepted)
             except Exception as err:  # noqa: BLE001
@@ -1775,6 +1779,20 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.hass.config_entries.async_update_entry(self.entry, data=data)
         log.info("检测到燃油续航/总续航证据 → 判定为增程车, 重载以补建燃油实体")
         self.hass.config_entries.async_schedule_reload(self.entry.entry_id)
+
+    def set_powertrain(self, preference: str) -> None:
+        """Use the same per-vehicle option as the HA UI, retaining unrelated settings."""
+        if preference not in (ENERGY_REEV, ENERGY_BEV, DEFAULT_ENERGY_TYPE):
+            raise ValueError("Unknown powertrain")
+        reev = (preference == ENERGY_REEV or
+                (preference == DEFAULT_ENERGY_TYPE and is_reev(self.state.signals if self.state else {})))
+        changed = self.reev != reev
+        self.hass.config_entries.async_update_entry(
+            self.entry, options={**self.entry.options, CONF_ENERGY_TYPE: preference},
+            data={**self.entry.data, "reev": reev})
+        self.reev = reev
+        if changed:
+            self.hass.config_entries.async_schedule_reload(self.entry.entry_id)
 
     def energy_pref(self) -> str:
         """选项里的能源类型: auto(自动判定) / bev(纯电) / reev(增程)。"""

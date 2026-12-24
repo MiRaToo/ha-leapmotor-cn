@@ -67,7 +67,7 @@ class Collector:
         self._energy_lock = asyncio.Lock()
         self._week = {}
         self.state = None
-        self.reev = False
+        self.reev = options.get("powertrain") == "reev"
         self.app_received_at = None
         self.app_reported_at = None
         self.car_state_problem = ""
@@ -90,6 +90,19 @@ class Collector:
         self._init_recorders()
         self.daily = DailyEnergyV1Store(None, self.vin, runtime.records.store(f"ledger:{ref}:daily"),
                                         time_zone=str(ZONE))
+
+    def energy_pref(self):
+        return self.options.get("powertrain", "auto")
+
+    def set_powertrain(self, preference):
+        require(preference in ("auto", "bev", "reev"))
+        require(not self.options.get("removed") and self.runtime._settings.get(self.vin) is self.options,
+                "vehicle_unavailable")
+        updated = {**self.options, "powertrain": preference}
+        self.runtime.db.write({"vehicles": {**self.runtime._settings, self.vin: updated}})
+        self.options.update(updated)
+        self.reev = preference == "reev" or (
+            preference == "auto" and api.is_reev(self.state.signals if self.state else {}))
 
     def _init_recorders(self):
         store = lambda suffix: self._record.store(f"ledger:{self.ref}:{suffix}")
@@ -509,7 +522,8 @@ class Collector:
             await self.flush_records()
             return
         before = self._last_completed()
-        self.trips.process(st, now=now, reev=self.reev)
+        self.trips.process(st, now=now, reev=self.reev,
+                           c10=api.is_c10(self.vehicle.car_type, self.vehicle.series_name))
         self.charges.process(st, now=now)
         self.sampling.update(last_at=received, vehicle_at=stamp, interval=self.interval(),
                              samples=self.sampling.get("samples", 0) + 1,
@@ -594,7 +608,8 @@ class Collector:
             was_driving = self._driving()
             self.state = state if self._location else _without_location(state)
             self._adapt(was_driving)
-            self.reev = api.is_reev(state.signals)
+            preference = self.energy_pref()
+            self.reev = preference == "reev" or (preference == "auto" and api.is_reev(state.signals))
             self.app_received_at = int(now * 1000)
             self.app_reported_at = state_times(self.state, self.app_received_at)[0]
             self.last_update_success = True
