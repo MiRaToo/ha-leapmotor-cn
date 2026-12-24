@@ -13,6 +13,7 @@ from .updates import Updates
 from .backup import backup_marker, snapshot, storage_health
 from .collector import Collector
 from .leap.app_journal import Journal
+from .leap.const import MIN_DRIVING_POLL_SECONDS, MIN_POLL_SECONDS
 from .leap.app_phone_cloud import CloudPhoneProvider
 from .leap.app_models import (AppError, Binding, COMMANDS, SCOPES, fields, now_ms, project_vehicle,
                               recording_pause_reason, require, uuid)
@@ -27,6 +28,18 @@ class _AccessVehicle:
     vin: str
 
 
+def _intervals(values):
+    """Validate the complete schedule before changing any active timer."""
+    fields(values, ("driving", "parked", "charging", "viewing"))
+    parked, charging = values["parked"], values["charging"]
+    driving, viewing = values["driving"], values["viewing"]
+    require(type(parked) is int and MIN_POLL_SECONDS <= parked <= 3600)
+    require(type(driving) is int and MIN_DRIVING_POLL_SECONDS <= driving <= parked)
+    require(charging is None or type(charging) is int and MIN_POLL_SECONDS <= charging <= 3600)
+    require(viewing is None or type(viewing) is int and MIN_DRIVING_POLL_SECONDS <= viewing <= 3600)
+    return dict(values)
+
+
 class Runtime:
     def __init__(self, config: Config):
         self.config = config
@@ -34,6 +47,10 @@ class Runtime:
         try:
             check_installation(config)
             self.db = Database(config, recorder_io=True)
+            self.intervals = _intervals(self.db.read("poll_intervals", {
+                "driving": config.driving_seconds, "parked": config.parked_seconds,
+                "charging": None, "viewing": None,
+            }))
             self.account = Account(self.db)
             self.records = Records(self.db)
             self.archive = ProtectedArchive(config.directory / "archive.sqlite", config.key)
@@ -391,6 +408,7 @@ class Runtime:
                 "problem": "upstream_auth" if self.db.read("reauth") else
                 "waf_blocked" if self.account.waf_stage == "vehicle_list" else
                 "rate_limited" if self.account.blocked else self.problem,
+                "intervals": self.intervals.copy(),
                 "checked_at": checked_at, "archive_ready": self.archive.ready,
                 "storage": storage_health(self.db, checked_at),
                 "vehicles": vehicles, "devices": self.db.devices(),
@@ -406,6 +424,13 @@ class Runtime:
         if method == "revoke":
             return self.db.revoke(params)
         async with self._admin:
+            if method == "intervals":
+                schedule = _intervals(params)
+                self.db.write({"poll_intervals": schedule})
+                self.intervals = schedule
+                for car in self.vehicles.values():
+                    car.reschedule()
+                return self.status()
             if method in EDITABLE_SCOPES:
                 fields(params, ("device_id", "vehicle_ref", "enabled"))
                 device_id = uuid(params["device_id"])

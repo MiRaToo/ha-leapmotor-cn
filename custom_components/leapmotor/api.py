@@ -541,11 +541,11 @@ def order_addresses_by_family(infos: list, prefer_ipv4: bool = True) -> list:
 
 def choose_poll_seconds(*, parked: int, trip: int, driving: bool, launch_boost: bool,
                         short_stop: bool = False, rate_limited: bool = False,
-                        floor: int = 6) -> int:
+                        floor: int = 6, viewing_seconds: int | None = None) -> int:
     """轮询档位决策(纯函数, 便于单测)。
 
     档位与依据:
-      * **行驶中** → `trip`(行程采样间隔, 默认 6s)。官方 App 前台对同一个车况接口就是 6 秒一次,
+      * **行驶中** → `trip`(行程采样间隔，默认 15 秒)。
         这个值同时决定行程轨迹点的时间分辨率。
       * **出发提速**(解锁 / 上电 / 非 P 挡, 且开关打开) → 也用 `trip`:
         停车档默认 60s, 不提速的话"出发后的头一分钟"会整段丢掉(等价 EU 版 mate 的 PARKED_ALERT)。
@@ -563,6 +563,8 @@ def choose_poll_seconds(*, parked: int, trip: int, driving: bool, launch_boost: 
         return max(base * 2, 120)
     if driving or launch_boost or short_stop:
         return max(int(trip), floor)
+    if viewing_seconds is not None:
+        return min(base, max(floor, int(viewing_seconds)))
     return base
 
 

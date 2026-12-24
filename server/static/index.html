@@ -171,6 +171,20 @@
             <div class="split"><h2>后台记录</h2><button id="diagnose" class="secondary">一键诊断</button></div>
             <small id="diagnostic-status" role="status" hidden></small>
             <p>有里程权限的新车默认开启。开关自动保存，关闭后保留已有记录。</p>
+            <details id="interval-panel" class="help" hidden>
+              <summary>采集间隔 · 所有车辆共用</summary>
+              <form id="intervals">
+                <div class="interval-grid">
+                  <label>行驶（秒）<input name="driving" type="number" inputmode="numeric" min="6" max="3600" step="1" required></label>
+                  <label>驻车（秒）<input name="parked" type="number" inputmode="numeric" min="20" max="3600" step="1" required></label>
+                  <label>充电（秒）<input name="charging" type="number" inputmode="numeric" min="20" max="3600" step="1" placeholder="跟随驻车"></label>
+                  <label>手机查看（秒）<input name="viewing" type="number" inputmode="numeric" min="6" max="3600" step="1" placeholder="跟随行驶"></label>
+                </div>
+                <small>准备出发和短暂停车沿用行驶间隔。间隔越长，轨迹细节越少。</small>
+                <small>充电留空跟随驻车，手机查看留空跟随行驶。驻车或充电时打开手机车况页，后台会选用当前间隔和手机查看间隔中较短的一个。防火墙限制访问时，优先等待冷却结束。</small>
+                <button type="submit" class="secondary">保存采集间隔</button>
+              </form>
+            </details>
             <details class="help">
               <summary>手机没有记录，或提示「零跑档案暂不可用」？</summary>
               <ol>

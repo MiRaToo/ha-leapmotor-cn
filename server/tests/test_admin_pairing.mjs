@@ -197,6 +197,62 @@ function invitationForm({ locked = false } = {}) {
   return { context, choices, elements, byName, key, all, cars, configure, issue };
 }
 
+test('interval settings hide on an older backend, preserve edits and post all four fields without a refresh', async () => {
+  const html = read('index.html').match(/<form id="intervals">([\s\S]+?)<\/form>/)[1];
+  for (const [key, min] of Object.entries({ driving: 6, parked: 20, charging: 20, viewing: 6 })) {
+    const tag = html.match(new RegExp('<input name="' + key + '"[^>]*>'))[0];
+    assert.ok(tag.includes('min="' + min + '"') && tag.includes('max="3600"') && tag.includes('step="1"'));
+    assert.equal(tag.includes('required'), ['driving', 'parked'].includes(key));
+  }
+  const { context, elements } = invitationForm();
+  const panel = elements['interval-panel'], form = elements.intervals;
+  const defaults = { driving: 15, parked: 60, charging: null, viewing: null };
+  form.elements = Object.fromEntries(Object.keys(defaults).map(key => [key, {
+    validity: {}, focus() {}, get valueAsNumber() { return Number(this.value); },
+    set defaultValue(value) { this.initial = String(value); }, get defaultValue() { return this.initial; },
+  }]));
+  form.reportValidity = () => true;
+  elements.vehicles.querySelector = () => null;
+  const save = () => form.submit({ preventDefault() {} });
+  const calls = [];
+  let latest;
+  context.send = async (method, body) => {
+    calls.push(method);
+    if (body) latest = { ...body };
+    if (calls.length === 1) throw new Error('lost response');
+    return { intervals: latest, vehicles: [] };
+  };
+  context.renderIntervals(undefined);
+  assert.equal(panel.hidden, true);
+  await save();
+  context.renderIntervals(defaults);
+  assert.equal(panel.hidden, false);
+  const { driving, parked, charging, viewing } = form.elements;
+  assert.deepEqual([driving.value, parked.value, charging.value, viewing.value], ['15', '60', '', '']);
+  driving.value = '61';
+  await save();
+  assert.match(elements.notice.textContent, /行驶间隔不能超过驻车间隔/);
+  assert.equal(calls.length, 0);
+  driving.value = '20';
+  charging.value = '55';
+  context.renderIntervals({ ...defaults, viewing: 25 });
+  assert.equal(charging.value, '55');
+  assert.equal(viewing.value, '25');
+  await save();
+  assert.deepEqual(latest, { driving: 20, parked: 60, charging: 55, viewing: 25 });
+  assert.match(elements.notice.textContent, /已保存/);
+  charging.value = '';
+  await save();
+  assert.deepEqual(calls, ['intervals', 'status', 'intervals']);
+  assert.equal(latest.charging, null);
+  assert.equal(charging.defaultValue, '');
+  assert.equal(elements.vehicles.inert, false);
+  assert.equal(elements.refresh.disabled, false);
+  context.lock();
+  assert.equal(panel.hidden, true);
+  assert.equal(panel.open, false);
+});
+
 test('pairing links stay in the fragment, copy only on request, expire and lock cleanly', async () => {
   const { context, elements, configure } = invitationForm();
   const writes = [];

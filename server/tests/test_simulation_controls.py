@@ -108,12 +108,12 @@ def test_standalone_foreground_interval_is_per_car_and_retains_trip_cadence(tmp_
             view = str(uuid4())
             assert one.car.interval() == two.car.interval() == parked
             await one.call("state", view_id=view)
-            assert one.car.interval() == 6 and two.car.interval() == parked
+            assert one.car.interval() == 15 and two.car.interval() == parked
             await one.call("state", end_view=view)
             assert one.car.interval() == parked
             assert one.car._next == pytest.approx(one.car._completed + parked, abs=0.01)
             await two.call("state", view_id=view)
-            assert one.car.interval() == parked and two.car.interval() == 6
+            assert one.car.interval() == parked and two.car.interval() == 15
             two.client.frames[two.car.vin] = sample_frame(two.car.vin, driving=True)
             await two.call("state", refresh=True)
             await two.call("state", end_view=view)

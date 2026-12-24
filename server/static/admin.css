@@ -110,6 +110,11 @@ footer{padding-top:28px;padding-bottom:42px;font-size:13px;color:var(--muted)}
 .sampling-times dd{margin:0;text-align:right;color:var(--ink);font-variant-numeric:tabular-nums}
 .diagnosis .sampling-times{border-top:1px solid var(--line);padding-top:9px}
 #diagnose{background:var(--soft);border-color:transparent}
+.interval-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin-bottom:10px}
+.interval-grid label{margin:0}
+.interval-grid input{min-width:0;padding:8px;font-variant-numeric:tabular-nums}
+#intervals small+small{margin-top:5px}
+#intervals button{margin-top:12px}
 .vehicle .row+small{margin-top:10px}
 .record-option{display:flex;gap:12px;align-items:center;justify-content:space-between;cursor:pointer;min-height:44px;margin:10px 0 0}
 .record-option input[type=checkbox]{appearance:none;position:relative;background:var(--muted);height:26px;width:46px;border:none;border-radius:20px;cursor:pointer}

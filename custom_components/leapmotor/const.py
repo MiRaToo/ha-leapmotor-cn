@@ -32,6 +32,8 @@ PWD_MODES = ["aes_jwt", "aes", "plain", "md5mid16", "md5", "rsa"]
 DEFAULT_PWD_MODE = "aes_jwt"
 CONF_POLL_SECONDS = "poll_seconds"
 CONF_DRIVING_POLL_SECONDS = "driving_poll_seconds"   # 行驶中的轮询间隔
+CONF_CHARGING_POLL_SECONDS = "charging_poll_seconds"
+CONF_VIEW_POLL_SECONDS = "view_poll_seconds"
 CONF_VIN = "vin"
 CONF_LAUNCH_BOOST = "launch_boost"        # 解锁/上电/非 P 挡时立刻按行程采样间隔轮询
 CONF_SHORT_STOP_SECONDS = "short_stop_seconds"   # 短停快档: 行程结束后这段时间内仍用快档(0=关)
@@ -95,15 +97,12 @@ LAUNCH_BOOST_MAX_SECONDS = 600     # 出发提速的最长持续时间, 防止"�
 DEFAULT_POLL_SECONDS = 60
 MIN_POLL_SECONDS = 20
 
-# 行驶中把轮询调快(位置/速度这类数据只有开车时才有意义)。
-# 参考 EU 版的双档轮询思路(它按"是否安静"切档), 这里按"是否在开"切:
-#   行驶中 → DRIVING_POLL_SECONDS; 其余(停车/充电/未锁) → poll_seconds
-# 停车时**不能完全停轮询** —— 那样就发现不了"车又开始动了"。
-# 行程采样间隔(行驶中): 官方 App 前台对**同一个车况接口**就是 6 秒一次。
-# 6 s × 1 个请求 = 10 请求/分钟, 与官方同节奏; 这也是行程轨迹点的时间分辨率。
-DRIVING_POLL_SECONDS = 6
+# 已保存的行驶间隔（包括 6 秒）继续生效。仅未设置的车辆使用新默认值。
+DRIVING_POLL_SECONDS = 15
 DEFAULT_DRIVING_POLL_SECONDS = DRIVING_POLL_SECONDS
 MIN_DRIVING_POLL_SECONDS = 6
+DEFAULT_VIEW_POLL_SECONDS = 0  # 0 跟随当前行驶间隔
+DEFAULT_CHARGING_POLL_SECONDS = 0  # 0 跟随当前停车间隔
 
 # 车端 token 剩余不足这么多秒就自动续期(用账号 token, 不需短信)
 RENEW_SKEW_SECONDS = 600

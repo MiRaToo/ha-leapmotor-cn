@@ -110,6 +110,8 @@ function lock() {
   $('send-sms').textContent = '发送验证码';
   $('sms-note').hidden = true;
   historyLocation = false;
+  $('interval-panel').hidden = true;
+  $('interval-panel').open = false;
   clearTimeout(timeout);
   for (const form of document.forms) form.reset();
   for (const id of ['devices', 'vehicles', 'cars', 'storage', 'storage-summary']) $(id).replaceChildren();
@@ -516,8 +518,59 @@ function accountHint(problem) {
   return errors[problem] || '暂时无法核对车辆，请稍后点「刷新车辆列表」。';
 }
 
-function renderRecords(status, diagnose = false) {
+const intervalFields = ['driving', 'parked', 'charging', 'viewing'];
+function renderIntervals(values, saved = false) {
+  const panel = $('interval-panel'), fields = $('intervals').elements;
+  const reset = panel.hidden || saved;
+  panel.hidden = !values;
+  if (!values) return;
+  for (const key of intervalFields) {
+    const input = fields[key];
+    const edited = !reset && (input.validity.badInput || input.value !== input.defaultValue);
+    input.defaultValue = values[key] ?? '';
+    if (!edited) input.value = input.defaultValue;
+  }
+}
+
+bind($('intervals'), 'submit', async () => {
+  const form = $('intervals'), fields = form.elements, list = $('vehicles');
+  if ($('interval-panel').hidden || form.inert || !form.reportValidity()) return;
+  if (list.inert || list.querySelector('[aria-busy="true"]')) {
+    report('请等车辆设置保存或诊断完成后再试。');
+    return;
+  }
+  const values = Object.fromEntries(intervalFields.map(key =>
+    [key, fields[key].value === '' ? null : fields[key].valueAsNumber]));
+  if (values.driving > values.parked) {
+    report('行驶间隔不能超过驻车间隔。', true);
+    fields.driving.focus();
+    return;
+  }
+  const current = session;
+  form.inert = list.inert = $('refresh').disabled = true;
+  report('正在保存采集间隔…');
+  try {
+    let status;
+    try {
+      status = await send('intervals', values);
+    } catch {
+      // A timeout can happen after the write. Read back once rather than repeating it.
+      if (!admin || current !== session) return;
+      status = await send('status');
+    }
+    const saved = intervalFields.every(key => status.intervals?.[key] === values[key]);
+    // Keep the active pairing code and unsaved battery capacities intact.
+    renderRecords(status, !$('diagnostic-status').hidden, saved);
+    report(saved ? '已保存所有车辆的采集间隔。' : '采集间隔未生效，请核对填写的秒数后重试。', !saved);
+  } finally {
+    form.inert = list.inert = $('refresh').disabled = false;
+  }
+});
+
+function renderRecords(status, diagnose = false, intervalsSaved = false) {
+  renderIntervals(status.intervals, intervalsSaved);
   $('diagnostic-status').hidden = !diagnose;
+  if (diagnose) $('diagnostic-status').textContent = '检查于 ' + when(status.checked_at) + ' · 未唤醒车辆';
   const drafts = new Map();
   for (const form of $('vehicles').children || []) {
     if (form.elements) drafts.set(form.dataset.vehicle, capacityDraft(form));
@@ -1023,7 +1076,6 @@ bind($('diagnose'), 'click', async () => {
       $('signin-title').textContent = '登录已失效，请用原子账号重新验证';
     }
     renderRecords(status, true);
-    note.textContent = '检查于 ' + when(status.checked_at) + ' · 未唤醒车辆';
   } catch (error) {
     if (!admin || session !== current || first !== list.firstElementChild) return;
     note.textContent = error.message === 'rate_limited' ? '诊断请求过于频繁，请稍后再试。' :

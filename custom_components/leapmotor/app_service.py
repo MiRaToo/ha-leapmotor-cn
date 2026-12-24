@@ -379,7 +379,7 @@ class AppService:
                     # owns the cadence. A stalled timer can recover on a later read.
                     if views.active and not getattr(active, "car_state_problem", None):
                         manual_only = getattr(active, "app_recording_enabled", None) is False
-                        stale_ms = VIEW_SECONDS * 1000
+                        stale_ms = getattr(active, "app_view_seconds", VIEW_SECONDS) * 1000
                         if not (first or manual_only):
                             # Give the regular timer half an interval of jitter.
                             stale_ms += stale_ms // 2

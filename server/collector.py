@@ -9,7 +9,7 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from .leap import api
-from .leap.app_models import (AppError, Binding, SCOPES, VehicleViews, VIEW_SECONDS, now_ms,
+from .leap.app_models import (AppError, Binding, SCOPES, VehicleViews, now_ms,
                               project_vehicle, require, state_times)
 from .leap.charge_history import ChargeHistoryIndex
 from .leap.charging import ChargeRecorder
@@ -87,7 +87,8 @@ class Collector:
         self.last_update_success = False
         self.options = options
         self._next = 0.0
-        self.app_views = VehicleViews(self._app_view_changed)
+        self._planned_wait = 0
+        self.app_views = VehicleViews(self.reschedule)
         self._failures = 0
         self._retry_write_at = 0.0
         # A different VIN or a concurrent daily-statistics query must not commit
@@ -304,32 +305,42 @@ class Collector:
         now, st = time.monotonic(), self.state
         driving = self._driving()
         gear = st.get("gear") if st else None
-        hint = bool(st and not driving and (st.locked is False or st.flag("ready") or gear not in (None, 0, 2)))
+        hint = bool(st and not driving and not st.charging and (st.locked is False or st.flag("ready") or gear not in (None, 0, 2)))
         if hint and not self._launch_hint:
             self._boost_until = now + LAUNCH_BOOST_MAX_SECONDS
         self._launch_hint = hint
         if was_driving and not driving:
             self._short_stop_until = now + DEFAULT_SHORT_STOP_SECONDS
 
-    def _app_view_changed(self):
+    def reschedule(self):
         # A view may speed up reads, but never enable storage or reset a retry delay.
-        if not self._failures and not self.runtime.account.blocked:
-            self._next = getattr(self, "_completed", 0) + self.interval()
+        if not self._failures and not self.runtime.account.blocked and not self.runtime.account.waf_stage:
+            self._planned_wait = self.interval() if hasattr(self, "_completed") else 0
+            self._next = getattr(self, "_completed", 0) + self._planned_wait
         self.runtime._wake.set()
 
     @property
     def polling(self):
         return not self.options.get("removed") and (self.options["record"] or self.app_views.active)
 
+    @property
+    def app_view_seconds(self):
+        return self._interval(viewing=True)
+
     def interval(self):
-        cfg, now = self.runtime.config, time.monotonic()
-        interval = api.choose_poll_seconds(
-            parked=cfg.parked_seconds, trip=cfg.driving_seconds, driving=self._driving(),
-            launch_boost=self._launch_hint and now < self._boost_until,
-            short_stop=now < self._short_stop_until and not (self.state and self.state.charging),
+        return self._interval(viewing=self.app_views.active)
+
+    def _interval(self, *, viewing):
+        cfg, now = self.runtime.intervals, time.monotonic()
+        charging = bool(self.state and self.state.charging)
+        parked = cfg["charging"] if charging and cfg["charging"] is not None else cfg["parked"]
+        return api.choose_poll_seconds(
+            parked=parked, trip=cfg["driving"], driving=self._driving(),
+            launch_boost=not charging and self._launch_hint and now < self._boost_until,
+            short_stop=not charging and now < self._short_stop_until,
             rate_limited=self.runtime.account.blocked,
+            viewing_seconds=(cfg["viewing"] or cfg["driving"]) if viewing else None,
         )
-        return min(interval, VIEW_SECONDS) if self.app_views.active and not self.runtime.account.blocked else interval
 
     async def flush_records(self, *, accepted_sample=False):
         saving_health = self._health_key in self._record.pending
@@ -528,7 +539,9 @@ class Collector:
         if not last or self.sampling.get("paused"):
             return
         gap = int(now * 1000) - last
-        interval = self.sampling.get("interval", self.interval())
+        # A longer wait requested during this poll cycle is not an outage.
+        # Never apply a new setting retroactively when starting after downtime.
+        interval = max(self.sampling.get("interval", self.interval()), self._planned_wait)
         if gap > self._gap_limit_ms(interval):
             self.sampling.update(gaps=self.sampling.get("gaps", 0) + 1,
                                  gap_start=last, gap_end=int(now * 1000), gap_reason="sample_gap")
@@ -547,6 +560,7 @@ class Collector:
 
     async def _capture(self, state, now, *, location):
         await self.check_gap(now)
+        self._planned_wait = 0
         if self._pending_pause or self.options.get("removed"):
             return
         location = location and self._grants_at_issue().get("location", False)

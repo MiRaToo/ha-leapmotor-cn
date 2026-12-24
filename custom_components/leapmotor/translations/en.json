@@ -70,6 +70,8 @@
           "operate_pwd": "Vehicle operation PIN (4 digits, needed by sensitive commands)",
           "poll_seconds": "Poll interval (parked)",
           "driving_poll_seconds": "Trip sampling interval (driving)",
+          "charging_poll_seconds": "Poll interval while charging",
+          "view_poll_seconds": "Poll interval while viewing in LeapMore",
           "launch_boost": "Speed up polling when about to depart (unlock / power on)",
           "battery_kwh": "Usable battery capacity",
           "short_stop_seconds": "Short-stop fast polling (seconds)",
@@ -91,8 +93,10 @@
           "leapmore_media_devices": "Paired devices allowed to see vehicle images and media",
           "leapmore_revoke": "Devices to revoke"
         },
-        "description": "Polling: 60 s parked, 6 s driving (same as the official app), and only the vehicle-state frame is fetched each round; mileage/energy/photo are fetched on demand.\n\nBattery capacity is only used to turn SoC delta into kWh for trips.\n\nTrip storage: {usage}. Tracks are kept per month; when the limit is exceeded the OLDEST months' tracks are cleared (trip records themselves are kept forever; 0 = unlimited).",
+        "description": "By default, HA checks a parked vehicle every 60 seconds and a moving vehicle every 15 seconds. Charging follows the parked interval. Longer intervals reduce requests and leave more space between route points.\n\nTrip storage usage is {usage}. Monthly tracks are removed oldest first when the storage limit is reached. Trip summaries are kept.",
         "data_description": {
+          "charging_poll_seconds": "Enter 0 to follow the parked interval, or choose 20–3600 seconds.",
+          "view_poll_seconds": "Use 0 to follow the driving interval or choose 6–3600 seconds. When parked or charging, HA uses the shorter interval. Driving, departure and short stops follow the trip interval.",
           "battery_kwh": "Used only to convert battery-% changes into kWh (trip energy / consumption). Enter the USABLE capacity, not the nominal (gross) pack size - they differ by a buffer (e.g. C10 RWD: 69.9 gross vs 67.0 usable). A wrong value scales every kWh figure.",
           "trip_store_mb": "Limits only the disk space used by TRACKS (stored per month). Trip records (time/distance/energy) are a plain-text ledger kept forever and cost almost nothing. 0 = unlimited.",
           "car3d_color": "Empty = colour reported by your car; or a colour name from the model's table / #RRGGBB for a custom one.",
@@ -131,6 +135,8 @@
       }
     },
     "error": {
+      "invalid_view_interval": "Enter 0 or a value between 6 and 3600 seconds.",
+      "invalid_charging_interval": "Enter 0 or a value between 20 and 3600 seconds.",
       "invalid_amap_key": "Enter a 32-character hexadecimal Web Service Key.",
       "leapmore_disabled": "Enable LeapMore access before pairing.",
       "leapmore_bluetooth_key_requirements": "For each Bluetooth key grant, select both Remote control and Bluetooth enrollment status only, or remove the key grant.",

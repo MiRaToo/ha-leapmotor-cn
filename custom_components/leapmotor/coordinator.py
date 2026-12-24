@@ -41,7 +41,7 @@ from .api import (
     StateOverrides,
     Vehicle,
 )
-from .app_models import ArchiveSampleClock, VehicleViews, VIEW_SECONDS
+from .app_models import ArchiveSampleClock, VehicleViews
 from .const import (
 
     CHARGE_LIMIT_HOLD_SECONDS,    CONF_BATTERY_KWH,
@@ -64,9 +64,10 @@ from .const import (
     PHOTO_RETRY_WINDOW_SECONDS,
     RATE_LIMIT_COOLDOWN_SECONDS,
     TRIPS_USAGE_REFRESH_SECONDS,
+    CONF_CHARGING_POLL_SECONDS,
+    CONF_VIEW_POLL_SECONDS,
     CONF_DRIVING_POLL_SECONDS,
     DEFAULT_DRIVING_POLL_SECONDS,
-    MIN_DRIVING_POLL_SECONDS,
     CONF_OPERATE_PWD,
     CONF_OPERATE_PWD_MODE,
     DEFAULT_PWD_MODE,
@@ -609,7 +610,7 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """拉车端数据。**车况帧是唯一每轮都拉的请求**, 其余按需。
 
         取数策略(依据: 官方 App 6 秒轮询的只有车况接口, 里程/能耗/车图都是"进页面才拉"):
-          * **车况帧**: 行驶 6s / 停车 60s / 出发提速 6s(见 `_adapt_poll_interval`)——
+          * **车况帧**: 默认行驶 15s / 停车 60s / 出发提速 15s(见 `_adapt_poll_interval`)——
             行程记录的唯一必需请求
           * **里程 / 能耗 / 配置**: 行驶中一律跳过; 停车时每 >= `HEAVY_REFRESH_SECONDS` 拉一次
           * **驻车照片**: 只在"启动首次 / 新泊车事件 / 总里程较上次取照片时已变化 / 手动刷新"时拉
@@ -815,7 +816,7 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if (not quick and not self.light_first_refresh and not compatibility_limited
                 and time.time() >= getattr(self, "_waf_blocked_until", 0)):
             # 重数据(里程/能耗/配置)有**自己的节奏**(`HEAVY_REFRESH_SECONDS`), 与轮询档位无关:
-            # 短停快档/出发提速时轮询会到 6 秒, 但这些数据在 10 分钟内几乎不变 ——
+            # 短停快档/出发提速时轮询会切换为行程采样间隔, 但这些数据在 10 分钟内几乎不变 ——
             # 跟着高频拉纯属浪费(它们还会顺带触发 HA 的写库与前端刷新)。
             if self._last_heavy == 0.0 or (not driving
                                           and now - self._last_heavy >= HEAVY_REFRESH_SECONDS):
@@ -1171,59 +1172,58 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 and callable(getattr(self, "_unsub_refresh", None))):
             schedule()
 
-    def _adapt_poll_interval(self) -> None:
-        """轮询档位: 行驶 6s / 出发提速 6s / 短停快档 6s / 限流退避 / 停车(可调, 默认 60s)。
+    @property
+    def app_view_seconds(self) -> int:
+        """Return the effective foreground cadence even before the first view lease."""
+        return self._poll_target(viewing=True)[0]
 
-        决策逻辑在 `api.choose_poll_seconds`(纯函数, 有单测)。这里只负责算两个输入:
-          * `driving`: 车辆状态=driving 或车速>0
-          * `launch_boost`: 停车但**解锁 / 上电(ready) / 挡位非 P** —— 说明可能要出发了;
-            等价 EU 版 mate 的 PARKED_ALERT。为避免"解锁后一直不开车"长期高频, 提速最长
-            `LAUNCH_BOOST_MAX_SECONDS`(10 分钟), 且只在**刚出现**这个迹象时重新计时。
-
-        注意: 这个函数以前只在"首轮"被调用(被 `_collect` 的提前返回绕过), 导致"行驶中提速"
-        实际从未生效 —— 现在它在每轮 `_refresh_car_data()` 末尾都会跑。
-        """
+    def _poll_target(self, *, viewing: bool, update_launch: bool = False) -> tuple[int, str]:
+        """Use the same interval for the HA timer and foreground stale-frame checks."""
         now = time.time()
         if now < self._waf_blocked_until:
-            self.update_interval = timedelta_seconds(math.ceil(self._waf_blocked_until - now))
-            return
+            return math.ceil(self._waf_blocked_until - now), "车辆服务限制访问"
         opts = self.entry.options
         parked = int(opts.get(CONF_POLL_SECONDS) or DEFAULT_POLL_SECONDS)
         trip = int(opts.get(CONF_DRIVING_POLL_SECONDS) or DEFAULT_DRIVING_POLL_SECONDS)
-        boost_on = bool(opts.get(CONF_LAUNCH_BOOST, DEFAULT_LAUNCH_BOOST))
+        view = int(opts.get(CONF_VIEW_POLL_SECONDS) or trip)
         st = self.state
         driving = bool(st and (st.vehicle_state == "driving" or (st.get("speed") or 0) > 0))
+        charging = bool(st and st.charging and not driving)
+        if charging:
+            parked = int(opts.get(CONF_CHARGING_POLL_SECONDS) or parked)
 
+        # Merely reading app_view_seconds must not open or extend a launch window.
+        boost_on = bool(opts.get(CONF_LAUNCH_BOOST, DEFAULT_LAUNCH_BOOST))
         launch_hint = False
-        if boost_on and st is not None and not driving:
+        if boost_on and st is not None and not driving and not charging:
             gear = st.get("gear")
             gear_hint = gear is not None and gear not in (0, 2)
             launch_hint = bool(st.locked is False or st.flag("ready") or gear_hint)
-        if launch_hint and not self._launch_hint_prev:
-            self._launch_boost_until = now + LAUNCH_BOOST_MAX_SECONDS
-            log.debug("可能要出发(解锁/上电/非 P) -> %d 秒内按行程采样间隔轮询",
-                      LAUNCH_BOOST_MAX_SECONDS)
-        if not boost_on:
-            self._launch_boost_until = 0.0
-        self._launch_hint_prev = launch_hint
-        boost_active = launch_hint and now < self._launch_boost_until
-        # 短停快档: 行程刚结束的一段时间内也用快档(充电时不启用 —— 充电是长时间驻留)
-        short_stop = bool(not driving and self._short_stop_until and now < self._short_stop_until
-                          and not (st is not None and st.charging))
+        new_hint = launch_hint and not self._launch_hint_prev
+        if update_launch:
+            if new_hint:
+                self._launch_boost_until = now + LAUNCH_BOOST_MAX_SECONDS
+            elif not boost_on:
+                self._launch_boost_until = 0.0
+            self._launch_hint_prev = launch_hint
+        boost_active = launch_hint and (new_hint or now < self._launch_boost_until)
+        short_stop = not driving and not charging and now < self._short_stop_until
         rate_limited = now < self._rate_limited_until
-
         target = choose_poll_seconds(parked=parked, trip=trip, driving=driving,
                                      launch_boost=boost_active, short_stop=short_stop,
-                                     rate_limited=rate_limited)
+                                     rate_limited=rate_limited,
+                                     viewing_seconds=view if viewing else None)
+        reason = ("限流退避" if rate_limited else "行驶中" if driving else "出发提速" if boost_active
+                  else "短停快档" if short_stop else "手机查看车辆" if viewing and target < parked
+                  else "充电" if charging else "停车")
+        return target, reason
+
+    def _adapt_poll_interval(self) -> None:
         viewing = bool(getattr(self, "app_views", None) and self.app_views.active)
-        if viewing and not rate_limited:
-            target = min(target, VIEW_SECONDS)
+        target, why = self._poll_target(viewing=viewing, update_launch=True)
         want = timedelta_seconds(target)
         if self.update_interval != want:
             self.update_interval = want
-            why = ("限流退避" if rate_limited else "手机查看车辆" if viewing else "行驶中" if driving
-                   else "出发提速" if boost_active else "短停快档" if short_stop
-                   else "停车/充电")
             log.debug("轮询间隔 -> %s 秒(%s)", target, why)
 
     def remember(self, key: str, value: Any) -> None:
