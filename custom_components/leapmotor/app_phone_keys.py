@@ -22,7 +22,10 @@ from .app_journal import fingerprint
 from .app_models import AppError, fields, now_ms, require
 
 PROTOCOL = "paired-android-v1"
-MAX_LEASE = 24 * 3600 * 1000
+LEGACY_LEASE = 24 * 3600 * 1000
+VEHICLE_VALIDITY = "vehicle-v1"
+# Wire marker for no independent deadline. Never schedule an expiry for it.
+NO_EXPIRY = 253_402_300_799_000
 RECEIPT_TTL = 50_000
 
 
@@ -174,14 +177,16 @@ class PhoneApprovals:
 
     async def request(self, operation, body, instance, b, token, vehicle, check, *, trace=None):
         status = operation == "bluetooth/status"
+        if "validity" in body:
+            require(body["validity"] == VEHICLE_VALIDITY, "unsupported")
         if status:
-            fields(body, optional=("recovery",))
+            fields(body, optional=("recovery", "validity"))
             if "recovery" in body:
                 require(body["recovery"] == "manual-v1", "unsupported")
         else:
             require(operation in ("bluetooth/authorize", "bluetooth/complete"), "unsupported")
             fields(body, ("request_id", "grant_id", "purpose") + (("receipt_id", "previous", "recipient", "signature")
-                   if operation == "bluetooth/complete" else ()), optional=("discovery", "recovery_id") if operation == "bluetooth/authorize" else ())
+                   if operation == "bluetooth/complete" else ()), optional=("discovery", "recovery_id", "validity") if operation == "bluetooth/authorize" else ())
             if "discovery" in body:
                 require(body["purpose"] == "enroll" and self.supports_discovery
                         and body["discovery"] == "corebluetooth-v1", "unsupported")
@@ -217,9 +222,9 @@ class PhoneApprovals:
 
         await verify()
         now = now_ms()
-        # A fresh status cannot silently extend a local grant. Only completion
-        # can set a native deadline. The hour bucket keeps approval ≤ the offer.
-        limit = now - now % 3_600_000 + MAX_LEASE
+        # Only an approved, sealed grant changes a handset's stored deadline.
+        # Older apps reject an approval beyond their original 24-hour window.
+        limit = NO_EXPIRY if "validity" in body else now - now % 3_600_000 + LEGACY_LEASE
         until = min(limit, subject.share_until or limit)
         require(now < until, "forbidden")
         if status:

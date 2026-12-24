@@ -105,7 +105,7 @@ def test_lan_validates_before_claim_and_scrubs_key_on_revoke(fixture):
         vehicle, = await rpc(manager, device["token"], "vehicles")
         assert vehicle["backendAccess"] == {"media": False, "bluetoothStatus": True,
                                             "control": True, "historyOnly": False, "keyDiscovery": "corebluetooth-v1",
-                                            "keyRecovery": "manual-v1"}
+                                            "keyRecovery": "manual-v1", "keyValidity": "vehicle-v1"}
         assert key not in str(vehicle)
         from _leapmore_service.app_journal import fingerprint
         assert await manager._phone_registered(fingerprint([key]))

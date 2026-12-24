@@ -73,9 +73,10 @@ def test_phone_key_persists_only_on_authorized_vehicle_and_not_in_backup(tmp_pat
             assert key not in str(vehicles)
             access = {v["id"]: v["backendAccess"] for v in vehicles}
             basic = {"media", "bluetoothStatus", "historyOnly", "control"}
-            assert set(access[car.ref]) == basic | {"keyDiscovery", "keyRecovery"}
+            assert set(access[car.ref]) == basic | {"keyDiscovery", "keyRecovery", "keyValidity"}
             from server.leap.app_journal import fingerprint
             assert access[car.ref]["keyRecovery"] == "manual-v1"
+            assert access[car.ref]["keyValidity"] == "vehicle-v1"
             assert await rt._phone_registered(fingerprint([key]))
             assert access[car.ref]["keyDiscovery"] == "corebluetooth-v1"
             assert set(access[other]) == basic

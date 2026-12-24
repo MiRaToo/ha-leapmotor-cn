@@ -309,3 +309,34 @@ def test_replacement_only_after_previous_installation_is_revoked(tmp_path):
         lab.binding = old
         assert (await lab.call("status"))["reason"] == "phone_already_bound"
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("days", [0, 4])
+def test_vehicle_validity_does_not_extend_share_or_replay_legacy_grants(tmp_path, days):
+    async def run():
+        from time import time
+        lab = Lab(tmp_path)
+        now = int(time()*1000)
+        expiry = now + days*86_400_000 if days else 0
+        lab.host.vehicle.raw["expireTime"] = expiry
+        expected = expiry or 253_402_300_799_000
+        legacy = await lab.call("status")
+        assert now < legacy["valid_until"] <= now + 86_400_000
+        params = dict(vehicle_ref=REF, validity="vehicle-v1")
+        status = await lab.call("status", params)
+        assert status["valid_until"] == expected
+        assert legacy["grant_id"] == status["grant_id"]
+        with pytest.raises(AppError):
+            await lab.call("status", dict(params, validity="unknown"))
+        approval = await lab.call("authorize", dict(params, purpose="enroll", request_id=str(uuid4()),
+                                                    grant_id=status["grant_id"]))
+        assert approval["valid_until"] == expected
+        assert approval["expires_at"] <= now + 60_000
+        sealed = lab.phone.read(await lab.call("complete", lab.phone.request(approval)))
+        assert sealed["valid_until"] == expected and sealed["share_until"] == expiry
+        assert lab.provider.calls.count("synchronize") == 1
+        if days:
+            lab.host.vehicle.raw["expireTime"] = now - 1000
+            with pytest.raises(AppError):
+                await lab.call("status", params)
+    asyncio.run(run())

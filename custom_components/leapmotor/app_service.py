@@ -239,6 +239,7 @@ class AppService:
                             and binding.phone_key and not binding.history_only
                             and {"control", "bluetooth", "bluetooth_key"} <= binding.scopes):
                         vehicle["backendAccess"]["keyRecovery"] = "manual-v1"
+                        vehicle["backendAccess"]["keyValidity"] = "vehicle-v1"
                         if self._phones.supports_discovery:
                             vehicle["backendAccess"]["keyDiscovery"] = "corebluetooth-v1"
                     if vehicle["grants"]["mileage"]:
