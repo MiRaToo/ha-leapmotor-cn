@@ -13,9 +13,9 @@ const errors = {
   rate_limited: '请求过于频繁，请等待一段时间再试。零跑风控期间请至少等 15 分钟。',
   forbidden: '此账号没有对应权限，请在官方 App 检查共享设置。',
   history_only: '这部手机仅同步记录，不能在此更改授权。',
-  not_found: '这部手机已被撤销。请点「刷新状态」更新列表。',
+  not_found: '这部手机已被撤销。请点「刷新车辆列表」更新列表。',
   upstream_auth: '零跑登录已失效或验证码不正确，请重新验证。',
-  upstream_unavailable: '暂时无法从零跑读取车辆列表。已有配对仍保留，请稍后点「刷新状态」。',
+  upstream_unavailable: '暂时无法从零跑读取车辆列表。已有配对仍保留，请稍后点「刷新车辆列表」。',
   vehicle_unavailable: '未发现可用车辆，请检查车辆共享状态。',
   expired: '验证码已过期，请重新申请。',
   invalid_format: '请核对填写的内容。',
@@ -339,7 +339,7 @@ function updateGuide() {
     $(id).ariaCurrent = index === step ? 'step' : null;
   });
   const action = signingIn ? ['用收到车辆共享的手机号登录。', '去登录', '#signin'] :
-    missingCar ? ['还没找到车辆，请检查共享后刷新状态。', '查看说明', '#record-panel'] :
+    missingCar ? ['还没找到车辆，请检查共享后刷新车辆列表。', '查看说明', '#record-panel'] :
     !selected ? ['选好要连接的车辆，再核对手机权限。', '去选车', '#pair-panel'] :
     phone ? ['配对码已生成，请在手机上完成连接。', '查看步骤', '#ticket'] :
     $('make-code').disabled ? ['所选车辆缺少必要权限，请检查授权。', '查看原因', '#pair-panel'] :
@@ -486,7 +486,7 @@ function render(status) {
   showArchiveState(status);
   $('connection').textContent = !$('signin').hidden ? '登录后即可添加车辆和配对手机' :
     status.vehicles.length ? '已连接 ' + status.vehicles.length + ' 辆车' : '尚未找到共享车辆';
-  if (status.problem) report(errors[status.problem] || errors.unavailable, true);
+  if (status.problem) report(accountHint(status.problem), true);
   const selected = new Set(Array.from($('cars').querySelectorAll('input:checked'), el => el.value));
   $('cars').replaceChildren(node('legend', status.vehicles.length === 1 ? '选择车辆' : '选择车辆（可多选）'));
   for (const car of status.vehicles) {
@@ -502,41 +502,130 @@ function render(status) {
     $('cars').append(choose);
   }
   updateInvitation();
+  renderRecords(status);
+  renderDevices(status);
+  void startUpdateCheck(status);
+}
+
+function accountHint(problem) {
+  if (!problem) return '请在零跑官方 App 把车辆共享给子账号，随后点「刷新车辆列表」。';
+  if (problem === 'unavailable') return '上次更新车辆信息未完成，请检查后台网络，稍后点「刷新车辆列表」。';
+  return errors[problem] || '暂时无法核对车辆，请稍后点「刷新车辆列表」。';
+}
+
+function renderRecords(status, diagnose = false) {
+  $('diagnostic-status').hidden = !diagnose;
   const drafts = new Map();
   for (const form of $('vehicles').children || []) {
     if (form.elements) drafts.set(form.dataset.vehicle, capacityDraft(form));
   }
   $('vehicles').replaceChildren();
   if (!status.vehicles.length) {
-    $('vehicles').append(node('p', '请在零跑官方 App 把车辆共享给子账号，随后点「刷新状态」。'));
+    $('vehicles').append(node('p', accountHint(status.problem)));
   }
   for (const car of status.vehicles) {
-    $('vehicles').append(recordForm(car, drafts.get(car.vehicle_ref)));
+    $('vehicles').append(recordForm(car, drafts.get(car.vehicle_ref), status, diagnose));
   }
   updateRecordCount();
-  renderDevices(status);
-  void startUpdateCheck(status);
 }
 
 const pauseReasons = {
-  forbidden: '里程权限被收回，已自动关闭记录。请在零跑官方 App 恢复共享权限，刷新状态后再开启。',
+  forbidden: '里程权限被收回，已自动关闭记录。请在零跑官方 App 恢复共享权限，刷新车辆列表后再开启。',
   vehicle_unavailable: '此前无法访问这辆车，已自动关闭记录。请核对车辆授权后重新开启。',
   logout: '退出零跑账号时已停止记录。如需继续记录，请重新开启。',
 };
 
-function recordStatus(car) {
+const readFailures = {
+  network: '后端未能连通零跑车况服务。',
+  timeout: '等待零跑返回车况超时。',
+  rejected: '零跑未接受这次车况请求。',
+  empty: '零跑返回的数据里没有可用车况。',
+};
+const skipped = {
+  repeated: '车辆上报时间没有变化',
+  older: '这次车况比已保存的数据更早',
+  expired: '这次车况已超过 30 分钟',
+  missing_time: '这次车况没有可用的上报或采集时间',
+  before_resume: '这次车况早于恢复记录的时间或与它相同',
+};
+
+function recordStatus(car, status) {
+  const h = car.health || {};
+  if (car.problem === 'archive_unavailable' || status.archive_ready === false) {
+    return ['存储异常', '暂时无法保存记录。请检查「档案存储」的可用空间、平台配额和写入权限，保留原数据目录。', 'warning'];
+  }
+  if (status.problem === 'upstream_auth' || car.problem === 'upstream_auth') {
+    return ['登录失效', '请在管理台用原零跑子账号重新验证，无需删除配对。', 'warning'];
+  }
   if (!car.record && car.pause_reason && pauseReasons[car.pause_reason]) {
     return ['已自动关闭', pauseReasons[car.pause_reason], 'warning'];
   }
-  if (!car.record && !car.grants.mileage) {
-    return ['缺少权限', '请在零跑官方 App 给子账号共享里程权限，然后刷新状态。', 'warning'];
+  if (!car.grants.mileage || car.problem === 'forbidden' || car.problem === 'vehicle_unavailable') {
+    return ['核对授权', '请在零跑官方 App 确认已共享这辆车和里程权限，再点「刷新车辆列表」核对记录开关。', 'warning'];
+  }
+  if (!car.record) return ['未开启', '打开上方开关即可自动记录行程和充电，已有记录会保留。', 'idle'];
+  if (status.problem === 'rate_limited' || car.problem === 'rate_limited') {
+    return ['等待重试', '零跑暂时限制了请求。请等待后台自动重试，避免反复刷新或登录。', 'waiting'];
   }
   if (car.problem) {
-    return [car.record ? '需要处理' : '未开启', errors[car.problem] || errors.unavailable, 'warning'];
+    const reason = car.problem === 'upstream_unavailable' ? '暂时无法向零跑核对车辆列表。' :
+      readFailures[h.read_error] || '上次未能从零跑读取车况。';
+    return ['读取失败', reason + (h.retry_at || h.reading ? '' : '后台会自动重试。'), 'warning'];
   }
-  if (!car.record) return ['未开启', '开启后，即使手机不在线也能记录行程和充电。', 'idle'];
-  if (!car.collecting) return ['等待采集', '开关已开启，正在等待新的车况数据。', 'waiting'];
-  return [car.driving ? '行程中' : '采集中', '最近有效采样 ' + (car.last_sample ? when(car.last_sample) : '暂无'), 'active'];
+  if (h.delayed) return ['接收延迟', '后台已连续多个周期没收到车况。请检查服务运行状态和网络。', 'warning'];
+  if (h.sample === 'missing_time') return ['时间异常', '车况缺少有效时间，已跳过。请核对后端系统时间和官方 App 的更新时间。', 'warning'];
+  if (skipped[h.sample]) {
+    if (h.moving_or_charging) return ['车况未更新', skipped[h.sample] + '，行驶或充电记录可能不完整。', 'warning'];
+    return ['等待新数据', skipped[h.sample] + '。停车时可能长时间不更新，收到新车况后会自动记录。', 'waiting'];
+  }
+  if (!car.collecting || !car.last_sample) return ['等待采集', '开关已开启，正在等待新的车况数据。', 'waiting'];
+  return [car.driving ? '行程中' : '采集中', '最近有效采样 ' + when(car.last_sample), 'active'];
+}
+
+function gapHistory(car) {
+  if (!car.last_gap) return '';
+  const [start, end] = car.last_gap;
+  const resumed = car.last_sample >= end ? '此后已有有效采样。' : '此后尚未收到有效新样本。';
+  return '历史中断共 ' + car.gap_count + ' 次。最近一次' + (car.gap_reason === 'storage_error' ? '因写入失败，' : '') +
+    '从 ' + when(start) + ' 到 ' + when(end) + '，这段记录可能不完整。' + resumed;
+}
+
+function diagnosisLines(car, status, tone) {
+  const h = car.health || {}, lines = [];
+  if (h.reading) lines.push('后台正在读取车况，请稍后再诊断。');
+  if (h.retry_at && car.problem !== 'rate_limited' && status.problem !== 'rate_limited') {
+    lines.push('后台会自动重试，无需重新配对。');
+  }
+  if (car.record && (car.problem === 'unavailable' || car.problem === 'upstream_unavailable' ||
+      h.delayed || h.moving_or_charging && skipped[h.sample])) {
+    lines.push('先看零跑官方 App 的车况是否更新。若只有这里停更，' +
+      (isStudio() ? '请检查魔搭空间是否休眠或重启。' : '请检查容器是否重启，以及后端网络是否正常。'));
+  }
+  if (status.storage?.warnings?.includes('low_space')) lines.push('备份临时空间可能不足，请查看「档案存储」。');
+  if (car.record && status.problem && !['upstream_auth', 'rate_limited'].includes(status.problem) &&
+      !car.problem) lines.push(accountHint(status.problem));
+  if (tone === 'active' && !lines.length) lines.push('后台已保存车况。手机缺记录时，请核对所选车辆，在「我的 → 记录同步」点「立即同步」。');
+  return lines;
+}
+
+function samplingTimes(car, checkedAt) {
+  const h = car.health || {}, rows = node('dl', null, 'sampling-times');
+  const date = new Date(checkedAt).toDateString();
+  for (const [label, value] of [['车辆上报', car.reported_at], ['后端接收', car.received_at],
+    ['有效采样', car.last_sample], ...(h.failed_at ? [['上次失败', h.failed_at]] : []),
+    ...(h.retry_at ? [['预计重试', h.retry_at]] : [])]) {
+    const at = new Date(value);
+    const time = value && at.toDateString() === date ? at.toLocaleTimeString('zh-CN', { hour12: false }) : when(value);
+    rows.append(node('dt', label), node('dd', time));
+  }
+  return rows;
+}
+
+function historySummary(car) {
+  const skippedCount = car.unchanged ? '累计跳过 ' + car.unchanged + ' 次，含重复、过旧或缺少时间的车况，不代表连续失败。' : '';
+  const gaps = car.last_gap ? '历史中断 ' + car.gap_count + ' 次，' +
+    (car.last_sample >= car.last_gap[1] ? '最近一次中断后已有新数据。' : '最近一次中断后尚无新数据。') : '';
+  return skippedCount + gaps;
 }
 
 function updateRecordCount() {
@@ -554,7 +643,7 @@ function capacityDraft(form, saved = false) {
   };
 }
 
-function recordForm(car, draft) {
+function recordForm(car, draft, status, diagnose = false) {
   const title = car.name + ' · 尾号 ' + car.suffix;
   const card = node('form', null, 'card vehicle');
   card.dataset.vehicle = car.vehicle_ref;
@@ -562,7 +651,7 @@ function recordForm(car, draft) {
   const identity = node('div');
   identity.append(node('h3', title), node('small', [car.model !== car.name && car.model,
     car.shared ? '共享车辆' : '车主车辆'].filter(Boolean).join(' · ')));
-  const [state, hint, tone] = recordStatus(car);
+  const [state, hint, tone] = recordStatus(car, status);
   heading.append(identity, node('span', state, 'tag ' + tone));
   const choice = node('label', null, 'record-option');
   const record = node('input');
@@ -584,17 +673,13 @@ function recordForm(car, draft) {
   details.open = !!draft?.open;
   const summary = node('summary', '采集详情与电池容量 · ' + car.capacity + ' kWh');
   details.append(summary,
-    node('small', '车辆上报　' + (car.reported_at ? when(car.reported_at) : '暂无')),
-    node('small', '后端接收　' + (car.received_at ? when(car.received_at) : '暂无')),
-    node('small', '有效采样　' + (car.last_sample ? when(car.last_sample) : '暂无') + (car.record ? ' · 间隔 ' + car.interval + ' 秒' : '')),
-    ...(car.unchanged ? [node('small', '重复、过期或缺少时间的响应 ' + car.unchanged + ' 次，未计入有效采样。')] : []),
-    ...(car.problem === 'archive_unavailable' ? [node('small', '账本或档案暂时无法写入，请检查平台配额和存储权限。恢复后将记录中断。', 'warning')] : []),
-    ...(car.last_gap ? [node('small', '发现 ' + car.gap_count + ' 次采集中断。最近一次' +
-        (car.gap_reason === 'storage_error' ? '因写入失败，' : '') + '从 ' +
-        when(car.last_gap[0]) + ' 到 ' + when(car.last_gap[1]) + '，期间数据可能不完整。', 'warning')] : []),
-    ...(car.last_possible_gap ? [node('small', '检测到 ' + car.possible_gap_count + ' 次非正常结束。' +
-        '最近一次从 ' + when(car.last_possible_gap[0]) + ' 到 ' + when(car.last_possible_gap[1]) +
-        ' 缺少正常退出标记，采集可能中断，未计入已确认的中断。', 'warning')] : []));
+    ...(!diagnose ? [samplingTimes(car, status.checked_at)] : []),
+    ...(car.record ? [node('small', '当前采集间隔 ' + car.interval + ' 秒。')] : []),
+    ...(car.unchanged ? [node('small', '累计跳过 ' + car.unchanged + ' 次重复、过旧或缺少有效时间的车况。停车时重复收到相同车况很常见。')] : []),
+    ...(car.last_gap ? [node('small', gapHistory(car))] : []),
+    ...(car.last_possible_gap ? [node('small', '历史上有 ' + car.possible_gap_count + ' 次可能中断。最近一次从 ' +
+        when(car.last_possible_gap[0]) + ' 到 ' + when(car.last_possible_gap[1]) +
+        ' 缺少正常退出标记，未计入已确认的中断。')] : []));
   const options = node('div', null, 'row');
   const label = node('label', '可用电池容量（kWh）');
   const capacity = node('input');
@@ -611,10 +696,17 @@ function recordForm(car, draft) {
   const save = node('button', '保存容量', 'secondary');
   options.append(label, save);
   details.append(options, node('small', '容量仅用于估算后续能耗，不影响已有记录和手机设置。可填 1 到 300，最多两位小数。'));
-  card.append(heading, choice, hintText, stats, details);
-  if (car.last_gap || car.last_possible_gap) {
-    summary.textContent += ' · 有中断提示';
-  }
+  card.append(heading, choice);
+  if (diagnose) {
+    const result = node('div', null, 'diagnosis');
+    result.append(hintText);
+    for (const line of diagnosisLines(car, status, tone)) result.append(node('small', line));
+    result.append(samplingTimes(car, status.checked_at));
+    const history = historySummary(car);
+    if (history) result.append(node('small', history));
+    card.append(result);
+  } else card.append(hintText);
+  card.append(stats, details);
 
   // Send a single field so a capacity edit cannot switch recording on again.
   async function persist(field, value) {
@@ -640,7 +732,7 @@ function recordForm(car, draft) {
         render(status);
       } else {
         // Another vehicle may still be saving. Never replace its in-flight form.
-        const form = recordForm(saved, capacityDraft(card, matches && field === 'capacity'));
+        const form = recordForm(saved, capacityDraft(card, matches && field === 'capacity'), status);
         card.replaceWith(form);
         updateRecordCount();
         if (document.activeElement === document.body) {
@@ -652,7 +744,7 @@ function recordForm(car, draft) {
     } catch (error) {
       if (!card.isConnected || !admin) return;
       record.checked = car.record;
-      hintText.textContent = '暂时无法确认设置。当前显示上次的状态，请点「刷新状态」核对。';
+      hintText.textContent = '暂时无法确认设置。当前显示上次的状态，请点「刷新车辆列表」核对。';
       hintText.className = 'warning';
       report(errors[error.message] || hintText.textContent, true);
     } finally {
@@ -726,7 +818,7 @@ function renderDevices(status) {
         }
         if (needsLocation) description.append(node('small', '该车仅可发送目的地，需要位置权限。'));
         else if (!car || !car.grants.control || !car.grants.location) {
-          description.append(node('small', '部分权限暂不可用，请刷新状态并核对共享设置。'));
+          description.append(node('small', '部分权限暂不可用，请刷新车辆列表并核对共享设置。'));
         }
         row.append(actions);
       }
@@ -894,6 +986,39 @@ bind($('check-device'), 'click', async () => {
   report('发现新增授权，请核对手机编号和车辆。若手机仍在确认页，请完成确认。');
   $('devices-panel').scrollIntoView({ block: 'start' });
 });
+// Read the authenticated snapshot only. Rebuilding the pairing panel would clear a live code.
+bind($('diagnose'), 'click', async () => {
+  const note = $('diagnostic-status'), list = $('vehicles');
+  note.hidden = false;
+  if (list.querySelector('[aria-busy="true"]') || list.inert) {
+    note.textContent = '请等设置保存或车辆列表刷新完成，再点诊断。';
+    return;
+  }
+  const current = session, first = list.firstElementChild;
+  list.inert = true;
+  $('refresh').disabled = true;
+  note.textContent = '正在检查后台最近一次采集、共享权限和存储…';
+  try {
+    const status = await send('status');
+    if (first !== list.firstElementChild) return;
+    renderStorage(status.storage);
+    showArchiveState(status);
+    if (status.problem === 'upstream_auth') {
+      $('signin').hidden = false;
+      $('signin-title').textContent = '登录已失效，请用原子账号重新验证';
+    }
+    renderRecords(status, true);
+    note.textContent = '检查于 ' + when(status.checked_at) + ' · 未唤醒车辆';
+  } catch (error) {
+    if (!admin || session !== current || first !== list.firstElementChild) return;
+    note.textContent = error.message === 'rate_limited' ? '诊断请求过于频繁，请稍后再试。' :
+      '未取得最新状态，下方仍为上次结果。请检查网络和服务是否运行，再重新诊断。';
+  } finally {
+    list.inert = false;
+    $('refresh').disabled = false;
+  }
+});
+
 bind($('refresh'), 'click', async () => {
   if ($('vehicles').querySelector('[aria-busy="true"]')) {
     report('请等车辆设置保存后再刷新。');
@@ -903,7 +1028,7 @@ bind($('refresh'), 'click', async () => {
   report('正在刷新车辆和手机授权…');
   try {
     const status = await send('refresh');
-    report('已刷新车辆和手机授权。');
+    report('已刷新车辆列表和授权。车况由后台按间隔读取。');
     render(status);
   } finally { $('vehicles').inert = false; }
 });

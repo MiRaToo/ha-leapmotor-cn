@@ -38,7 +38,7 @@
     </section>
     <div id="dashboard" hidden>
       <div class="heading"><div><h1>车辆与设备</h1><div id="connection" class="caption"></div></div>
-        <button id="refresh" class="secondary">刷新状态</button>
+        <button id="refresh" class="secondary">刷新车辆列表</button>
       </div>
       <details id="backend-update" hidden>
         <summary><span id="update-title" aria-live="polite"></span></summary>
@@ -155,7 +155,7 @@
           <ol>
             <li>准备另一个已注册零跑的手机号作为子账号。</li>
             <li>车主在零跑官方 App 的车辆共享设置里，向这个手机号分享要记录的车。记录行程和充电需要里程权限，保存轨迹还需要定位权限。</li>
-            <li>用子账号确认已收到车辆共享，再回到这里登录。登录后未看到车辆时，点「刷新状态」。</li>
+            <li>用子账号确认已收到车辆共享，再回到这里登录。登录后未看到车辆时，点「刷新车辆列表」。</li>
           </ol>
         </details>
         <p><strong>有里程权限的新车会自动记录行程和充电。</strong>有定位权限时也会保存位置和轨迹。登录后可按车关闭。</p>
@@ -168,13 +168,14 @@
       <div class="columns">
         <div class="primary">
           <section class="panel" id="record-panel">
-            <h2>后台记录</h2>
+            <div class="split"><h2>后台记录</h2><button id="diagnose" class="secondary">一键诊断</button></div>
+            <small id="diagnostic-status" role="status" hidden></small>
             <p>有里程权限的新车默认开启。开关自动保存，关闭后保留已有记录。</p>
             <details class="help">
               <summary>手机没有记录，或提示「零跑档案暂不可用」？</summary>
               <ol>
-                <li>点「刷新状态」，核对车辆尾号和记录开关。显示「等待采集」代表开关已开，车辆还没有新的有效采样。</li>
-                <li>检查子账号的里程权限和下方「档案存储」。若提示写入失败，先检查可用空间和平台配额。恢复车辆共享后，按提示重新开启记录。</li>
+                <li>点「一键诊断」，按车辆尾号查看原因和下一步。诊断只读后台最新状态，不会唤醒车辆或修改设置。</li>
+                <li>没有看到车？请先在零跑官方 App 确认子账号已接受共享，再点「刷新车辆列表」。这个按钮只核对车辆和授权，不会让车立即上报。</li>
                 <li>手机上核对所连后端和车辆，进入「我的 → 记录同步」查看上次检查时间，点「立即同步」。旧版 App 也可在「账号与连接」点「检查连接」。</li>
                 <li>仍提示档案范围不一致？保留本机数据和备份，记下出错步骤、时间及两端版本。反馈前遮住地址、车架号和所有密文。</li>
               </ol>

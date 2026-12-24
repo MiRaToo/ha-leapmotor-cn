@@ -7,6 +7,57 @@ import { runInNewContext } from 'node:vm';
 
 const read = name => readFileSync(new URL('../static/' + name, import.meta.url), 'utf8');
 
+function diagnostics(studio = false) {
+  const context = {
+    document: { documentElement: { dataset: { studio: studio ? '1' : '0' } },
+      getElementById: () => ({ addEventListener() {} }),
+      createElement: () => ({ children: [], append(...nodes) { this.children.push(...nodes); } }) },
+    window: { addEventListener() {} },
+  };
+  runInNewContext(read('admin.js'), context);
+  return context;
+}
+
+test('a failed read is distinct from 347 skips and a past gap ending at the next sample', () => {
+  const { recordStatus, historySummary, diagnosisLines, samplingTimes } = diagnostics(true);
+  const at = t => Date.parse('2026-12-24T' + t);
+  const car = { record: true, grants: { mileage: true }, problem: 'unavailable',
+    reported_at: at('17:09:49'), received_at: at('17:16:57'), last_sample: at('17:12:10'),
+    unchanged: 347, gap_count: 7, last_gap: [at('14:29:59'), at('17:12:10')] };
+  const status = { checked_at: at('17:21:00'), archive_ready: true };
+  assert.equal(recordStatus(car, status)[0], '读取失败');
+  assert.match(diagnosisLines(car, status, 'warning').join(''), /检查魔搭空间/);
+  assert.match(historySummary(car), /347.*不代表连续失败.*7 次.*已有新数据/);
+  assert.deepEqual(Array.from(samplingTimes(car, status.checked_at).children, e => e.textContent),
+    ['车辆上报', '17:09:49', '后端接收', '17:16:57', '有效采样', '17:12:10']);
+  car.problem = '';
+  car.collecting = true;
+  assert.equal(recordStatus(car, status)[2], 'active');
+  car.health = { sample: 'repeated' };
+  assert.equal(recordStatus(car, status)[2], 'waiting');
+  car.health.moving_or_charging = true;
+  assert.equal(recordStatus(car, status)[2], 'warning');
+  car.last_sample = at('14:29:59');
+  assert.match(historySummary(car), /尚无新数据/);
+});
+
+test('diagnosis offers distinct actions for login, grants, rate limit, write and transport failures', () => {
+  const { recordStatus, diagnosisLines } = diagnostics();
+  const car = { record: true, grants: { mileage: true }, problem: 'unavailable', health: { read_error: 'empty' } };
+  assert.match(recordStatus(car, {})[1], /没有可用车况/);
+  assert.match(diagnosisLines(car, {}, 'warning').join(''), /容器/);
+  assert.match(recordStatus(car, { problem: 'upstream_auth' })[1], /重新验证/);
+  assert.match(recordStatus(car, { problem: 'rate_limited' })[1], /避免反复刷新/);
+  assert.match(recordStatus(car, { archive_ready: false })[1], /写入权限/);
+  car.problem = '';
+  car.health = { delayed: true };
+  assert.equal(recordStatus(car, {})[0], '接收延迟');
+  car.record = false;
+  assert.equal(recordStatus(car, {})[0], '未开启');
+  car.grants.mileage = false;
+  assert.match(recordStatus(car, {})[1], /刷新车辆列表/);
+});
+
 test('storage estimates use real backup sizes and handle missing, declining and over-limit data', () => {
   let values, warnings;
   const context = {

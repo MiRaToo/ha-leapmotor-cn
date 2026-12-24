@@ -102,6 +102,14 @@ footer{padding-top:28px;padding-bottom:42px;font-size:13px;color:var(--muted)}
 .vehicle .waiting{color:var(--brand)}
 .vehicle details{padding-top:0;margin:0;border:0;font-size:14px}
 .vehicle summary{padding-top:12px;min-height:38px;font-weight:500}
+#diagnostic-status{margin-top:8px;color:var(--brand)}
+.diagnosis{margin-top:6px;padding:12px 14px;border-radius:12px;background:var(--paper);overflow-wrap:anywhere}
+.diagnosis small:first-child{font-size:14px;font-weight:600;color:var(--ink)}
+.diagnosis small+small{margin-top:7px}
+.sampling-times{display:grid;grid-template-columns:auto minmax(0,1fr);gap:3px 10px;margin:10px 0;color:var(--muted);font-size:13px}
+.sampling-times dd{margin:0;text-align:right;color:var(--ink);font-variant-numeric:tabular-nums}
+.diagnosis .sampling-times{border-top:1px solid var(--line);padding-top:9px}
+#diagnose{background:var(--soft);border-color:transparent}
 .vehicle .row+small{margin-top:10px}
 .record-option{display:flex;gap:12px;align-items:center;justify-content:space-between;cursor:pointer;min-height:44px;margin:10px 0 0}
 .record-option input[type=checkbox]{appearance:none;position:relative;background:var(--muted);height:26px;width:46px;border:none;border-radius:20px;cursor:pointer}

@@ -350,6 +350,7 @@ class Runtime:
                 self.lock.close()
 
     def status(self):
+        checked_at = now_ms()
         vehicles = []
         for ref, collector in self.vehicles.items():
             if collector.options.get("removed"):
@@ -367,6 +368,7 @@ class Runtime:
                 "grants": projection["grants"],
                 "pairing_scopes": sorted(pairing_scopes(projection)),
                 "control_requires_location": projection["commandRights"] == [str(COMMANDS["navigation"])],
+                "health": collector.recording_health(checked_at),
                 "received_at": collector.app_received_at,
                 "interval": collector.interval(), "trips": len(collector.trips.trips),
                 "reported_at": collector.app_reported_at, "last_sample": collector.sampling.get("last_at"),
@@ -387,7 +389,8 @@ class Runtime:
                 "scenario_started_at": int((self.db.read("scenario_start") or 0) * 1000) or None,
                 "problem": "upstream_auth" if self.db.read("reauth") else
                 "rate_limited" if self.account.blocked else self.problem,
-                "archive_ready": self.archive.ready, "storage": storage_health(self.db, now_ms()),
+                "checked_at": checked_at, "archive_ready": self.archive.ready,
+                "storage": storage_health(self.db, checked_at),
                 "vehicles": vehicles, "devices": self.db.devices(),
                 "public_url": self.config.public_url, "protocol_version": 1}
 

@@ -46,6 +46,14 @@ class _StandaloneTrips(TripRecorder):
         return not self._collector.interrupted and super().can_finish_current(st)
 
 
+class _StateReadError(AppError):
+    """Keep the phone protocol unchanged. Only the admin sees this coarse category."""
+
+    def __init__(self, reason):
+        super().__init__("unavailable")
+        self.reason = reason
+
+
 class Collector:
     """One VIN. Vehicle state and statistics stay available with recording disabled."""
 
@@ -64,6 +72,9 @@ class Collector:
         self._poll = asyncio.Lock()
         self.app_frame_in_flight = False
         self._last_failure_at = 0.0
+        self._read_error = ""
+        self._failed_at = None
+        self._sample_result = ""
         self._energy_lock = asyncio.Lock()
         self._week = {}
         self.state = None
@@ -126,6 +137,31 @@ class Collector:
         return bool(self.options["record"] and self.state and self.last_update_success
                     and not self.sampling.get("paused") and not self.record_problem
                     and not self.session_problem and not self._pending_pause)
+
+    def recording_health(self, now):
+        """Read-only admin snapshot. Never refresh credentials or request a car frame."""
+        enabled = self.options["record"]
+        retry = None
+        blocked = self.runtime.account.blocked
+        if enabled and not self.app_frame_in_flight and (blocked or self.car_state_problem and self.runtime.can_poll):
+            # Both the account cooldown and the per-car backoff must expire.
+            due = now + int((self._next - time.monotonic()) * 1000)
+            if blocked:
+                due = max(due, int(self._rate_limited_until * 1000))
+            if due > now:
+                retry = due
+        # A newly enabled recorder may still have an old frame from an earlier manual read.
+        receipt = self.app_received_at or 0
+        if self.sampling.get("pause_reason") == "waiting":
+            receipt = max(receipt, self.sampling.get("watermark") or 0)
+        delayed = bool(enabled and receipt and now - receipt > self._gap_limit_ms(self.interval()))
+        return {
+            "read_error": self._read_error, "failed_at": self._failed_at,
+            "retry_at": retry, "reading": self.app_frame_in_flight,
+            "delayed": delayed, "sample": self._sample_result,
+            "moving_or_charging": bool(self.trips.active or self.charges.active or
+                                       self._driving() or (self.state and self.state.charging)),
+        }
 
     def publish_grants(self, vehicle):
         """Publish changes synchronously, including while an older state request is in flight."""
@@ -467,9 +503,14 @@ class Collector:
     async def resume(self):
         await self.recover_interruption(time.time())
         self.runtime.db.write({self.running_key: True})
+        self._sample_result = ""
         self.sampling.update(paused=True, pause_reason="waiting", watermark=now_ms())
         self._save_health()
         await self.flush_records()
+
+    @staticmethod
+    def _gap_limit_ms(interval):
+        return max(300, 3 * interval) * 1000
 
     async def check_gap(self, now):
         last = self.sampling.get("last_at")
@@ -481,7 +522,7 @@ class Collector:
             return
         gap = int(now * 1000) - last
         interval = self.sampling.get("interval", self.interval())
-        if gap > max(300, 3 * interval) * 1000:
+        if gap > self._gap_limit_ms(interval):
             self.sampling.update(gaps=self.sampling.get("gaps", 0) + 1,
                                  gap_start=last, gap_end=int(now * 1000), gap_reason="sample_gap")
             # Do not attribute unobserved mileage, energy or positions to either side of the gap.
@@ -491,7 +532,7 @@ class Collector:
     async def capture(self, state, now, *, location):
         await self.recover_interruption(now)
         try:
-            await finish_write(self._capture(state, now, location=location))
+            self._sample_result = await finish_write(self._capture(state, now, location=location))
             self.record_problem = self._pending_pause
         except Exception:
             await self._storage_failure(now)
@@ -507,7 +548,7 @@ class Collector:
         stamp = reported or collected
         watermark = self.sampling.get("watermark")
         if watermark and stamp <= watermark:
-            return
+            return "before_resume" if stamp else "missing_time"
         st = state if location else _without_location(state)
         observation = await self.archive(
             "ingest", self.sync_vehicle_id, st.raw_layout, {**st.native_raw, **(
@@ -520,7 +561,11 @@ class Collector:
             self.sampling.update(unchanged=self.sampling.get("unchanged", 0) + 1)
             self._save_health()
             await self.flush_records()
-            return
+            if not stamp:
+                return "missing_time"
+            if stamp == self.sampling.get("vehicle_at"):
+                return "repeated"
+            return "older" if stamp < self.sampling.get("vehicle_at", 0) else "expired"
         before = self._last_completed()
         self.trips.process(st, now=now, reev=self.reev,
                            c10=api.is_c10(self.vehicle.car_type, self.vehicle.series_name))
@@ -530,6 +575,7 @@ class Collector:
                              paused=False, pause_reason="", watermark=None)
         self._save_health()
         await self._commit_links(self._links(before, observation), accepted_sample=True)
+        return "accepted"
 
     def _current(self, vehicles):
         match = next((v for v in vehicles if v.vin == self.vin), None)
@@ -562,7 +608,10 @@ class Collector:
                 self.runtime.account.rate_limited()
             if api.is_auth_error(response) or api.is_signature_error(response):
                 raise AppError("upstream_auth")
-            require(st.raw and st.resp_code in (0, 200, None), "unavailable")
+            if st.resp_code not in (0, 200, None):
+                raise _StateReadError("network" if st.resp_code == -1 else "rejected")
+            if not st.raw:
+                raise _StateReadError("empty")
             for vin in (st.vin, st.source_vin, st.raw.get("vin")):
                 require(not vin or str(vin).strip().upper() == self.vin, "vehicle_unavailable")
             require(self.runtime.vehicles.get(self.ref) is self, "vehicle_unavailable")
@@ -593,6 +642,10 @@ class Collector:
                 await self.finish_pending_pause()
                 self.last_update_success = False
                 self.car_state_problem = exc.code if isinstance(exc, AppError) else "unavailable"
+                self._failed_at = now_ms()
+                self._read_error = (exc.reason if isinstance(exc, _StateReadError) else
+                                    "timeout" if isinstance(exc, TimeoutError) else
+                                    "network" if isinstance(exc, ConnectionError) else "")
                 self._failures = min(self._failures + 1, 6)
                 self._next = time.monotonic() + max(self.interval(), 15 * 2**self._failures)
                 if self.options["record"]:
@@ -615,6 +668,8 @@ class Collector:
             self.last_update_success = True
             self._completed = time.monotonic()
             self.car_state_problem = ""
+            self._failed_at = None
+            self._read_error = self._sample_result = ""
             self._failures = 0
             # Freshness starts at publication, not after archive and ledger I/O.
             self._next = self._completed + self.interval()
