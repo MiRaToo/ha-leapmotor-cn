@@ -359,6 +359,14 @@ def test_ha_recording_baseline_accepts_only_fresh_advancing_measurements():
     assert clock.last_sample_at == now + 7_000
 
 
+def test_vehicle_model_signals_preserve_missing_doors(host):
+    state = host.call("state")
+    assert state["doorOpen"] == [None] * 4 and state["windshieldDefrost"] is None
+    host.state.raw.update({"1277": 1, "1278": 0, "1279": "1", "1280": 255, "1945": True})
+    state = host.call("state")
+    assert state["doorOpen"] == [True, False, True, None] and state["windshieldDefrost"] is True
+
+
 def test_minimal_state_isolated_and_strict_identifiers(host):
     assert host.call("info")["protocol_version"] == 1
     for op in ("checkin", "control/raw", "car_call", "bluetooth/key", "login"):
@@ -1617,3 +1625,20 @@ def test_slow_foreground_authorization_cannot_reopen_a_departed_or_revoked_view(
         assert not host.refreshes and not host.app_views.active
 
     asyncio.run(run())
+
+
+def test_powertrain_setting_requires_current_grant_and_matching_preference(host):
+    saved = ["auto"]
+    host.energy_pref = lambda: saved[-1]
+    host.set_powertrain = saved.append
+    args = {"preference": "bev", "expected": "auto"}
+    assert host.call("settings/powertrain", args) == {"preference": "bev"}
+    assert host.call("vehicles")[0]["declaredPowertrain"] == "bev"
+    for change in ({"preference": "reev"}, {"preference": "typo"}, {"vin": VIN}):
+        with pytest.raises(AppError):
+            host.call("settings/powertrain", {**args, **change})
+    host.allow("state", "mileage")
+    assert not host.call("vehicles")[0]["powertrainWritable"]
+    with pytest.raises(AppError):
+        host.call("settings/powertrain", {"preference": "reev", "expected": "bev"})
+    assert saved == ["auto", "bev"]

@@ -204,3 +204,163 @@ def test_ha_lan_real_invitation_full_grant_and_restart(fixture, family):
         reply = await rpc(manager,token,"bluetooth/complete",phone.request(receipt))
         assert phone.read(reply)["vin"]==VIN and provider.calls==["prepare","synchronize"]
     asyncio.run(run())
+
+
+async def recovery_status(lab):
+    return await lab.call("status", {"vehicle_ref": REF, "recovery": "manual-v1"})
+
+
+async def recovery_approval(lab, offer, purpose="enroll"):
+    return await lab.call("authorize", dict(vehicle_ref=REF, purpose=purpose, request_id=str(uuid4()),
+                                            grant_id=offer["grant_id"], recovery_id=offer["recovery_id"]))
+
+
+@pytest.mark.parametrize("stage", ["active", "submitted", "sealed", "continued"])
+def test_upgrade_manual_recovery_only_once_per_registration(tmp_path, stage):
+    import sqlite3
+
+    async def run():
+        lab = Lab(tmp_path)
+        approval = await lab.approve()
+        await lab.call("complete", lab.phone.request(approval))
+        # Simulate a legacy journal. No key was saved by this installation.
+        with sqlite3.connect(tmp_path / "commands.sqlite") as db:
+            db.execute("UPDATE phone_enrollments SET stage=?", (stage,))
+        lab.service = lab.create()
+        old = await lab.call("status")
+        assert "recovery" not in old and old["enrollment"] == "unsupported"
+        offer = await recovery_status(lab)
+        assert offer["recovery"] == stage and offer["continuation"] == "available"
+        with pytest.raises(AppError):
+            await lab.approve()
+        with pytest.raises(AppError):
+            await recovery_approval(lab, offer, "continue")
+        assert lab.provider.calls.count("synchronize") == 1
+        approved = await recovery_approval(lab, offer)
+        with pytest.raises(AppError):
+            await recovery_approval(lab, offer)
+        request = lab.phone.request(approved)
+        results = await asyncio.gather(lab.call("complete", request), lab.call("complete", request),
+                                       return_exceptions=True)
+        assert sum(isinstance(r, AppError) for r in results) == 1
+        assert "activation" in lab.phone.read(next(r for r in results if isinstance(r, dict)))
+        assert lab.provider.calls.count("synchronize") == 2
+        with pytest.raises(AppError):
+            await recovery_approval(lab, offer)
+        before_continue = await recovery_status(lab)
+        assert before_continue["recovery"] == "sealed"
+        continued = await lab.approve("continue")
+        assert "activation" not in lab.phone.read(await lab.call("complete", lab.phone.request(continued)))
+        assert (await recovery_status(lab))["recovery"] == "continued"
+        with pytest.raises(AppError):
+            await recovery_approval(lab, before_continue)
+        assert lab.provider.calls.count("synchronize") == 2
+
+    asyncio.run(run())
+
+
+def test_unknown_delivery_then_denial_does_not_drop_prior_record(tmp_path):
+    async def run():
+        lab = Lab(tmp_path)
+        lab.provider.problem = "delivery_unknown"
+        with pytest.raises(AppError):
+            await lab.call("complete", lab.phone.request(await lab.approve()))
+        lab.service = lab.create()
+        offer = await recovery_status(lab)
+        assert offer["recovery"] == "submitted"
+        lab.provider.problem = "forbidden"
+        with pytest.raises(AppError):
+            await lab.call("complete", lab.phone.request(await recovery_approval(lab, offer)))
+        fresh = await recovery_status(lab)
+        assert fresh["recovery"] == "submitted" and fresh["recovery_id"] != offer["recovery_id"]
+        lab.provider.problem = None
+        await lab.call("complete", lab.phone.request(await recovery_approval(lab, fresh)))
+        assert (await recovery_status(lab))["recovery"] == "sealed"
+    asyncio.run(run())
+
+
+def test_replacement_only_after_previous_installation_is_revoked(tmp_path):
+    async def run():
+        lab = Lab(tmp_path)
+        await lab.call("complete", lab.phone.request(await lab.approve()))
+        old = lab.binding
+        lab.phone = Handset()
+        lab.binding = replace(old, phone_key=lab.phone.key, device_id="phone-B")
+        assert (await recovery_status(lab))["reason"] == "phone_already_bound"
+        registered = True
+
+        async def exists(target):
+            return registered
+
+        lab.service._phones.phone_registered = exists
+        assert (await recovery_status(lab))["reason"] == "phone_already_bound"
+        registered = False
+        offer = await recovery_status(lab)
+        assert offer["recovery"] == "transfer" and offer["continuation"] == "unsupported"
+        request = lab.phone.request(await recovery_approval(lab, offer))
+        registered = True
+        with pytest.raises(AppError):
+            await lab.call("complete", request)
+        assert lab.provider.calls.count("synchronize") == 1
+        registered = False
+        await lab.call("complete", request)
+        assert lab.provider.calls.count("synchronize") == 2
+        assert (await recovery_status(lab))["recovery"] == "sealed"
+        lab.binding = old
+        assert (await lab.call("status"))["reason"] == "phone_already_bound"
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("days", [0, 4])
+def test_vehicle_validity_does_not_extend_share_or_replay_legacy_grants(tmp_path, days):
+    async def run():
+        from time import time
+        lab = Lab(tmp_path)
+        now = int(time()*1000)
+        expiry = now + days*86_400_000 if days else 0
+        lab.host.vehicle.raw["expireTime"] = expiry
+        expected = expiry or 253_402_300_799_000
+        legacy = await lab.call("status")
+        assert now < legacy["valid_until"] <= now + 86_400_000
+        params = dict(vehicle_ref=REF, validity="vehicle-v1")
+        status = await lab.call("status", params)
+        assert status["valid_until"] == expected
+        assert legacy["grant_id"] == status["grant_id"]
+        with pytest.raises(AppError):
+            await lab.call("status", dict(params, validity="unknown"))
+        approval = await lab.call("authorize", dict(params, purpose="enroll", request_id=str(uuid4()),
+                                                    grant_id=status["grant_id"]))
+        assert approval["valid_until"] == expected
+        assert approval["expires_at"] <= now + 60_000
+        sealed = lab.phone.read(await lab.call("complete", lab.phone.request(approval)))
+        assert sealed["valid_until"] == expected and sealed["share_until"] == expiry
+        assert lab.provider.calls.count("synchronize") == 1
+        if days:
+            lab.host.vehicle.raw["expireTime"] = now - 1000
+            with pytest.raises(AppError):
+                await lab.call("status", params)
+    asyncio.run(run())
+
+
+def test_optional_vehicle_hints_only_in_sealed_activation(tmp_path):
+    async def run():
+        lab = Lab(tmp_path)
+        profile = {"protocolMinor": 9, "calibration": "69;1.00;04;21"}
+
+        async def enroll(*args):
+            return dict(profile, only_a_fixture="synthetic-data-not-a-key")
+
+        lab.provider.enroll = enroll
+        receipt = await lab.approve()
+        reply = await lab.call("complete", lab.phone.request(receipt))
+        pending = lab.phone.read(reply)
+        assert profile.items() <= pending["activation"].items()
+        assert not profile.keys() & pending.keys()
+        lease = await lab.approve("continue")
+        continued = lab.phone.read(await lab.call("complete", lab.phone.request(lease)))
+        assert "activation" not in continued and not profile.keys() & continued.keys()
+        stored = (tmp_path / "commands.sqlite").read_bytes()
+        for field in (*profile.keys(), profile["calibration"]):
+            assert field.encode() not in stored
+
+    asyncio.run(run())

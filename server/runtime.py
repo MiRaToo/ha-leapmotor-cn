@@ -13,6 +13,7 @@ from .updates import Updates
 from .backup import backup_marker, snapshot, storage_health
 from .collector import Collector
 from .leap.app_journal import Journal
+from .leap.const import MIN_DRIVING_POLL_SECONDS, MIN_POLL_SECONDS
 from .leap.app_phone_cloud import CloudPhoneProvider
 from .leap.app_models import (AppError, Binding, COMMANDS, SCOPES, fields, now_ms, project_vehicle,
                               recording_pause_reason, require, uuid)
@@ -27,6 +28,18 @@ class _AccessVehicle:
     vin: str
 
 
+def _intervals(values):
+    """Validate the complete schedule before changing any active timer."""
+    fields(values, ("driving", "parked", "charging", "viewing"))
+    parked, charging = values["parked"], values["charging"]
+    driving, viewing = values["driving"], values["viewing"]
+    require(type(parked) is int and MIN_POLL_SECONDS <= parked <= 3600)
+    require(type(driving) is int and MIN_DRIVING_POLL_SECONDS <= driving <= parked)
+    require(charging is None or type(charging) is int and MIN_POLL_SECONDS <= charging <= 3600)
+    require(viewing is None or type(viewing) is int and MIN_DRIVING_POLL_SECONDS <= viewing <= 3600)
+    return dict(values)
+
+
 class Runtime:
     def __init__(self, config: Config):
         self.config = config
@@ -34,6 +47,10 @@ class Runtime:
         try:
             check_installation(config)
             self.db = Database(config, recorder_io=True)
+            self.intervals = _intervals(self.db.read("poll_intervals", {
+                "driving": config.driving_seconds, "parked": config.parked_seconds,
+                "charging": None, "viewing": None,
+            }))
             self.account = Account(self.db)
             self.records = Records(self.db)
             self.archive = ProtectedArchive(config.directory / "archive.sqlite", config.key)
@@ -42,7 +59,8 @@ class Runtime:
             self.updates = Updates(config)
             self.service = AppService(self.db.instance, path, self.resolve, journal=journal,
                                       deployment=self.updates.deployment, managed_updates=self.updates.managed,
-                                      phone_provider=CloudPhoneProvider(), resolve_access=self.resolve_access)
+                                      phone_provider=CloudPhoneProvider(), resolve_access=self.resolve_access,
+                                      phone_registered=self._phone_registered)
         except BaseException:
             self.lock.close()
             raise
@@ -206,11 +224,16 @@ class Runtime:
         self.problem = "" if available else "vehicle_unavailable"
         self._wake.set()
 
+    async def _phone_registered(self, target):
+        from .leap.app_journal import fingerprint
+        rows = self.db.connection.execute("SELECT phone_key FROM device_phone_keys")
+        return any(fingerprint([row[0]]) == target for row in rows)
+
     async def resolve(self, token):
         result = self.db.resolve(token, self.vehicles)
         # An existing phone is still authorized while startup waits for the network.
         if not result and not self.vehicles and self.problem in (
-                "unavailable", "upstream_unavailable", "rate_limited", "upstream_auth", "forbidden", "vehicle_unavailable"):
+                "unavailable", "upstream_unavailable", "rate_limited", "waf_blocked", "upstream_auth", "forbidden", "vehicle_unavailable"):
             raise AppError(self.problem)
         return result
 
@@ -228,7 +251,7 @@ class Runtime:
     @property
     def can_poll(self):
         return bool(not self._maintenance and not self._stopping and self.account.client
-                    and not self.account.blocked and not self.db.read("reauth"))
+                    and not self.account.blocked and not self.account.waf_stage and not self.db.read("reauth"))
 
     def _schedule_vehicle(self, car, *, repair=False):
         """One scheduled operation per VIN. A slow sibling must not own the loop."""
@@ -288,7 +311,7 @@ class Runtime:
                             default=time.monotonic() + 60)
             if not self.vehicles and self.account.client:
                 next_poll = min(next_poll, self._next_list)
-            delay = 60 if self.account.blocked or self.db.read("reauth") else max(
+            delay = 60 if self.account.blocked or self.account.waf_stage or self.db.read("reauth") else max(
                 1, min(60, next_poll - time.monotonic()))
             if not self._stopping:
                 with suppress(TimeoutError):
@@ -344,6 +367,7 @@ class Runtime:
                 self.lock.close()
 
     def status(self):
+        checked_at = now_ms()
         vehicles = []
         for ref, collector in self.vehicles.items():
             if collector.options.get("removed"):
@@ -361,6 +385,7 @@ class Runtime:
                 "grants": projection["grants"],
                 "pairing_scopes": sorted(pairing_scopes(projection)),
                 "control_requires_location": projection["commandRights"] == [str(COMMANDS["navigation"])],
+                "health": collector.recording_health(checked_at),
                 "received_at": collector.app_received_at,
                 "interval": collector.interval(), "trips": len(collector.trips.trips),
                 "reported_at": collector.app_reported_at, "last_sample": collector.sampling.get("last_at"),
@@ -374,14 +399,18 @@ class Runtime:
                              if collector.sampling.get("gap_end") else None,
                 "charges": len(collector.charges.sessions), "driving": bool(collector.trips.active),
                 "problem": ("archive_unavailable" if collector.interrupted else
+                            "waf_blocked" if self.account.waf_stage and collector.options["record"] else
                             collector.car_state_problem or collector.record_problem),
             })
         return {**self.updates.status(), "simulated": self.config.simulation, "signed_in": bool(self.account.client),
                 "scenario": self.config.scenario if self.config.simulation else None,
                 "scenario_started_at": int((self.db.read("scenario_start") or 0) * 1000) or None,
                 "problem": "upstream_auth" if self.db.read("reauth") else
+                "waf_blocked" if self.account.waf_stage == "vehicle_list" else
                 "rate_limited" if self.account.blocked else self.problem,
-                "archive_ready": self.archive.ready, "storage": storage_health(self.db, now_ms()),
+                "intervals": self.intervals.copy(),
+                "checked_at": checked_at, "archive_ready": self.archive.ready,
+                "storage": storage_health(self.db, checked_at),
                 "vehicles": vehicles, "devices": self.db.devices(),
                 "public_url": self.config.public_url, "protocol_version": 1}
 
@@ -395,6 +424,13 @@ class Runtime:
         if method == "revoke":
             return self.db.revoke(params)
         async with self._admin:
+            if method == "intervals":
+                schedule = _intervals(params)
+                self.db.write({"poll_intervals": schedule})
+                self.intervals = schedule
+                for car in self.vehicles.values():
+                    car.reschedule()
+                return self.status()
             if method in EDITABLE_SCOPES:
                 fields(params, ("device_id", "vehicle_ref", "enabled"))
                 device_id = uuid(params["device_id"])

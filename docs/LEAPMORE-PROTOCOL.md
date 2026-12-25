@@ -50,7 +50,7 @@
 
 完整连接下，App 在前台并已选定车辆时，为普通 `state` 请求增加随机的 `view_id`（UUID），约每 6 秒沿用一次。首页、空调、记录、设置等页面共用同一标识。手机开启本机记录且原生记录器已接管时，由记录器随采样续期，界面直接使用其结果。每部手机在进入后台、换车或断开连接时，用 `state`、`vehicle_ref` 和 `end_view`（原 UUID）结束自己的查看。结束请求只更新定时器，不返回车况。断网时，每次查看在最后一次续期后 18 秒失效，迟到的续期不会重新开启已结束的查看。
 
-同车多端共用原有调度。停车时前台采样目标为 6 秒，离开后恢复车辆本身的行驶、短停、出发或停车策略，限流和故障退避优先。后台记录开关保持不变。仅记录设备不能调用 `state`。旧服务返回 `invalid_format` 或 `unsupported` 时，App 去掉查看字段重试一次只读请求。手机手动刷新和指令前检查仍可主动查询。采样成功不代表车辆产生了新上报。
+同车多端共用原有调度。查看续期本身不会额外触发云端请求。行驶、准备出发和短停按行驶间隔采集（默认 6 秒）。驻车或充电时取当前间隔与手机查看间隔中较短的一个，手机查看默认跟随行驶间隔。离开后恢复车辆本身的行驶、短停、出发或停车策略，限流和故障退避优先。后台记录开关保持不变。仅记录设备不能调用 `state`。旧服务返回 `invalid_format` 或 `unsupported` 时，App 去掉查看字段重试一次只读请求。手机手动刷新和指令前检查仍可主动查询。采样成功不代表车辆产生了新上报。
 
 - 管理页面初次完整配对预选车况、位置、里程、媒体、控车、蓝牙资格查询及符合条件的蓝牙钥匙申请权限。协议按管理员提交的范围授权。缺少安装公钥时不授予钥匙申请权限，登记公钥也不会触发签发。显式只读、历史专用连接和已有设备不会自动扩大。管理员可在 HA 车辆配置或独立服务管理页对已有完整连接按车开启或收回 `control`、`location` 和 `media`。登记和令牌保持不变。权限收窄导致进行中的请求中止时，服务返回 `forbidden`。设备身份或令牌失效才应要求重新连接。
 - 非历史连接的 `backendAccess.control` 可选，仅说明管理员对本机的选择。实际控车同时检查 `grants.control`、`commandRights`、状态和操作能力。不可根据新字段或控车默认项推断授权。缺少该字段时按老版本处理。历史连接始终禁止后端控车。
@@ -63,7 +63,7 @@
 - `vehicles` 提供车辆基本信息、`grants`、`commandRights`、`abilities`、`abilitySource`、`hvac`、`backendAccess` 等。手机必须结合当前权限显示入口。通过 `capabilities` 进一步判断动作是否可用及原因。部分授权不会获得完整车辆能力。
 - 有里程授权时可附带 `recording`。字段 `enabled` 表示自动记录配置，`collecting` 表示当前能否确认正在采集，`archiveReady` 表示本车档案可用。`lastSampleAt` 是最近一次有效新增观测在后端的接收时间，`gapCount` 是已检测的采集中断数。无法确认用 null。可选错误 `problem` 只允许 upstream_auth、rate_limited、archive_unavailable、unavailable 或 null。独立后端在自动关闭记录后可附带 `pauseReason`，仅在 `enabled=false` 时有效。取值为 `forbidden`（失去里程权限）、`vehicle_unavailable`（车辆不可用）或 `logout`（退出账号）。旧服务缺少 recording 时请保留未知状态。
 - `state` 接受可选布尔 `refresh`。返回车端原始上报 `reportedAt`、旧车采集回退 `recordingFallbackAt`、车况时间 `updatedAt`、服务接收 `receivedAt` 和位置、里程、控制可见性。新协议的时间戳以 UTC 毫秒计。未知测量使用 null，明确的零仍然有效。位置和里程权限变化后不得使用旧缓存补齐。
-- `bluetooth/status` 只接受 `vehicle_ref`，需要本机对该车同时具备 `state` 和 `bluetooth` 权限。响应示例为 `{"enrollment":"unsupported","reason":"device_binding_unverified","continuation":"unsupported","door_access":"allowed"}`。本机未获 `control` 时，`door_access` 为 `not_paired`。已获 `control` 但当前车辆权限中缺少门锁指令 110 时为 `not_granted`，包含时为 `allowed`。旧服务缺少新字段时请保留未知状态。此查询仅反映当次权限，不能用作授权凭据，不签发或续用蓝牙钥匙，也不返回账号、设备标识、密钥或车架号。具备完整授权的 Android 和 iOS 设备 可能收到 `paired-android-v1` 申请选项，详见下文。
+- `bluetooth/status` 默认只传 `vehicle_ref`，支持手动恢复的设备还可显式请求恢复状态（见下方蓝牙钥匙授权），需要本机对该车同时具备 `state` 和 `bluetooth` 权限。响应示例为 `{"enrollment":"unsupported","reason":"device_binding_unverified","continuation":"unsupported","door_access":"allowed"}`。本机未获 `control` 时，`door_access` 为 `not_paired`。已获 `control` 但当前车辆权限中缺少门锁指令 110 时为 `not_granted`，包含时为 `allowed`。旧服务缺少新字段时请保留未知状态。此查询仅反映当次权限，不能用作授权凭据，不签发或续用蓝牙钥匙，也不返回账号、设备标识、密钥或车架号。具备完整授权的 Android 和 iOS 设备 可能收到 `paired-android-v1` 申请选项，详见下文。
 - `diagnostics/read_identity` 只读取身份关系和区域提示。
 
 ## 控车和结果
@@ -154,9 +154,17 @@
 
 1. **配对**　发码人针对所选车辆明确授予 `state`、`control`、`bluetooth` 和 `bluetooth_key`。手机通过 Android Keystore 或 iOS 钥匙串生成安装密钥，在配对时登记公钥。历史专用连接、旧配对和仅查询授权不能申请。完整授权才可能在 `info.bluetooth_enrollment` 中看到协议名。按车能力以 `bluetooth/status` 为准。
 2. **核验**　后端检查配对设备、当前零跑会话、车辆、角色、共享期限和门锁指令 110。状态查询不会申请或延期。按车返回 `delegation`、`grant_id`、`valid_until`、`door_access`、`enrollment` 和 `continuation`，只表示可尝试的操作。换机、换车、改绑或权限改变时不能沿用原回执。
-3. **申请**　手机在用户确认后调用 `bluetooth/authorize`，提交 `vehicle_ref`、`request_id`、`grant_id` 和 `purpose`。用途只允许首次申请 `enroll` 或原机续用 `continue`。返回用途、请求与授权引用、一次性 `receipt_id`、回执期限 `expires_at` 和授权期限 `valid_until`。时间为 UTC 毫秒，回执有效期最多 50 秒。超时必须重新核对状态。
+3. **申请**　手机在用户确认后调用 `bluetooth/authorize`，提交 `vehicle_ref`、`request_id`、`grant_id` 和 `purpose`。用途只允许申请（首次或手动恢复）`enroll` 或原机续用 `continue`。返回用途、请求与授权引用、一次性 `receipt_id`、回执期限 `expires_at` 和授权期限 `valid_until`。时间为 UTC 毫秒，回执有效期最多 50 秒。超时必须重新核对状态。
 4. **本机确认**　原生端向 `bluetooth/complete` 提交原请求字段、回执、`previous`、一次性接收公钥 `recipient` 和配对密钥签名 `signature`。后端复核授权，在首绑时使用已有零跑会话提交，手机不能指定上游地址、车架号或登录身份。只返回给目标安装的一次性加密响应 `sealed`。应用界面不接收原生凭据。后端不接收本机钥匙或近车蓝牙报文，手机不接收零跑登录会话。
-5. **续用**　手机核对当前安装、同一车辆、账号和角色。本机曾经在 LeapMore 通过车辆确认的直连钥匙可申请续用。通过当前流程保存的待认证记录暂停后也可恢复，仍需完成近车认证。旧直连未确认记录、仅官方 App 持有的钥匙和其他手机的记录不能导入。续用不会调用首次签发。有效授权在最后 6 小时内可由正在运行且连得上后端的手机尝试续期，最长 24 小时，且受共享截止时间限制。断网时撤权可能延迟至下次核验或期限届满。授权到期后停止使用，原机可主动核对并续用。
+5. **续用**　手机核对当前安装、同一车辆、账号和角色。本机曾经在 LeapMore 通过车辆确认的直连钥匙可申请续用。通过当前流程保存的待认证记录暂停后也可恢复，仍需完成近车认证。旧直连未确认记录、仅官方 App 持有的钥匙和其他手机的记录不能导入。续用不会调用首次签发。新版客户端在车辆声明 `backendAccess.keyValidity = "vehicle-v1"` 时，查询和申请均传 `validity = "vehicle-v1"`。后端使用真实共享截止时间，无期限时以 `253402300799000` 表示没有额外截止时间。短时回执仍需在 50 秒内使用。通过签名续用可将已有生效授权切换到车辆期限，查询本身不能延长授权。旧客户端沿用旧协议的 24 小时上限。明确撤权、共享到期或配对失效会暂停使用。离线期间可能无法收到撤权，无期限授权可能持续有效。
 6. **异常**　每个服务实例、账号和车辆只登记一个目标安装。发出首次申请前，服务会在命令日志的独立表记录摘要与状态。成功或送达结果不明时阻止自动再发。请保留应用数据和服务端记录，在原机确认结果。不要删除日志、换机重试或把配对码放进反馈。只有车辆完成蓝牙认证后才可显示已连接。
+
+申请时，若已有的同车配置或证书响应提供了明确的蓝牙协议版本或有效的距离标定，后端会在加密响应的 `activation` 内附带可选的 `protocolMinor`（8 或 9）和 `calibration`。两项可单独缺省。无效或矛盾的提示会被省略，明确的车架号冲突仍会阻止签发。这些提示不改变授权，不增加云端请求。原机续用不重新签发，旧版手机可以忽略新增字段。
+
+### 本机缺少钥匙时手动恢复
+
+- 手机覆盖升级并保留配对。仅在车辆返回 `backendAccess.keyRecovery = "manual-v1"` 时，手机可在 `bluetooth/status` 附加 `recovery = "manual-v1"`。旧请求保持原响应。旧表中的 `active` 和 `submitted` 记录继续有效。新记录区分提交、封装响应及续用，均不证明手机已保存或车辆已认证。
+- 本机明确没有钥匙才显示「重新同步钥匙」。用户确认后，手机在 `bluetooth/authorize` 携带本次查询的 `recovery_id` 并选择 `enroll`。后端复核登记版本和一次性回执，沿用原生签名校验。申请冲突或中断后需重新检查，不能自动重发。正常续用不会签发新钥匙。
+- 更换安装身份前，管理员须撤销原手机配对。新手机需要完整配对和本车钥匙申请权限。未能核实撤销时不允许转移。撤销无法即时通知离线手机。办理前请备好其他解锁方式，重新申请可能影响原钥匙。
 
 对应实现见 [配对及回执](../custom_components/leapmotor/app_phone_keys.py)、[云端申请](../custom_components/leapmotor/app_phone_cloud.py) 与 [HA 适配](../custom_components/leapmotor/app_ha.py)。服务端可用 `python -m pytest -q tests/test_app_phone_keys.py tests/test_app_phone_cloud.py` 复测。手机端模拟步骤见配套 LeapMore 仓库的 `docs/backend-bluetooth.md`。早期 `issuer-v1` 接口仅保留实验回归。

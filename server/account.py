@@ -50,6 +50,8 @@ class Account:
         self._pending = None
         self._lock = asyncio.Lock()
         self._blocked_until = db.read("cooldown", 0)
+        self.signal_waf_until = db.read("signal_waf_until", 0)
+        self.list_waf_until = db.read("list_waf_until", 0)
         self._last_sms = db.read("last_sms", 0)
         self._last_renew = 0
         saved = db.read("account")
@@ -66,6 +68,8 @@ class Account:
     def _check(self, response, *, sms=False, vehicle_list=False):
         require(isinstance(response, dict), "unavailable")
         if vehicle_list:
+            if api.is_waf_blocked(response):
+                self.block_waf(vehicle_list=True)
             check_vehicle_list_transport(response)
         if api.is_rate_limited(response) or response.get("_status") == 429:
             self.rate_limited()
@@ -81,13 +85,32 @@ class Account:
     def blocked(self):
         return self._blocked_until > time.time()
 
+    @property
+    def waf_stage(self):
+        now = time.time()
+        if self.list_waf_until > now:
+            return "vehicle_list"
+        return "signal" if self.signal_waf_until > now else ""
+
+    def block_waf(self, *, vehicle_list=False):
+        # A signal-only rejection must not block the independent permissions
+        # endpoint. Never extend a cooldown merely because a phone refreshed.
+        until = time.time() + 15 * 60
+        if vehicle_list:
+            self.list_waf_until = self._blocked_until = until
+            self.db.write({"cooldown": until, "list_waf_until": until})
+        else:
+            self.signal_waf_until = until
+            self.db.write({"signal_waf_until": until})
+        raise AppError("waf_blocked")
+
     def rate_limited(self):
         self._blocked_until = time.time() + 15 * 60
         self.db.write({"cooldown": self._blocked_until})
         raise AppError("rate_limited")
 
     def _available(self):
-        require(not self.blocked, "rate_limited")
+        require(not self.blocked, "waf_blocked" if self.waf_stage == "vehicle_list" else "rate_limited")
 
     async def sms(self, phone):
         require(not self.simulation, "unsupported")

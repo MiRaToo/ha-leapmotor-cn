@@ -96,7 +96,8 @@ def _install_ha_membership_view(c):
 
 class SyncArchive:
     """One ordered writer. On WAL volumes a separate reader serves bulk history."""
-    _HISTORY = frozenset({"bootstrap", "observations", "records_page", "temperature_samples", "pull"})
+    _HISTORY = frozenset({"bootstrap", "observations", "records_page", "temperature_samples", "pull",
+                          "charge_positions"})
     # Seek by the primary key. A revision must have superseded the row at the
     # frozen journal head. Use the same predicate when preparing a downgrade.
     _FROZEN_ROWS = """
@@ -994,6 +995,33 @@ class SyncArchive:
             cursor = self._token({"source_id": token["source_id"], "dataset_id": token["dataset_id"],
                                   "vehicle_id": vid, "view": "pull", "seq": head, "commit_id": commit[0] if head else ""})
         return {"items": page, "next_page_token": next_page, "has_more": more, "cursor": cursor}
+
+    def charge_positions(self, vid, vin, windows, decode):
+        """Resolve old charge fixes by exact record membership, never a nearby drive."""
+        self._require_vehicle(vid, vin)
+        c = self._c()
+        positions = {}
+        for rid, (start, end) in windows.items():
+            # A stop or plug-change observation can belong to both records.
+            # Read in recorder order, stopping at the first valid in-session fix.
+            rows = c.execute("""
+                SELECT o.signals_raw, o.source_timestamps, o.received_at_ms, o.coordinate_system, o.layout
+                FROM records r
+                JOIN record_observations m USING (vehicle_id, kind, record_id)
+                JOIN observations o ON o.vehicle_id=m.vehicle_id AND o.observation_id=m.observation_id
+                WHERE r.vehicle_id=? AND r.kind='charge' AND r.record_id=? AND r.deleted=0
+                  AND o.deleted=0 AND o.origin='leapmotor_cloud' AND o.coordinate_system IN ('gcj02','wgs84')
+                ORDER BY m.ordinal
+            """, (vid, rid))
+            for sample in rows:
+                try:
+                    point = decode(sample, vin)
+                except (TypeError, ValueError, OverflowError, AttributeError):
+                    continue
+                if point and start <= point["at_ms"] <= end:
+                    positions[rid] = point
+                    break
+        return positions
 
     def temperature_samples(self, vid, begin, end):
         """Historical temperature only. Never expose the other signals in a sample."""

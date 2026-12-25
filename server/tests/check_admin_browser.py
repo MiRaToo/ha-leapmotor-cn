@@ -153,6 +153,17 @@ async def exercise_capacity(page, runtime):
     await page.click("#vehicles form:first-child summary")
     await page.click("#vehicles form:nth-of-type(2) summary")
     await page.read(f"{second}.capacity.value = '52.37'")
+    await page.click("#diagnose")
+    await page.wait("document.querySelectorAll('.diagnosis').length === 2")
+    assert await page.read(f"{second}.capacity.value === '52.37' && {second}.capacity.closest('details').open")
+    for width in (320, 390, 768, 1100, 320):
+        await page.layout(width)
+    await page.read("""window.savedFetch = window.fetch;
+        window.fetch = () => Promise.reject(new TypeError('offline'))""")
+    await page.click("#diagnose")
+    await page.wait("document.querySelector('#diagnostic-status').textContent.includes('未取得最新状态')")
+    assert await page.read(f"{second}.capacity.value === '52.37' && !document.querySelector('#vehicles').inert")
+    await page.read("window.fetch = window.savedFetch")
     await page.click("#vehicles form:nth-of-type(2) input[type=checkbox]")
     await page.wait("document.querySelector('#notice').textContent.includes('后台记录已关闭')")
     assert runtime.db.read("vehicles")[cars[1].vin]["record"] is False
@@ -246,6 +257,10 @@ async def exercise(page, client, cfg):
         if not runtime.db.devices():
             assert await page.read("document.querySelector('#step-phone').ariaCurrent === 'step'")
             assert await page.read("document.querySelector('#phone-path').textContent.includes('Docker')")
+            code = await page.read("document.querySelector('#invitation').value")
+            await page.click("#diagnose")
+            await page.wait("!document.querySelector('#diagnose').disabled")
+            assert code and code == await page.read("document.querySelector('#invitation').value")
             await page.click("#check-device")
             await page.wait("!document.querySelector('#device-result').hidden")
             assert await page.read("!document.querySelector('#ticket').hidden")

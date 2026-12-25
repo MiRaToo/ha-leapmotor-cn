@@ -21,7 +21,7 @@ from .app_models import (AppError, Binding, HISTORY_SCOPES, SCOPES, VIEW_SECONDS
                          project_state, project_vehicle, recording_status, require, uuid)
 
 OPERATIONS = frozenset({
-    "info", "vehicles", "state", "capabilities", "devices/access", "diagnostics/read_identity", "diagnostics/summary",
+    "info", "vehicles", "state", "capabilities", "settings/powertrain", "devices/access", "diagnostics/read_identity", "diagnostics/summary",
     "bluetooth/status", "bluetooth/authorize", "bluetooth/complete", "plans/charge", "plans/preheat", "plans/preparation",
     "control/verify", "control/submit", "control/status", "control/charge-plan",
     "statistics/energy", "statistics/mileage-days", "statistics/mileage-summary",
@@ -38,7 +38,7 @@ class AppService:
     def __init__(self, instance_id: str, journal_path: str | Path,
                  resolve: Callable[[str], Awaitable[list[Binding]]], *, journal=None,
                  deployment: str = "ha", managed_updates: bool = False,
-                 key_issuer: KeyIssuer | None = None, phone_provider=None,
+                 key_issuer: KeyIssuer | None = None, phone_provider=None, phone_registered=None,
                  resolve_access: Callable[[str], Awaitable[list[Binding]]] | None = None):
         self.instance_id = instance_id
         self.deployment = deployment
@@ -49,7 +49,7 @@ class AppService:
         self.journal = journal
         self._bluetooth = BluetoothApprovals(key_issuer)
         self._recent = RecentRequests()
-        self._phones = PhoneApprovals(journal or Journal(self.journal_path), phone_provider) if phone_provider else None
+        self._phones = PhoneApprovals(journal or Journal(self.journal_path), phone_provider, phone_registered) if phone_provider else None
         self._controls = None
         self._queries = None
         self._packages = None
@@ -235,10 +235,13 @@ class AppService:
                 for vehicle in results:
                     binding = next(b for b in bindings if b.vehicle_ref == vehicle["id"])
                     await self._check(token, binding, vehicle["vin"])
-                    if (self._phones and self._bluetooth.issuer is None and self._phones.supports_discovery
+                    if (self._phones and self._bluetooth.issuer is None
                             and binding.phone_key and not binding.history_only
                             and {"control", "bluetooth", "bluetooth_key"} <= binding.scopes):
-                        vehicle["backendAccess"]["keyDiscovery"] = "corebluetooth-v1"
+                        vehicle["backendAccess"]["keyRecovery"] = "manual-v1"
+                        vehicle["backendAccess"]["keyValidity"] = "vehicle-v1"
+                        if self._phones.supports_discovery:
+                            vehicle["backendAccess"]["keyDiscovery"] = "corebluetooth-v1"
                     if vehicle["grants"]["mileage"]:
                         vehicle["recording"] = recording_status(binding.coordinator)
                 return results
@@ -250,7 +253,7 @@ class AppService:
             active = b.coordinator
             group = operation.split("/")[0]
             scope = {"control": "control", "statistics": "mileage", "media": "media",
-                     "bluetooth": "bluetooth", "history": "mileage"}.get(group, "state")
+                     "bluetooth": "bluetooth", "history": "mileage", "settings": "mileage"}.get(group, "state")
             require({"state", scope} <= b.scopes, "forbidden")
             if operation == "diagnostics/summary":
                 fields(params, ("vehicle_ref",))
@@ -337,7 +340,13 @@ class AppService:
 
             async def refresh():
                 await check()
-                read = getattr(active, "async_app_refresh", active.async_refresh)
+                if getattr(active, "_waf_blocked_until", 0) > time.time():
+                    raise AppError("waf_blocked")
+                if hasattr(active, "refresh_with_grants"):
+                    async def read():
+                        await active.refresh_with_grants(items)
+                else:
+                    read = getattr(active, "async_app_refresh", active.async_refresh)
                 await coalesce(self._inflight, (id(active), "state"), read)
                 await check()
 
@@ -347,7 +356,16 @@ class AppService:
             if scope in ("control", "mileage"):
                 require(vehicle["grants"][scope], "forbidden")
             body = {k: v for k, v in params.items() if k != "vehicle_ref"}
-            if operation == "state":
+            if operation == "settings/powertrain":
+                # Only complete control + mileage pairings may edit this VIN's recorder.
+                fields(body, ("preference", "expected"))
+                require(vehicle.get("powertrainWritable") is True and not b.history_only, "forbidden")
+                require(all(body[k] in ("auto", "bev", "reev") for k in ("preference", "expected")))
+                require(active.energy_pref() == body["expected"], "conflict")
+                if body["preference"] != body["expected"]:
+                    active.set_powertrain(body["preference"])
+                result = {"preference": active.energy_pref()}
+            elif operation == "state":
                 fields(body, optional=("refresh", "view_id"))
                 require(type(body.get("refresh", False)) is bool)
                 due = getattr(active, "app_refresh_due", active.state is None)
@@ -361,7 +379,7 @@ class AppService:
                     # owns the cadence. A stalled timer can recover on a later read.
                     if views.active and not getattr(active, "car_state_problem", None):
                         manual_only = getattr(active, "app_recording_enabled", None) is False
-                        stale_ms = VIEW_SECONDS * 1000
+                        stale_ms = getattr(active, "app_view_seconds", VIEW_SECONDS) * 1000
                         if not (first or manual_only):
                             # Give the regular timer half an interval of jitter.
                             stale_ms += stale_ms // 2
@@ -417,6 +435,10 @@ class AppService:
             raise
         except AppError as error:
             outcome = error.code
+            if error.code == "waf_blocked":
+                # v1 clients already understand rate_limited. Do not feed a
+                # signal-only cooldown back into account-wide rate limiting.
+                raise AppError("rate_limited") from None
             if (error.code == "rate_limited" and active is not None
                     and getattr(active, "_rate_limited_until", 0) <= time.time()
                     and hasattr(active, "_enter_rate_limit")):

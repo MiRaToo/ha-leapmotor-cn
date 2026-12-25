@@ -34,14 +34,18 @@ class Journal:
         db.row_factory = sqlite3.Row
         return db
 
+    @staticmethod
+    def ensure_schema(db):
+        db.execute("""CREATE TABLE IF NOT EXISTS commands (
+            request_id TEXT PRIMARY KEY, device_id TEXT NOT NULL, vehicle_ref TEXT NOT NULL,
+            digest TEXT NOT NULL, kind TEXT NOT NULL, created_ms INTEGER NOT NULL,
+            stage TEXT NOT NULL, receipt TEXT, updated_ms INTEGER NOT NULL
+        )""")
+
     def _run(self, sql, args):
         try:
             with closing(self._connect()) as db, db:
-                db.execute("""CREATE TABLE IF NOT EXISTS commands (
-                    request_id TEXT PRIMARY KEY, device_id TEXT NOT NULL, vehicle_ref TEXT NOT NULL,
-                    digest TEXT NOT NULL, kind TEXT NOT NULL, created_ms INTEGER NOT NULL,
-                    stage TEXT NOT NULL, receipt TEXT, updated_ms INTEGER NOT NULL
-                )""")
+                self.ensure_schema(db)
                 cur = db.execute(sql, args)
                 return cur.fetchone() if cur.description else cur.rowcount
         except Exception:

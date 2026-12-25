@@ -632,3 +632,75 @@ def test_first_login_records_only_new_authorized_vehicles(tmp_path, monkeypatch)
             assert rows[2]["pause_reason"] == "logout"
 
     asyncio.run(run())
+
+
+def test_admin_diagnosis_is_read_only_and_recovers_after_failure(tmp_path, monkeypatch):
+    async def run():
+        async with instance(config(tmp_path)) as (rt, car):
+            t = time.time()
+            frame = sample_frame(car.vin, t)
+            rt.account.client.frames[car.vin] = frame
+            await car.async_refresh()
+            await car.async_refresh()
+            previous = car.sampling.copy()
+            assert previous["unchanged"] >= 1
+            assert rt.status()["vehicles"][0]["health"]["sample"] == "repeated"
+            for code, reason in [(-1, "network"), (500, "rejected"), (200, "empty")]:
+                rt.account.client.frames[car.vin] = replace(frame, resp_code=code, raw={})
+                with pytest.raises(AppError, match="^unavailable$"):
+                    await car.async_refresh()
+                view = (await rt.admin("status", {}))["vehicles"][0]
+                assert view["problem"] == "unavailable" and view["health"]["read_error"] == reason
+                assert view["health"]["retry_at"] > view["health"]["failed_at"] >= view["received_at"]
+                assert view["last_sample"] == previous["last_at"]
+            with monkeypatch.context() as patch:
+                def timeout(vin):
+                    raise TimeoutError("private upstream text")
+                patch.setattr(rt.account.client, "get_car_state", timeout)
+                with pytest.raises(AppError, match="^unavailable$"):
+                    await car.async_refresh()
+                patch.setattr(rt.account, "vehicles", lambda *_: pytest.fail("unexpected cloud read"))
+                for _ in range(2):
+                    status = await rt.admin("status", {})
+                    assert status["vehicles"][0]["health"]["read_error"] == "timeout"
+                    assert "private upstream text" not in str(status)
+                assert car.sampling == previous and car.options["record"]
+            rt.account.client.frames[car.vin] = sample_frame(car.vin, t + 1)
+            await car.async_refresh()
+            after = rt.status()["vehicles"][0]
+            assert not after["problem"] and after["health"]["sample"] == "accepted"
+            assert not any(after["health"][key] for key in ("failed_at", "retry_at", "read_error"))
+            assert after["unchanged"] == previous["unchanged"]
+            assert after["samples"] == previous["samples"] + 1
+    asyncio.run(run())
+
+
+def test_admin_separates_delayed_receipt_and_different_skipped_frames(tmp_path):
+    async def run():
+        async with instance(config(tmp_path)) as (rt, car):
+            t = time.time()
+            await feed(car, t, 1200)
+            car.app_received_at = int(t * 1000)
+            for offset, reason in [(0, "repeated"), (-10, "older"), (5, "expired"), (0, "missing_time")]:
+                state = sample_frame(car.vin, t + offset)
+                if reason == "missing_time":
+                    state = replace(state, raw={}, source_timestamps={}, collect_time=0)
+                # An expired response can still have a timestamp newer than the last sample.
+                if reason == "expired":
+                    car.sampling["last_poll_at"] = int((t + 1830) * 1000)
+                await car.capture(state, t + (1850 if reason in ("expired", "missing_time") else 10), location=False)
+                assert rt.status()["vehicles"][0]["health"]["sample"] == reason
+            assert not car.recording_health(car.app_received_at + 60_000)["delayed"]
+            assert car.recording_health(car.app_received_at + 600_000)["delayed"]
+            assert not car.sampling.get("gaps")
+            assert car.sampling["unchanged"] == 4
+            await record(rt, car, False)
+            car.app_received_at -= 3_600_000
+            await record(rt, car, True)
+            assert not rt.status()["vehicles"][0]["health"]["delayed"]
+            with pytest.raises(AppError, match="rate_limited"):
+                rt.account.rate_limited()
+            view = await rt.admin("status", {})
+            assert view["problem"] == "rate_limited"
+            assert view["vehicles"][0]["health"]["retry_at"] > view["checked_at"]
+    asyncio.run(run())

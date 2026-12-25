@@ -47,6 +47,7 @@ import hashlib
 import hmac
 import json
 import math
+import re
 import logging
 import random
 import time
@@ -577,11 +578,11 @@ def order_addresses_by_family(infos: list, prefer_ipv4: bool = True) -> list:
 
 def choose_poll_seconds(*, parked: int, trip: int, driving: bool, launch_boost: bool,
                         short_stop: bool = False, rate_limited: bool = False,
-                        floor: int = 6) -> int:
+                        floor: int = 6, viewing_seconds: int | None = None) -> int:
     """轮询档位决策(纯函数, 便于单测)。
 
     档位与依据:
-      * **行驶中** → `trip`(行程采样间隔, 默认 6s)。官方 App 前台对同一个车况接口就是 6 秒一次,
+      * **行驶中** → `trip`(行程采样间隔，默认 6 秒)。
         这个值同时决定行程轨迹点的时间分辨率。
       * **出发提速**(解锁 / 上电 / 非 P 挡, 且开关打开) → 也用 `trip`:
         停车档默认 60s, 不提速的话"出发后的头一分钟"会整段丢掉(等价 EU 版 mate 的 PARKED_ALERT)。
@@ -599,7 +600,13 @@ def choose_poll_seconds(*, parked: int, trip: int, driving: bool, launch_boost: 
         return max(base * 2, 120)
     if driving or launch_boost or short_stop:
         return max(int(trip), floor)
+    if viewing_seconds is not None:
+        return min(base, max(floor, int(viewing_seconds)))
     return base
+
+
+def is_c10(car_type, model="") -> bool:
+    return bool(re.search(r"(?<![A-Z0-9])C10(?![A-Z0-9])", f"{car_type} {model}", re.I))
 
 
 def _valid_range_km(value: Any) -> float | None:
@@ -676,29 +683,25 @@ def seat_rows(signals: dict, abilities=()) -> dict:
 #   ⚠️ 也不看 `fuel_heater_level`(2956): 它是"燃油加热器档位", 常态就是 0。
 
 
+def range_evidence(primary: tuple, secondary: tuple) -> str | None:
+    """Never infer propulsion by comparing readings from two different cycles."""
+    fuel, ev, total = primary if primary[0] is not None or None not in primary[1:] else secondary
+    extra = total > ev if total is not None and ev is not None else None
+    if fuel is not None:
+        return "fuel-range" if fuel > 0 and extra is not False else None
+    return "combined-range" if extra else None
+
+
 def is_reev(signals: dict) -> bool:
-    """**这一帧**能不能确定是增程车 —— 判据是"燃油在给里程做贡献", 不是"有没有燃油字段"。
-
-    两条硬证据(任一成立):
-      ① 燃油续航 > 0(按工况选 CLTC/WLTC);
-      ② 油电总续航 > 纯电续航(增程车的总续航 = 燃油 + 纯电; 纯电车的总续航等于纯电续航)。
-
-    都要求"值 > 0 / 严格大于"而不是"键存在": 值为 0 的燃油键是**歧义**的(既可能是
-    "增程车当下没油", 也可能是"这车不配这套数据, 协议里留了个 0"), 从值上分不出来,
-    所以按"不判定"处理(宁可漏判, 不要误判)。
-
-    代价: **空油箱**的增程车单帧看起来跟纯电一样 —— 所以判"这辆车是不是增程"要用带记忆的
-    `resolve_reev()`, 不要直接用它; 拿不准的车主还能在集成选项里手动指定能源类型。
-    """
+    """Only positive, non-contradictory same-cycle evidence can latch REEV."""
     if not signals:
         return False
-    r = reev_ranges(signals)
-    fuel_km, total_km, ev_km = r["fuel_km"], r["total_km"], r["ev_km"]
-    if fuel_km is not None and fuel_km > 0:
-        return True
-    if total_km is not None and ev_km is not None and total_km > ev_km:
-        return True
-    return False
+    def cycle(name):
+        return tuple(_valid_range_km(signals.get(f"range_{kind}_{name}"))
+                     for kind in ("fuel", "ev", "total"))
+    cltc, wltc = cycle("cltc"), cycle("wltc")
+    return (range_evidence(cltc, wltc) if _range_mode(signals) == "CLTC"
+            else range_evidence(wltc, cltc)) is not None
 
 
 def resolve_reev(signals: dict, known: bool = False) -> bool:
@@ -1001,6 +1004,7 @@ class CarState:
     # 响应里的业务码(0=成功)。解析函数**不会**因非 0 抛异常(它只回空对象),
     # 所以调用方要拿这个码去判断"是限流/风控还是普通失败"(见 is_rate_limited)。
     resp_code: int | None = None
+    waf_blocked: bool = False
 
     # ── 便捷读取 ──
     def get(self, name: str) -> float | None:
@@ -1054,19 +1058,35 @@ class CarState:
         """表显剩余续航 km。"""
         return self.range_with_basis()[0]
 
-    def range_with_basis(self, *, reev: bool | None = None) -> tuple[float | None, str | None]:
+    def range_with_basis(self, *, reev: bool | None = None, c10: bool = False) -> tuple[float | None, str | None]:
         """返回表显剩余续航和实际信号口径；HA 传入该车辆已判定的能源类型。"""
         if reev is None:
             reev = is_reev(self.signals)
         mode = _range_mode(self.signals)
         live = _valid_range_km(self.signals.get("range_live"))
+        # Quarantine four-digit BEV outliers only for C10. Never clip an extended-range total.
+        electric_c10 = c10 and not reev
+        if electric_c10 and live is not None and live >= 1000:
+            live = None
         if not reev and live is not None:
             return live, "live"
 
+        # Keep the same fallback order as the phone. Never add fuel to a
+        # reported total, or mix CLTC and WLTC components.
+        if reev and _range_for_mode(self.signals, "total", mode)[0] is None:
+            for condition in (mode, "WLTC" if mode == "CLTC" else "CLTC"):
+                fuel = _valid_range_km(self.signals.get("range_fuel_" + condition.lower()))
+                ev = _valid_range_km(self.signals.get("range_ev_" + condition.lower()))
+                if fuel is not None and ev is not None and math.isfinite(fuel + ev):
+                    return fuel + ev, condition + ":combined"
+            fuel = _range_for_mode(self.signals, "fuel", mode)[0]
+            if (live is not None and fuel is not None and _range_for_mode(self.signals, "ev", mode)[0] is None
+                    and math.isfinite(live + fuel)):
+                return live + fuel, "live:combined"
         kinds = ("total", "ev") if reev else ("ev", "total")
         for kind in kinds:
             value, basis = _range_for_mode(self.signals, kind, mode)
-            if value is not None:
+            if value is not None and (not electric_c10 or value < 1000):
                 if basis == "WLTC:ev" and self.raw_layout in ("named_signal", "named_data"):
                     basis = "t03:expected"  # 具名帧将 expectedMileage 归一为 3260，实际工况未明示
                 return value, basis
@@ -1249,8 +1269,28 @@ _NATIVE_SIGNALS = frozenset({
 })
 
 
+class WAFBlockedError(RuntimeError):
+    """The upstream gateway returned a block page instead of a vehicle list."""
+
+
+def is_waf_blocked(response: Any) -> bool:
+    """Require a gateway status AND a recognizable block page. A bare 405 is ambiguous."""
+    if not isinstance(response, dict) or response.get("_status") not in (403, 405, 406, 429):
+        return False
+    raw = response.get("_raw")
+    if not isinstance(raw, str):
+        return False
+    page = raw[:32768].lower()
+    return any(marker in page for marker in (
+        "aliyun_waf", "aliyunwaf", "aliyundoc.com/zh/waf", "阿里云web应用防火墙",
+        "waf.aliyun", "web application firewall", "web应用防火墙",
+    ))
+
+
 def parse_car_state(payload: dict) -> CarState:
     """把 `signal/info/query` 的响应解析成 CarState。"""
+    if is_waf_blocked(payload):
+        return CarState(waf_blocked=True)
     data = (payload or {}).get("data") if isinstance(payload, dict) else None
     data = data if isinstance(data, dict) else {}
     raw = data.get("signalMap") if isinstance(data.get("signalMap"), dict) else {}
@@ -1354,6 +1394,8 @@ def _has_named_car_signals(source: Any) -> bool:
 
 def parse_t03_car_state(payload: Any, vin: str) -> CarState:
     """兼容 T03 数字/具名 signalMap 与具名 data；失败和未知值不产生假车况。"""
+    if is_waf_blocked(payload):
+        return CarState(waf_blocked=True)
     code = _t03_code(payload)
     if is_rate_limited(payload):
         return CarState(resp_code=1023)
@@ -2139,6 +2181,8 @@ class LeapmotorClient:
         **该账号在此车上被授权的 cmdId 清单** —— 判断某条指令能否下发就看它。
         """
         resp = self.global_call(EP_VEHICLE_LIST)
+        if is_waf_blocked(resp):
+            raise WAFBlockedError("waf_blocked")
         items = _extract_vehicles(resp)
         if items:
             s = self.session
@@ -2844,6 +2888,8 @@ class LeapmotorClient:
         self._t03_probe_after[vin] = time.monotonic() + T03_COMPAT_COOLDOWN_SECONDS
         self._require_session()
         route = self.global_call("v1/vehicle/getCarRoute", {"vin": vin})
+        if is_waf_blocked(route):
+            return CarState(waf_blocked=True)
         code = 1023 if is_rate_limited(route) else _t03_code(route)
         data = route.get("data") if isinstance(route, dict) else None
         if code != 0 or not isinstance(data, dict) or data.get("vin", vin) != vin:

@@ -221,7 +221,7 @@ def test_single_foreground_view_wakes_idle_runtime_without_recording(tmp_path):
 
             car.async_refresh = observed
             rt.account.client.get_car_state = lambda vin: sample_frame(vin, soc=43)
-            car._next = 0  # simulate a due tick without sleeping for six seconds
+            car._next = 0  # simulate a due tick without a real wait
             rt._poll_task = asyncio.create_task(rt._poll_loop())
             await asyncio.wait_for(complete.wait(), 3)
             assert (await phone.call("state", view_id=view))["soc"] == 43

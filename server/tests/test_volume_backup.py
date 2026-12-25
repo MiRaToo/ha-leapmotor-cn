@@ -3,6 +3,7 @@ import asyncio
 import base64
 from contextlib import closing
 from dataclasses import replace
+from functools import partial
 from hashlib import sha256
 import json
 import os
@@ -11,12 +12,16 @@ import secrets
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
 
 from server import backup, volume_backup as volumes
+from server.leap.app_journal import Journal
+from server.leap.app_phone_keys import PhoneApprovals
 from server.runtime import Runtime
+from server.studio_boot import _snapshot
 from server.storage import Database, ProcessLock, ProtectedArchive, open_database
 from server.tests.test_recording import active_drive, config, feed, instance
 from server.tests.test_pairing_scopes import FULL, key_count, public_key
@@ -240,6 +245,59 @@ def test_export_fault_or_limit_cannot_leave_a_partial_set(installation, monkeypa
     with pytest.raises(FileExistsError):
         volumes.snapshot_volumes(cfg, folder)
     assert not list(folder.iterdir())
+
+
+@pytest.mark.parametrize("state", ("empty", "status", "enrolled", "both"))
+def test_lazy_journal_exports_preserve_phone_markers_without_mutating_source(installation, state):
+    cfg, original = installation
+    path = cfg.directory / "commands.sqlite"
+    journal = Journal(path, connect=partial(open_database, key=cfg.key))
+    if state == "empty":
+        with closing(journal._connect()) as db:
+            db.execute("PRAGMA user_version=1")
+    else:
+        # A Bluetooth status read creates phone_enrollments before any car command.
+        PhoneApprovals(journal, None)._slot(SimpleNamespace(slot="sample"))
+    if state in ("enrolled", "both"):
+        with closing(journal._connect()) as db, db:
+            db.execute("INSERT INTO phone_enrollments VALUES('sample','device','active',123)")
+    if state == "both":
+        journal.reserve(SimpleNamespace(device_id="device", vehicle_ref="test"), "first", "digest", "find")
+
+    before = hashes(cfg)
+    probe = _snapshot(cfg)
+    assert ("commands" in probe) == (state == "both")
+    assert ("phone_enrollments" in probe) == (state != "empty")
+    for name, export, restore in (("zip", backup.snapshot, backup.restore),
+                                  ("parts", volumes.snapshot_volumes, volumes.restore_volumes)):
+        output = cfg.base / name
+        export(cfg, output)
+        copy = new_config(cfg, restore(cfg, output))
+        assert tables(copy) == tables(cfg)
+        with closing(open_database(copy.directory / path.name, cfg.key, read_only=True)) as db:
+            assert db.execute("SELECT count(*) FROM commands").fetchone()[0] == int(state == "both")
+            if state != "empty":
+                rows = [tuple(r) for r in db.execute("SELECT * FROM phone_enrollments")]
+                assert rows == ([] if state == "status" else [("sample", "device", "active", 123)])
+        with closing(Database(copy)) as db:
+            assert not db.devices() and not db.read("account") and db.instance != original
+    assert hashes(cfg) == before
+    with closing(Database(cfg)) as db:
+        assert db.instance == original and key_count(db) == 1 and db.read("account")
+
+
+@pytest.mark.parametrize("ddl", ("CREATE TABLE unknown(value)", "CREATE TABLE phone_enrollments(slot)",
+                                 "CREATE TABLE commands(request_id)", "CREATE VIEW commands AS SELECT 1",
+                                 "CREATE TABLE lost(value); DROP TABLE lost"))
+def test_unknown_or_incomplete_journal_never_becomes_an_empty_backup(installation, ddl):
+    cfg, _ = installation
+    with closing(open_database(cfg.directory / "commands.sqlite", cfg.key)) as db:
+        db.executescript(ddl)
+    before = hashes(cfg)
+    output = cfg.base / "invalid"
+    with pytest.raises(backup.InvalidBackup):
+        backup.snapshot(cfg, output)
+    assert not output.exists() and hashes(cfg) == before
 
 
 def test_no_samples_and_no_commands_are_valid(tmp_path):

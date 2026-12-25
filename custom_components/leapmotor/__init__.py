@@ -63,9 +63,8 @@ _DAILY_ENERGY_V1_LOCKS_KEY = "_daily_energy_v1_locks"
 async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """配置条目迁移(累积式: 老条目会一路补到最新版本)。
 
-    v1 → v2(行程记录): 轮询默认值改了语义 —— 停车 300→60 秒、行驶 60→6 秒,
-    并新增「出发提速」与「电池可用容量」。老条目里存的是旧默认值, 这里显式换成新默认,
-    免得升级后仍停在"停车 300 秒"(那样行程起点会晚最多 5 分钟才被发现)。
+    v1 → v2(行程记录): 补充缺失的轮询间隔、出发提速与电池可用容量。
+    早期条目没有标记设置来源，已保存的间隔都保留，包括与旧默认值相同的数字。
     v2 → v3(短停快档): 新增「短停快档」时长(行程结束后仍用快档的窗口, 0=关)。
     v3 → v4(可用容量修正): 电池默认从 69.9(毛容量)改为 67.0(**可用**容量, mate #246
     实测实证)。只改"恰好是旧默认 69.9"的条目 —— 用户自己调过的值一律不动。
@@ -78,9 +77,9 @@ async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                         DEFAULT_DRIVING_POLL_SECONDS, DEFAULT_LAUNCH_BOOST,
                         DEFAULT_POLL_SECONDS, DEFAULT_SHORT_STOP_SECONDS)
     if entry.version < 2:
-        if int(new.get(CONF_POLL_SECONDS) or 0) in (0, 300):
+        if not new.get(CONF_POLL_SECONDS):
             new[CONF_POLL_SECONDS] = DEFAULT_POLL_SECONDS
-        if int(new.get(CONF_DRIVING_POLL_SECONDS) or 0) in (0, 60):
+        if not new.get(CONF_DRIVING_POLL_SECONDS):
             new[CONF_DRIVING_POLL_SECONDS] = DEFAULT_DRIVING_POLL_SECONDS
         new.setdefault(CONF_LAUNCH_BOOST, DEFAULT_LAUNCH_BOOST)
         new.setdefault(CONF_BATTERY_KWH, DEFAULT_BATTERY_KWH)

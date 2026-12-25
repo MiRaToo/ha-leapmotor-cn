@@ -321,11 +321,16 @@ def project_vehicle(binding: Binding, vehicle) -> dict:
     }
     if (layout := integer(raw.get("seatLayout"), 0, 5)) is not None:
         vehicle_info["seatLayout"] = layout
-    if getattr(binding.coordinator, "reev", False):
-        vehicle_info["declaredPowertrain"] = "reev"
+    coord = binding.coordinator
+    preference = getattr(coord, "energy_pref", lambda: "auto")()
+    if callable(getattr(coord, "set_powertrain", None)) and not binding.history_only:
+        vehicle_info["powertrainPreference"] = preference
+        vehicle_info["powertrainWritable"] = bool(mileage and "control" in scopes and (not shared or rights))
+    if preference in ("bev", "reev"):
+        vehicle_info["declaredPowertrain"] = preference
     elif re.search(r"纯电|BEV|\bEV\b", kind + " " + vehicle_info["model"], re.I):
         vehicle_info["declaredPowertrain"] = "bev"
-    elif re.search(r"增程|REEV|EREV|HYBRID", kind + " " + vehicle_info["model"], re.I):
+    elif getattr(coord, "reev", False) or re.search(r"增程|REEV|EREV|HYBRID", kind + " " + vehicle_info["model"], re.I):
         vehicle_info["declaredPowertrain"] = "reev"
     return vehicle_info
 
@@ -338,13 +343,8 @@ def ranges(raw: dict) -> dict:
                                      else (wltc, cltc, "WLTC", "CLTC"))
     fuel, ev, total = (pick(a, b) for a, b in zip(primary, secondary))
     live = num(raw.get("2188"), 0)
-    cf, ce, ct = primary if primary[0] is not None or None not in primary[1:] else secondary
-    extra = ct > ce if ct is not None and ce is not None else None
-    evidence = None
-    if cf is not None and cf > 0 and extra is not False:
-        evidence = "fuel-range"
-    elif cf is None and extra:
-        evidence = "combined-range"
+    from .api import range_evidence
+    evidence = range_evidence(primary, secondary)
     combined = combined_mode = None
     for (a, b, _), name in ((primary, mode), (secondary, alt)):
         if a is not None and b is not None:
@@ -354,6 +354,7 @@ def ranges(raw: dict) -> dict:
         combined = num(live + fuel)
     return {"live": live, "ev": ev, "total": total, "fuel": fuel, "combined": combined,
             "evidence": evidence, "mode": mode,
+            "evCycle": mode if primary[1] is not None else alt if ev is not None else None,
             "cycles": {"total": mode if primary[2] is not None else alt if total is not None else None,
                        "combined": combined_mode}}
 
@@ -455,10 +456,12 @@ def recording_status(coord) -> dict:
         last = getattr(getattr(coord, "app_sample_clock", None), "last_sample_at", None)
         gaps = None
     problems = [getattr(coord, key, None) for key in ("session_problem", "car_state_problem", "record_problem")]
-    cooldown = getattr(coord, "_rate_limited_until", None)
+    cooling_down = any(type(deadline) in (int, float) and deadline > time.time()
+                       for deadline in (getattr(coord, "_rate_limited_until", None),
+                                        getattr(coord, "_waf_blocked_until", None)))
     if "upstream_auth" in problems:
         problem = "upstream_auth"
-    elif "rate_limited" in problems or (type(cooldown) in (int, float) and cooldown > time.time()):
+    elif "waf_blocked" in problems or "rate_limited" in problems or cooling_down:
         problem = "rate_limited"
     elif archive is False or "archive_unavailable" in problems:
         problem = "archive_unavailable"
@@ -530,9 +533,13 @@ def project_state(binding: Binding, vehicle: dict) -> dict:
         charging = "unplugged"
     reads = ranges(raw)
     # Match the phone's raw range selection. Display-level powertrain preferences are applied later.
-    reev = bool(reads["evidence"])
+    declared = vehicle.get("powertrainPreference")
+    reev = declared == "reev" if declared in ("bev", "reev") else bool(reads["evidence"])
     order = ("total", "combined", "ev", "live") if reev else ("live", "ev", "total")
-    from .api import coordinate_pair
+    from .api import coordinate_pair, is_c10
+    electric_c10 = not reev and is_c10(vehicle.get("carType"), vehicle.get("model"))
+    km = next((reads[key] for key in order if reads[key] is not None and
+               (not electric_c10 or reads[key] < 1000)), None)
     location = vehicle["grants"]["location"]
     lat, lon = coordinate_pair(raw) if location else (None, None)
     return {
@@ -542,9 +549,11 @@ def project_state(binding: Binding, vehicle: dict) -> dict:
         "controlAllowed": vehicle["grants"]["control"],
         **({"recordingFallbackAt": updated} if recording_fallback and updated else {}),
         "soc": pick(valid("100003", 0, 100), valid("1204", 0, 100)),
-        "rangeKm": pick(*(reads[key] for key in order)), "rangeReadings": reads,
+        "rangeKm": km, "rangeReadings": reads,
         "fuelPercent": n("3235"), "fuelRangeKm": reads["fuel"],
         "locked": flag("1298"), "sentry": flag("3636"), "trunkOpen": flag("1281"),
+        "doorOpen": [flag(key) for key in ("1277", "1278", "1279", "1280")],
+        "windshieldDefrost": flag("1945"),
         "windowOpen": True if True in window_flags else False if None not in window_flags else None,
         "windowPercent": window_percent, "sunshadeOpen": shade > 0 if shade is not None else None,
         "sunshadePercent": shade, "insideTempC": n("1349"), "outsideTempC": None,

@@ -280,7 +280,7 @@ def coordinator_runtime(cli):
     namespace = {"time": api.time, "functools": functools, "log": logging.getLogger(__name__),
                  "ConfigEntryAuthFailed": PermissionError, "UpdateFailed": RuntimeError,
                  "is_rate_limited": api.is_rate_limited, "is_signature_error": api.is_signature_error,
-                 "TRIPS_USAGE_REFRESH_SECONDS": 300,
+                 "is_c10": api.is_c10, "TRIPS_USAGE_REFRESH_SECONDS": 300,
                  "__package__": "_t03_coordinator_test"}
     runtime = types.ModuleType("_t03_coordinator_test.account_runtime")
     async def renew(coordinator, **kwargs):
@@ -298,6 +298,7 @@ def coordinator_runtime(cli):
         pass
     coord.hass = SimpleNamespace(async_add_executor_job=execute)
     coord.client, coord.session, coord.vin = cli, cli.session, VIN
+    coord.vehicle = None
     coord._auth_revision = 0
     coord.state = api.parse_car_state({"code": 0, "data": {"signalMap": {"1204": 51}}})
     coord.light_first_refresh, coord.trips, coord._prev_vehicle_state = True, None, None

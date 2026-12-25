@@ -9,7 +9,7 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from .leap import api
-from .leap.app_models import (AppError, Binding, SCOPES, VehicleViews, VIEW_SECONDS, now_ms,
+from .leap.app_models import (AppError, Binding, SCOPES, VehicleViews, now_ms,
                               project_vehicle, require, state_times)
 from .leap.charge_history import ChargeHistoryIndex
 from .leap.charging import ChargeRecorder
@@ -46,6 +46,14 @@ class _StandaloneTrips(TripRecorder):
         return not self._collector.interrupted and super().can_finish_current(st)
 
 
+class _StateReadError(AppError):
+    """Keep the phone protocol unchanged. Only the admin sees this coarse category."""
+
+    def __init__(self, reason):
+        super().__init__("unavailable")
+        self.reason = reason
+
+
 class Collector:
     """One VIN. Vehicle state and statistics stay available with recording disabled."""
 
@@ -64,10 +72,14 @@ class Collector:
         self._poll = asyncio.Lock()
         self.app_frame_in_flight = False
         self._last_failure_at = 0.0
+        self._read_error = ""
+        self._read_stage = ""
+        self._failed_at = None
+        self._sample_result = ""
         self._energy_lock = asyncio.Lock()
         self._week = {}
         self.state = None
-        self.reev = False
+        self.reev = options.get("powertrain") == "reev"
         self.app_received_at = None
         self.app_reported_at = None
         self.car_state_problem = ""
@@ -75,7 +87,8 @@ class Collector:
         self.last_update_success = False
         self.options = options
         self._next = 0.0
-        self.app_views = VehicleViews(self._app_view_changed)
+        self._planned_wait = 0
+        self.app_views = VehicleViews(self.reschedule)
         self._failures = 0
         self._retry_write_at = 0.0
         # A different VIN or a concurrent daily-statistics query must not commit
@@ -90,6 +103,19 @@ class Collector:
         self._init_recorders()
         self.daily = DailyEnergyV1Store(None, self.vin, runtime.records.store(f"ledger:{ref}:daily"),
                                         time_zone=str(ZONE))
+
+    def energy_pref(self):
+        return self.options.get("powertrain", "auto")
+
+    def set_powertrain(self, preference):
+        require(preference in ("auto", "bev", "reev"))
+        require(not self.options.get("removed") and self.runtime._settings.get(self.vin) is self.options,
+                "vehicle_unavailable")
+        updated = {**self.options, "powertrain": preference}
+        self.runtime.db.write({"vehicles": {**self.runtime._settings, self.vin: updated}})
+        self.options.update(updated)
+        self.reev = preference == "reev" or (
+            preference == "auto" and api.is_reev(self.state.signals if self.state else {}))
 
     def _init_recorders(self):
         store = lambda suffix: self._record.store(f"ledger:{self.ref}:{suffix}")
@@ -113,6 +139,33 @@ class Collector:
         return bool(self.options["record"] and self.state and self.last_update_success
                     and not self.sampling.get("paused") and not self.record_problem
                     and not self.session_problem and not self._pending_pause)
+
+    def recording_health(self, now):
+        """Read-only admin snapshot. Never refresh credentials or request a car frame."""
+        enabled = self.options["record"]
+        retry = None
+        account = self.runtime.account
+        blocked = account.blocked or bool(account.waf_stage)
+        if enabled and not self.app_frame_in_flight and (blocked or self.car_state_problem and self.runtime.can_poll):
+            # Both the account cooldown and the per-car backoff must expire.
+            due = now + int((self._next - time.monotonic()) * 1000)
+            if blocked:
+                due = max(due, int(max(self._rate_limited_until, account.signal_waf_until) * 1000))
+            if due > now:
+                retry = due
+        # A newly enabled recorder may still have an old frame from an earlier manual read.
+        receipt = self.app_received_at or 0
+        if self.sampling.get("pause_reason") == "waiting":
+            receipt = max(receipt, self.sampling.get("watermark") or 0)
+        delayed = bool(enabled and receipt and now - receipt > self._gap_limit_ms(self.interval()))
+        return {
+            "stage": account.waf_stage or self._read_stage,
+            "read_error": self._read_error, "failed_at": self._failed_at,
+            "retry_at": retry, "reading": self.app_frame_in_flight,
+            "delayed": delayed, "sample": self._sample_result,
+            "moving_or_charging": bool(self.trips.active or self.charges.active or
+                                       self._driving() or (self.state and self.state.charging)),
+        }
 
     def publish_grants(self, vehicle):
         """Publish changes synchronously, including while an older state request is in flight."""
@@ -166,6 +219,10 @@ class Collector:
     @property
     def _rate_limited_until(self):
         return self.runtime.account._blocked_until
+
+    @property
+    def _waf_blocked_until(self):
+        return self.runtime.account.signal_waf_until
 
     def _enter_rate_limit(self, _reason):
         self.runtime.account.rate_limited()
@@ -248,32 +305,42 @@ class Collector:
         now, st = time.monotonic(), self.state
         driving = self._driving()
         gear = st.get("gear") if st else None
-        hint = bool(st and not driving and (st.locked is False or st.flag("ready") or gear not in (None, 0, 2)))
+        hint = bool(st and not driving and not st.charging and (st.locked is False or st.flag("ready") or gear not in (None, 0, 2)))
         if hint and not self._launch_hint:
             self._boost_until = now + LAUNCH_BOOST_MAX_SECONDS
         self._launch_hint = hint
         if was_driving and not driving:
             self._short_stop_until = now + DEFAULT_SHORT_STOP_SECONDS
 
-    def _app_view_changed(self):
+    def reschedule(self):
         # A view may speed up reads, but never enable storage or reset a retry delay.
-        if not self._failures and not self.runtime.account.blocked:
-            self._next = getattr(self, "_completed", 0) + self.interval()
+        if not self._failures and not self.runtime.account.blocked and not self.runtime.account.waf_stage:
+            self._planned_wait = self.interval() if hasattr(self, "_completed") else 0
+            self._next = getattr(self, "_completed", 0) + self._planned_wait
         self.runtime._wake.set()
 
     @property
     def polling(self):
         return not self.options.get("removed") and (self.options["record"] or self.app_views.active)
 
+    @property
+    def app_view_seconds(self):
+        return self._interval(viewing=True)
+
     def interval(self):
-        cfg, now = self.runtime.config, time.monotonic()
-        interval = api.choose_poll_seconds(
-            parked=cfg.parked_seconds, trip=cfg.driving_seconds, driving=self._driving(),
-            launch_boost=self._launch_hint and now < self._boost_until,
-            short_stop=now < self._short_stop_until and not (self.state and self.state.charging),
+        return self._interval(viewing=self.app_views.active)
+
+    def _interval(self, *, viewing):
+        cfg, now = self.runtime.intervals, time.monotonic()
+        charging = bool(self.state and self.state.charging)
+        parked = cfg["charging"] if charging and cfg["charging"] is not None else cfg["parked"]
+        return api.choose_poll_seconds(
+            parked=parked, trip=cfg["driving"], driving=self._driving(),
+            launch_boost=not charging and self._launch_hint and now < self._boost_until,
+            short_stop=not charging and now < self._short_stop_until,
             rate_limited=self.runtime.account.blocked,
+            viewing_seconds=(cfg["viewing"] or cfg["driving"]) if viewing else None,
         )
-        return min(interval, VIEW_SECONDS) if self.app_views.active and not self.runtime.account.blocked else interval
 
     async def flush_records(self, *, accepted_sample=False):
         saving_health = self._health_key in self._record.pending
@@ -454,9 +521,14 @@ class Collector:
     async def resume(self):
         await self.recover_interruption(time.time())
         self.runtime.db.write({self.running_key: True})
+        self._sample_result = ""
         self.sampling.update(paused=True, pause_reason="waiting", watermark=now_ms())
         self._save_health()
         await self.flush_records()
+
+    @staticmethod
+    def _gap_limit_ms(interval):
+        return max(300, 3 * interval) * 1000
 
     async def check_gap(self, now):
         last = self.sampling.get("last_at")
@@ -467,8 +539,10 @@ class Collector:
         if not last or self.sampling.get("paused"):
             return
         gap = int(now * 1000) - last
-        interval = self.sampling.get("interval", self.interval())
-        if gap > max(300, 3 * interval) * 1000:
+        # A longer wait requested during this poll cycle is not an outage.
+        # Never apply a new setting retroactively when starting after downtime.
+        interval = max(self.sampling.get("interval", self.interval()), self._planned_wait)
+        if gap > self._gap_limit_ms(interval):
             self.sampling.update(gaps=self.sampling.get("gaps", 0) + 1,
                                  gap_start=last, gap_end=int(now * 1000), gap_reason="sample_gap")
             # Do not attribute unobserved mileage, energy or positions to either side of the gap.
@@ -478,7 +552,7 @@ class Collector:
     async def capture(self, state, now, *, location):
         await self.recover_interruption(now)
         try:
-            await finish_write(self._capture(state, now, location=location))
+            self._sample_result = await finish_write(self._capture(state, now, location=location))
             self.record_problem = self._pending_pause
         except Exception:
             await self._storage_failure(now)
@@ -486,6 +560,7 @@ class Collector:
 
     async def _capture(self, state, now, *, location):
         await self.check_gap(now)
+        self._planned_wait = 0
         if self._pending_pause or self.options.get("removed"):
             return
         location = location and self._grants_at_issue().get("location", False)
@@ -494,7 +569,7 @@ class Collector:
         stamp = reported or collected
         watermark = self.sampling.get("watermark")
         if watermark and stamp <= watermark:
-            return
+            return "before_resume" if stamp else "missing_time"
         st = state if location else _without_location(state)
         observation = await self.archive(
             "ingest", self.sync_vehicle_id, st.raw_layout, {**st.native_raw, **(
@@ -507,15 +582,21 @@ class Collector:
             self.sampling.update(unchanged=self.sampling.get("unchanged", 0) + 1)
             self._save_health()
             await self.flush_records()
-            return
+            if not stamp:
+                return "missing_time"
+            if stamp == self.sampling.get("vehicle_at"):
+                return "repeated"
+            return "older" if stamp < self.sampling.get("vehicle_at", 0) else "expired"
         before = self._last_completed()
-        self.trips.process(st, now=now, reev=self.reev)
+        self.trips.process(st, now=now, reev=self.reev,
+                           c10=api.is_c10(self.vehicle.car_type, self.vehicle.series_name))
         self.charges.process(st, now=now)
         self.sampling.update(last_at=received, vehicle_at=stamp, interval=self.interval(),
                              samples=self.sampling.get("samples", 0) + 1,
                              paused=False, pause_reason="", watermark=None)
         self._save_health()
         await self._commit_links(self._links(before, observation), accepted_sample=True)
+        return "accepted"
 
     def _current(self, vehicles):
         match = next((v for v in vehicles if v.vin == self.vin), None)
@@ -523,13 +604,26 @@ class Collector:
                 and (not self.vehicle.car_id or self.vehicle.car_id == match.car_id), "vehicle_unavailable")
         return project_vehicle(Binding(self.ref, "recorder", SCOPES, self), match)
 
-    async def _fetch(self):
-        items = await self.async_app_vehicles()
+    async def _fetch(self, verified=None):
+        self._read_stage = "vehicle_list"
+        # Reuse only the list obtained in this very phone request. Never
+        # transfer it across a poll queue, cooldown or a new grant lookup.
+        task = self.runtime._grants_task
+        if (verified is not None and verified is self.runtime._latest and task and task.done()
+                and not task.cancelled() and task.exception() is None and not self.runtime.account.blocked
+                and not self.runtime.db.read("reauth")):
+            items = verified
+        else:
+            items = await self.async_app_vehicles()
         vehicle = self._current(items)
         for attempt in range(2):
             revision = self._grant_revision
             client = self.client
+            self._read_stage = "signal"
+            require(not self.runtime.account.waf_stage, "waf_blocked")
             st = await asyncio.to_thread(client.get_car_state, self.vin)
+            if getattr(st, "waf_blocked", False):
+                self.runtime.account.block_waf()
             response = {"code": st.resp_code}
             if api.is_rate_limited(response):
                 self.runtime.account.rate_limited()
@@ -538,17 +632,23 @@ class Collector:
                     self.runtime.account.problem = "upstream_auth"
                     self.runtime.db.write({"reauth": True})
                     raise AppError("upstream_auth")
+                self._read_stage = "vehicle_list"
                 items = await self.runtime.current_grants(rejected=client.session.car_token)
                 vehicle = self._current(items)
                 continue
             if not st.raw and self.vehicle.car_type == "T03":
                 st = await asyncio.to_thread(client.try_t03_car_state, self.vin, st.resp_code) or st
+                if getattr(st, "waf_blocked", False):
+                    self.runtime.account.block_waf()
             response = {"code": st.resp_code}
             if api.is_rate_limited(response):
                 self.runtime.account.rate_limited()
             if api.is_auth_error(response) or api.is_signature_error(response):
                 raise AppError("upstream_auth")
-            require(st.raw and st.resp_code in (0, 200, None), "unavailable")
+            if st.resp_code not in (0, 200, None):
+                raise _StateReadError("network" if st.resp_code == -1 else "rejected")
+            if not st.raw:
+                raise _StateReadError("empty")
             for vin in (st.vin, st.source_vin, st.raw.get("vin")):
                 require(not vin or str(vin).strip().upper() == self.vin, "vehicle_unavailable")
             require(self.runtime.vehicles.get(self.ref) is self, "vehicle_unavailable")
@@ -559,8 +659,16 @@ class Collector:
             return st, {k: v and latest["grants"][k] for k, v in vehicle["grants"].items()}
         raise AppError("upstream_auth")
 
-    async def async_refresh(self, *, scheduled=False):
+    async def refresh_with_grants(self, items):
+        if self._poll.locked():
+            await self.async_refresh()
+        else:
+            await self.async_refresh(verified=items)
+
+    async def async_refresh(self, *, scheduled=False, verified=None):
         requested = time.monotonic()
+        if self._poll.locked() or self._pending_pause:
+            verified = None
         async with self._poll:
             await self.finish_pending_pause()
             # A view may have ended, access may have changed, or a manual read
@@ -572,15 +680,21 @@ class Collector:
                 return
             if self._last_failure_at > requested and self.car_state_problem:
                 raise AppError(self.car_state_problem)
+            require(not self.runtime.account.waf_stage, "waf_blocked")
             self.app_frame_in_flight = True
             try:
-                state, grants = await self._fetch()
+                state, grants = await self._fetch(verified)
             except Exception as exc:
                 await self.finish_pending_pause()
                 self.last_update_success = False
                 self.car_state_problem = exc.code if isinstance(exc, AppError) else "unavailable"
+                self._failed_at = now_ms()
+                self._read_error = (exc.reason if isinstance(exc, _StateReadError) else
+                                    "timeout" if isinstance(exc, TimeoutError) else
+                                    "network" if isinstance(exc, ConnectionError) else "")
                 self._failures = min(self._failures + 1, 6)
-                self._next = time.monotonic() + max(self.interval(), 15 * 2**self._failures)
+                delay = 15 * 60 if self.car_state_problem == "waf_blocked" else max(self.interval(), 15 * 2**self._failures)
+                self._next = time.monotonic() + delay
                 if self.options["record"]:
                     if self.car_state_problem in ("forbidden", "vehicle_unavailable", "upstream_auth"):
                         await self.pause(self.car_state_problem)
@@ -594,12 +708,15 @@ class Collector:
             was_driving = self._driving()
             self.state = state if self._location else _without_location(state)
             self._adapt(was_driving)
-            self.reev = api.is_reev(state.signals)
+            preference = self.energy_pref()
+            self.reev = preference == "reev" or (preference == "auto" and api.is_reev(state.signals))
             self.app_received_at = int(now * 1000)
             self.app_reported_at = state_times(self.state, self.app_received_at)[0]
             self.last_update_success = True
             self._completed = time.monotonic()
             self.car_state_problem = ""
+            self._failed_at = None
+            self._read_stage = self._read_error = self._sample_result = ""
             self._failures = 0
             # Freshness starts at publication, not after archive and ledger I/O.
             self._next = self._completed + self.interval()

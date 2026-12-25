@@ -395,7 +395,16 @@ class Trip:
     end_range_km: float | None = None
     start_range_basis: str | None = None
     end_range_basis: str | None = None
-    _end_range_candidate: tuple[float, float | None, str | None] | None = field(default=None, repr=False)
+    # Retain both readings from the actual endpoint, never from a later parked frame.
+    start_bev_km: float | None = None
+    start_bev_basis: str | None = None
+    start_reev_km: float | None = None
+    start_reev_basis: str | None = None
+    end_bev_km: float | None = None
+    end_bev_basis: str | None = None
+    end_reev_km: float | None = None
+    end_reev_basis: str | None = None
+    _end_range_candidate: tuple | None = field(default=None, repr=False)
 
     @property
     def valid_time(self) -> bool:
@@ -413,7 +422,16 @@ _SUMMARY_FIELDS = (
     "start_lon", "end_lat", "end_lon", "distance_source", "reconstructed", "frozen",
     "approx_time", "gap_seconds", "point_count", "manually_ended", "track_dropped",
     "start_range_km", "end_range_km", "start_range_basis", "end_range_basis",
+    "start_bev_km", "start_bev_basis", "start_reev_km", "start_reev_basis",
+    "end_bev_km", "end_bev_basis", "end_reev_km", "end_reev_basis",
 )
+
+
+def _range_frame(st, when, reev, c10):
+    bev = st.range_with_basis(reev=False, c10=c10)
+    extended = st.range_with_basis(reev=True)
+    primary = st.range_with_basis(c10=c10) if reev is None else extended if reev else bev
+    return (when, *primary, *bev, *extended)
 
 
 class TripRecorder:
@@ -894,7 +912,7 @@ class TripRecorder:
 
     # ── 主入口: 每帧调用 ──
     def process(self, st, now: float | None = None, *, reev: bool | None = None,
-                frame_received: bool = True) -> bool:
+                frame_received: bool = True, c10: bool = False) -> bool:
         """处理实收帧，返回该采样是否可关联到行程。缓存、旧帧和重复帧均不新增采样。"""
         now = now or time.time()
         self.expire(now)
@@ -957,10 +975,10 @@ class TripRecorder:
                     reason="行程开始前观测到里程跳变", prev_pos=prev_pos)
                 self._start(st, frame_time, now, odo)
                 if range_frame:
-                    km, basis = st.range_with_basis(reev=reev)
-                    self._active.start_range_km = km
-                    self._active.start_range_basis = basis
-                    self._active._end_range_candidate = (frame_time, km, basis)
+                    trip = self._active
+                    trip._end_range_candidate = sample = _range_frame(st, frame_time, reev, c10)
+                    (_, trip.start_range_km, trip.start_range_basis, trip.start_bev_km,
+                     trip.start_bev_basis, trip.start_reev_km, trip.start_reev_basis) = sample
                 self._add_point(st, now)
                 if range_frame:
                     self._remember_active(st, frame_time, odo)
@@ -990,8 +1008,7 @@ class TripRecorder:
             candidate = self._active._end_range_candidate
             if (range_frame and frame_time > self._active.started_at
                     and (candidate is None or frame_time > candidate[0])):
-                km, basis = st.range_with_basis(reev=reev)
-                self._active._end_range_candidate = (frame_time, km, basis)
+                self._active._end_range_candidate = _range_frame(st, frame_time, reev, c10)
             # 合并活动行程的写盘。只要有未保存的行驶观测，正常关机时 Store 就会落盘。
             if not self._save_pending:
                 self._save_soon(delay=PERSIST_HEARTBEAT_SECONDS)
@@ -1182,7 +1199,9 @@ class TripRecorder:
         trip.ended_at = max(trip.started_at, self._last_moving_ts or now)
         candidate, trip._end_range_candidate = trip._end_range_candidate, None
         if candidate is not None and candidate[0] == trip.ended_at:
-            _, trip.end_range_km, trip.end_range_basis = candidate
+            _, trip.end_range_km, trip.end_range_basis = candidate[:3]
+            if len(candidate) == 7:  # 0.4.1 stored only the primary reading.
+                (trip.end_bev_km, trip.end_bev_basis, trip.end_reev_km, trip.end_reev_basis) = candidate[3:]
         trip.end_soc = st.soc if st is not None and st.soc is not None else self._last_soc
         trip.end_odo = odo if odo is not None else self._last_odo   # 毛刺帧被过滤时用最后可信值, 不碰原始信号
         if st is not None:

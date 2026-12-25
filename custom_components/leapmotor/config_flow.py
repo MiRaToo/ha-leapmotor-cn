@@ -45,6 +45,10 @@ from .const import (
     MAX_TRIP_STORE_MB,
     MIN_BATTERY_KWH,
     MIN_TRIP_STORE_MB,
+    CONF_CHARGING_POLL_SECONDS,
+    CONF_VIEW_POLL_SECONDS,
+    DEFAULT_CHARGING_POLL_SECONDS,
+    DEFAULT_VIEW_POLL_SECONDS,
     CONF_DRIVING_POLL_SECONDS,
     DEFAULT_DRIVING_POLL_SECONDS,
     MIN_DRIVING_POLL_SECONDS,
@@ -510,6 +514,16 @@ class LeapmotorOptionsFlow(_OptionsFlowBase):
         if first_setup and defaults in ([], ["control"]):
             defaults = list(choices)
         if user_input is not None:
+            # A pairing-only submission from an older form may omit these options.
+            saved = {key: opts[key] for key in (CONF_POLL_SECONDS, CONF_DRIVING_POLL_SECONDS,
+                     CONF_CHARGING_POLL_SECONDS, CONF_VIEW_POLL_SECONDS) if key in opts}
+            user_input = {**saved, **user_input}
+            view = user_input.get(CONF_VIEW_POLL_SECONDS)
+            if view and not MIN_DRIVING_POLL_SECONDS <= view <= 3600:
+                errors[CONF_VIEW_POLL_SECONDS] = "invalid_view_interval"
+            charging = user_input.get(CONF_CHARGING_POLL_SECONDS)
+            if charging and not MIN_POLL_SECONDS <= charging <= 3600:
+                errors[CONF_CHARGING_POLL_SECONDS] = "invalid_charging_interval"
             try:
                 user_input = {**user_input, CONF_AMAP_KEY: validate_key(user_input.get(CONF_AMAP_KEY))}
             except ValueError:
@@ -586,6 +600,9 @@ class LeapmotorOptionsFlow(_OptionsFlowBase):
             elif not errors:
                 return await self._save_options()
 
+        def interval_default(key, default):
+            return submitted.get(key, opts.get(key, default))
+
         def select_many(options):
             return selector.SelectSelector(selector.SelectSelectorConfig(
                 options=[{"value": key, "label": value} for key, value in options.items()],
@@ -642,7 +659,7 @@ class LeapmotorOptionsFlow(_OptionsFlowBase):
                 ),
                 vol.Optional(
                     CONF_POLL_SECONDS,
-                    default=opts.get(CONF_POLL_SECONDS, DEFAULT_POLL_SECONDS),
+                    default=interval_default(CONF_POLL_SECONDS, DEFAULT_POLL_SECONDS),
                 ): selector.NumberSelector(
                     selector.NumberSelectorConfig(
                         min=MIN_POLL_SECONDS, max=3600, step=10,
@@ -651,13 +668,32 @@ class LeapmotorOptionsFlow(_OptionsFlowBase):
                     )
                 ),
                 # 行程采样间隔: 行驶中的车况轮询(也是行程轨迹点的时间分辨率)。
-                # 官方 App 前台对同一个接口就是 6 秒一次, 所以默认 6s; 调大可省请求。
                 vol.Optional(
                     CONF_DRIVING_POLL_SECONDS,
-                    default=opts.get(CONF_DRIVING_POLL_SECONDS, DEFAULT_DRIVING_POLL_SECONDS),
+                    default=interval_default(CONF_DRIVING_POLL_SECONDS, DEFAULT_DRIVING_POLL_SECONDS),
                 ): selector.NumberSelector(
                     selector.NumberSelectorConfig(
                         min=MIN_DRIVING_POLL_SECONDS, max=300, step=1,
+                        mode=selector.NumberSelectorMode.BOX,
+                        unit_of_measurement="秒",
+                    )
+                ),
+                vol.Optional(
+                    CONF_CHARGING_POLL_SECONDS,
+                    default=interval_default(CONF_CHARGING_POLL_SECONDS, DEFAULT_CHARGING_POLL_SECONDS),
+                ): selector.NumberSelector(
+                    selector.NumberSelectorConfig(
+                        min=0, max=3600, step=1,
+                        mode=selector.NumberSelectorMode.BOX,
+                        unit_of_measurement="秒",
+                    )
+                ),
+                vol.Optional(
+                    CONF_VIEW_POLL_SECONDS,
+                    default=interval_default(CONF_VIEW_POLL_SECONDS, DEFAULT_VIEW_POLL_SECONDS),
+                ): selector.NumberSelector(
+                    selector.NumberSelectorConfig(
+                        min=0, max=3600, step=1,
                         mode=selector.NumberSelectorMode.BOX,
                         unit_of_measurement="秒",
                     )

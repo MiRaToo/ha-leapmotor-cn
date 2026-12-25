@@ -283,6 +283,7 @@ def test_charge_telemetry_and_history_are_independent_of_appointment_access(tmp_
                 await history.call("state")
             previous = await history.call("history/charging/history", vin=car.vin)
             assert previous["sessions"]
+            assert all("position" not in row for row in previous["sessions"])
 
             vehicle = client.vehicles[0]
             client.vehicles[0] = replace(vehicle, raw={**vehicle.raw, "rightList": "110,193,480"})
@@ -296,7 +297,13 @@ def test_charge_telemetry_and_history_are_independent_of_appointment_access(tmp_
             await no_plan(history)
             for device in (phone, history):
                 sessions = (await device.call("history/charging/history", vin=car.vin))["sessions"]
-                assert [row for row in sessions if not row["active"]] == previous["sessions"]
+                if device is history:
+                    assert all("position" not in row for row in sessions)
+                else:
+                    assert any(row.get("position") for row in sessions if not row["active"])
+                completed = [{k: v for k, v in row.items() if k != "position"}
+                             for row in sessions if not row["active"]]
+                assert completed == previous["sessions"]
                 assert [row["peak_kw"] for row in sessions if row["active"]] == [pytest.approx(6.48)]
             assert not client.sent and client.plans[car.vin]["percent"] == 90
             health = {"kind": "charge", "health": True}

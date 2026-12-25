@@ -155,8 +155,15 @@ class Manager:
         self.lock = asyncio.Lock()
         self.service = AppService(self.data["instance_id"],
                                   hass.config.path(".storage", "leapmotor_app_commands.sqlite"), self.resolve,
-                                  phone_provider=CloudPhoneProvider())
+                                  phone_provider=CloudPhoneProvider(), phone_registered=self._phone_registered)
         self.lan = LanTransport(self, hass.config.path(".storage", "leapmotor_app_lan_nonces.sqlite"))
+
+    async def _phone_registered(self, target):
+        from .app_journal import fingerprint
+        async with self.lock:
+            require(not self._unsaved, "unavailable")
+            return any(fingerprint([device["phone_key"]]) == target
+                       for device in self.data["devices"].values() if device.get("phone_key"))
 
     def devices(self, entry_id):
         return {dev["device_id"]: dev["label"] for dev in self.data["devices"].values()

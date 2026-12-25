@@ -507,7 +507,8 @@ def test_persistence_and_resume_after_restart():
 
 
 @pytest.mark.parametrize("end_range_km", [0, None, 266.5])
-def test_range_candidate_is_saved_with_active_trip_and_used_after_restart(end_range_km):
+@pytest.mark.parametrize("legacy", [True, False])
+def test_range_candidate_is_saved_with_active_trip_and_used_after_restart(end_range_km, legacy):
     class DelayedStore(FakeStore):
         pending = None
 
@@ -527,6 +528,12 @@ def test_range_candidate_is_saved_with_active_trip_and_used_after_restart(end_ra
     last_range = {} if end_range_km is None else {"3261": end_range_km}
     rec.process(frame(T0 + 20, odo=1002, range_signals=last_range), now=T0 + 20, reev=True)
     store.flush()  # 正常关机会执行最近一次安排的 Store 回调。
+    if legacy:
+        active = store.data["active"]
+        active["_end_range_candidate"] = active["_end_range_candidate"][:3]
+        for key in list(active):
+            if "_bev_" in key or "_reev_" in key:
+                del active[key]
 
     restored = TripRecorder(None, "TESTVIN", store=store)
     asyncio.run(restored.async_load())
@@ -1163,3 +1170,38 @@ def test_track_points_carry_timestamp():
     assert pts[0][4] == st.soc
     assert pts[0][2] == 30.0           # 车速
     assert pts[0][3] == pytest.approx(1_700_000_000.0)   # 采样时刻
+
+
+@pytest.mark.parametrize("signals", [
+    {"2188": 307, "3260": 307, "3261": 1717, "3259": 0},
+    {"2188": 307, "3257": 307, "3261": 1717},
+])
+def test_disputed_total_and_cross_cycle_do_not_latch_reev(signals):
+    state = frame(T0, range_signals=signals)
+    assert not api_client.is_reev(state.signals)
+    assert state.range_with_basis() == (307, "live")
+
+
+def test_c10_range_guard_only_applies_to_electric_and_preserves_real_totals():
+    state = frame(T0, range_signals={"2188": 1717, "3260": 307, "3261": 1717, "3259": 1410})
+    assert state.range_with_basis(reev=False, c10=True) == (307, "WLTC:ev")
+    assert state.range_with_basis(reev=True, c10=True) == (1717, "WLTC:total")
+    assert state.range_with_basis(reev=False) == (1717, "live")
+    state = frame(T0, range_signals={"2188": 1717})
+    assert state.range_with_basis(reev=False, c10=True) == (None, None)
+    state = frame(T0, range_signals={"3260": 307, "3259": 1000})
+    assert state.range_with_basis(reev=True) == (1307, "WLTC:combined")
+
+
+def test_trip_keeps_alternate_readings_from_same_endpoint_only():
+    rec = recorder()
+    for offset, km in ((0, 316), (50, 307), (70, 292), (130, 290)):
+        parked = offset >= 70
+        st = frame(T0 + offset, odo=1007 if offset else 1000, speed=0 if parked else 30,
+                   gear=0 if parked else 1, range_signals={"2188": km, "3261": km + 1410})
+        rec.process(st, now=T0 + offset, reev=True, c10=True)
+    trip, = rec.trips
+    assert (trip.start_range_km, trip.end_range_km) == (1726, 1717)
+    assert (trip.start_reev_km, trip.end_reev_km) == (1726, 1717)
+    assert (trip.start_bev_km, trip.end_bev_km) == (316, 307)
+    assert trip.start_bev_basis == trip.end_bev_basis == "live"

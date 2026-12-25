@@ -114,3 +114,27 @@ def test_persist_clears_latch_when_bev_chosen():
     """选「纯电」时顺手清掉自动判定的记忆 —— 否则切回「自动」会把误判捡回来。"""
     src = _func_src(PKG / "coordinator.py", "_persist")
     assert "ENERGY_BEV" in src, "_persist 没有处理手动选「纯电」的情形(记忆没清)"
+
+
+def test_app_powertrain_persists_through_ha_entry_reload():
+    from types import SimpleNamespace
+
+    env = dict(ENERGY_BEV="bev", ENERGY_REEV="reev", DEFAULT_ENERGY_TYPE="auto",
+               CONF_ENERGY_TYPE="energy_type", is_reev=lambda signals: bool(signals.get("fuel")))
+    for name in ("set_powertrain", "energy_pref", "_energy_pref_is_reev"):
+        exec(_func_src(PKG / "coordinator.py", name), env)
+    entry = SimpleNamespace(entry_id="one", data={"vin": "test", "reev": True}, options={"record": True})
+    reloads = []
+    entries = SimpleNamespace(async_update_entry=lambda item, **updates: vars(item).update(updates),
+                              async_schedule_reload=reloads.append)
+    coord = SimpleNamespace(entry=entry, hass=SimpleNamespace(config_entries=entries),
+                            state=SimpleNamespace(signals={"fuel": True}), reev=True)
+    coord.energy_pref = lambda: env["energy_pref"](coord)
+    env["set_powertrain"](coord, "bev")
+    assert entry.options == {"record": True, "energy_type": "bev"}
+    assert entry.data == {"vin": "test", "reev": False}
+    assert not env["_energy_pref_is_reev"](coord) and reloads == ["one"]
+    env["set_powertrain"](coord, "reev")
+    assert env["_energy_pref_is_reev"](coord)
+    env["set_powertrain"](coord, "auto")
+    assert coord.reev and reloads == ["one", "one"]
