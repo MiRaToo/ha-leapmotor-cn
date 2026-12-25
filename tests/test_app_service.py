@@ -359,6 +359,14 @@ def test_ha_recording_baseline_accepts_only_fresh_advancing_measurements():
     assert clock.last_sample_at == now + 7_000
 
 
+def test_vehicle_model_signals_preserve_missing_doors(host):
+    state = host.call("state")
+    assert state["doorOpen"] == [None] * 4 and state["windshieldDefrost"] is None
+    host.state.raw.update({"1277": 1, "1278": 0, "1279": "1", "1280": 255, "1945": True})
+    state = host.call("state")
+    assert state["doorOpen"] == [True, False, True, None] and state["windshieldDefrost"] is True
+
+
 def test_minimal_state_isolated_and_strict_identifiers(host):
     assert host.call("info")["protocol_version"] == 1
     for op in ("checkin", "control/raw", "car_call", "bluetooth/key", "login"):

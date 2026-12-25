@@ -552,6 +552,8 @@ def project_state(binding: Binding, vehicle: dict) -> dict:
         "rangeKm": km, "rangeReadings": reads,
         "fuelPercent": n("3235"), "fuelRangeKm": reads["fuel"],
         "locked": flag("1298"), "sentry": flag("3636"), "trunkOpen": flag("1281"),
+        "doorOpen": [flag(key) for key in ("1277", "1278", "1279", "1280")],
+        "windshieldDefrost": flag("1945"),
         "windowOpen": True if True in window_flags else False if None not in window_flags else None,
         "windowPercent": window_percent, "sunshadeOpen": shade > 0 if shade is not None else None,
         "sunshadePercent": shade, "insideTempC": n("1349"), "outsideTempC": None,
