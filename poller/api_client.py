@@ -578,11 +578,11 @@ def order_addresses_by_family(infos: list, prefer_ipv4: bool = True) -> list:
 
 def choose_poll_seconds(*, parked: int, trip: int, driving: bool, launch_boost: bool,
                         short_stop: bool = False, rate_limited: bool = False,
-                        floor: int = 6) -> int:
+                        floor: int = 6, viewing_seconds: int | None = None) -> int:
     """轮询档位决策(纯函数, 便于单测)。
 
     档位与依据:
-      * **行驶中** → `trip`(行程采样间隔, 默认 6s)。官方 App 前台对同一个车况接口就是 6 秒一次,
+      * **行驶中** → `trip`(行程采样间隔，默认 6 秒)。
         这个值同时决定行程轨迹点的时间分辨率。
       * **出发提速**(解锁 / 上电 / 非 P 挡, 且开关打开) → 也用 `trip`:
         停车档默认 60s, 不提速的话"出发后的头一分钟"会整段丢掉(等价 EU 版 mate 的 PARKED_ALERT)。
@@ -600,6 +600,8 @@ def choose_poll_seconds(*, parked: int, trip: int, driving: bool, launch_boost: 
         return max(base * 2, 120)
     if driving or launch_boost or short_stop:
         return max(int(trip), floor)
+    if viewing_seconds is not None:
+        return min(base, max(floor, int(viewing_seconds)))
     return base
 
 
@@ -1002,6 +1004,7 @@ class CarState:
     # 响应里的业务码(0=成功)。解析函数**不会**因非 0 抛异常(它只回空对象),
     # 所以调用方要拿这个码去判断"是限流/风控还是普通失败"(见 is_rate_limited)。
     resp_code: int | None = None
+    waf_blocked: bool = False
 
     # ── 便捷读取 ──
     def get(self, name: str) -> float | None:
@@ -1266,8 +1269,28 @@ _NATIVE_SIGNALS = frozenset({
 })
 
 
+class WAFBlockedError(RuntimeError):
+    """The upstream gateway returned a block page instead of a vehicle list."""
+
+
+def is_waf_blocked(response: Any) -> bool:
+    """Require a gateway status AND a recognizable block page. A bare 405 is ambiguous."""
+    if not isinstance(response, dict) or response.get("_status") not in (403, 405, 406, 429):
+        return False
+    raw = response.get("_raw")
+    if not isinstance(raw, str):
+        return False
+    page = raw[:32768].lower()
+    return any(marker in page for marker in (
+        "aliyun_waf", "aliyunwaf", "aliyundoc.com/zh/waf", "阿里云web应用防火墙",
+        "waf.aliyun", "web application firewall", "web应用防火墙",
+    ))
+
+
 def parse_car_state(payload: dict) -> CarState:
     """把 `signal/info/query` 的响应解析成 CarState。"""
+    if is_waf_blocked(payload):
+        return CarState(waf_blocked=True)
     data = (payload or {}).get("data") if isinstance(payload, dict) else None
     data = data if isinstance(data, dict) else {}
     raw = data.get("signalMap") if isinstance(data.get("signalMap"), dict) else {}
@@ -1371,6 +1394,8 @@ def _has_named_car_signals(source: Any) -> bool:
 
 def parse_t03_car_state(payload: Any, vin: str) -> CarState:
     """兼容 T03 数字/具名 signalMap 与具名 data；失败和未知值不产生假车况。"""
+    if is_waf_blocked(payload):
+        return CarState(waf_blocked=True)
     code = _t03_code(payload)
     if is_rate_limited(payload):
         return CarState(resp_code=1023)
@@ -2156,6 +2181,8 @@ class LeapmotorClient:
         **该账号在此车上被授权的 cmdId 清单** —— 判断某条指令能否下发就看它。
         """
         resp = self.global_call(EP_VEHICLE_LIST)
+        if is_waf_blocked(resp):
+            raise WAFBlockedError("waf_blocked")
         items = _extract_vehicles(resp)
         if items:
             s = self.session
@@ -2861,6 +2888,8 @@ class LeapmotorClient:
         self._t03_probe_after[vin] = time.monotonic() + T03_COMPAT_COOLDOWN_SECONDS
         self._require_session()
         route = self.global_call("v1/vehicle/getCarRoute", {"vin": vin})
+        if is_waf_blocked(route):
+            return CarState(waf_blocked=True)
         code = 1023 if is_rate_limited(route) else _t03_code(route)
         data = route.get("data") if isinstance(route, dict) else None
         if code != 0 or not isinstance(data, dict) or data.get("vin", vin) != vin:
