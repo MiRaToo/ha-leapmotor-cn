@@ -5,9 +5,11 @@ import asyncio
 import json
 import math
 import re
+import sqlite3
 import time
 
 from .app_models import AppError, Binding, fields, num, require
+from .charging import archived_charge_position, charge_position
 
 HISTORY_READ_OPERATIONS = (
     "v1/info", "v1/vehicles", "v1/bootstrap", "v1/pull", "v2/membership", "v2/memberships",
@@ -171,6 +173,52 @@ def _charge(row, originals=None):
     return result
 
 
+async def _add_charge_positions(c, rows):
+    """Called only after the request and current vehicle grant both allow location."""
+    recorder = getattr(c, "charges", None)
+    sessions = {}
+    if recorder and recorder.vin == c.vin:
+        for session in (*getattr(recorder, "sessions", ()), getattr(recorder, "active", None)):
+            if isinstance(session, dict) and isinstance(session.get("id"), str):
+                sessions[session["id"]] = session
+    missing = {}
+    targets = {}
+    for row in rows:
+        rid = row.get("id", row.get("record_id"))
+        if not isinstance(rid, str) or not rid:
+            continue
+        if "record_id" in row:
+            start, end = row.get("started_at_ms"), row.get("ended_at_ms")
+        else:
+            start = num(row.get("started_at"), 0, 2**43)
+            end = num(row.get("ended_at") or row.get("last_at"), 0, 2**43)
+            if start is None or end is None:
+                continue
+            start, end = round(start * 1000), round(end * 1000)
+        if type(start) is not int or type(end) is not int or end < start:
+            continue
+        saved = sessions.get(rid, {}).get("position")
+        if isinstance(saved, dict):
+            point = charge_position(saved.get("lat"), saved.get("lon"), saved.get("at_ms"),
+                                    saved.get("coordinate_system"))
+            if point and start <= point["at_ms"] <= end:
+                row["position"] = point
+                continue
+        missing[rid] = (start, end)
+        targets[rid] = row
+    archive = getattr(c, "sync_archive", None)
+    vid = getattr(c, "sync_vehicle_id", "")
+    if missing and archive and archive.ready and vid:
+        try:
+            positions = await asyncio.to_thread(archive.run, "charge_positions", vid, c.vin,
+                                                missing, archived_charge_position)
+        except (sqlite3.Error, RuntimeError, OSError, ValueError):
+            # Optional archive data must not take down the independent charging ledger.
+            return
+        for rid, point in positions.items():
+            targets[rid]["position"] = point
+
+
 def _index_row(row):
     result = _select(row, _INDEX_KEYS)
     for key in ("soc_start", "soc_end"):
@@ -291,7 +339,10 @@ async def _archive(method, c, p, location):
         key = "\0".join((info["source_id"], info["dataset_id"], vid))
         page = index.query(key, begin, end, limit=limit, page_token=_page(p))
         require(page["requested_range"] == {"from_ms": begin, "to_ms": end}, "invalid_cursor")
-        return {**identity, **page, "vin": c.vin, "rows": [_index_row(row) for row in page["rows"]]}
+        rows = [_index_row(row) for row in page["rows"]]
+        if location:
+            await _add_charge_positions(c, rows)
+        return {**identity, **page, "vin": c.vin, "rows": rows}
     require(p.get("vehicle_id") == vid, "vehicle_unavailable")
     if method == "v1/bootstrap":
         fields(p, ("vehicle_id",), ("page_token", "limit"))
@@ -461,7 +512,10 @@ async def history_request(operation: str, params: dict, bindings: list[Binding])
             sessions = c.charges.view(_int(p.get("days", 30), 31))["sessions"]
             originals = {s["id"]: s for s in getattr(c.charges, "sessions", ())
                          if isinstance(s, dict) and isinstance(s.get("id"), str)}
-            return {"vin": c.vin, "sessions": [_charge(row, originals) for row in sessions]}
+            rows = [_charge(row, originals) for row in sessions]
+            if location:
+                await _add_charge_positions(c, rows)
+            return {"vin": c.vin, "sessions": rows}
         return await _archive(operation, c, p, location)
     except ValueError as exc:
         raise AppError(str(exc) if str(exc) in _PUBLIC_ERRORS else "invalid_format") from None

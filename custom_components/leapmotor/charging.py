@@ -8,10 +8,10 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 try:  # HA 运行时走包内相对导入
-    from .app_models import stamp, state_times
+    from .app_models import num, stamp, state_times
     from .official_charge import scale_intervals
 except ImportError:  # pytest 以裸模块名导入 charging 时
-    from app_models import stamp, state_times
+    from app_models import num, stamp, state_times
     from official_charge import scale_intervals
 
 MAX_GAP_SECONDS = 900
@@ -50,6 +50,53 @@ def _sample_time(state: Any, now: float) -> float | None:
         signal = state.get("signal_time")
         at = stamp(signal if signal is not None else getattr(state, "collect_time", None), received)
     return at / 1000 if at else None
+
+
+def _parked_charging(state: Any) -> bool:
+    speed = number(state.get("speed"))
+    gear = number(state.get("gear"))
+    return (state.vehicle_state == "parked" and state.charging is True
+            and not (speed is not None and speed > 0) and gear not in (1, 3))
+
+
+def charge_position(lat, lon, at_ms, system):
+    """Whitelist the four fields that may cross a location-authorized boundary."""
+    lat, lon = num(lat, -90, 90), num(lon, -180, 180)
+    if (lat is None or lon is None or (lat == 0 and lon == 0)
+            or system not in ("wgs84", "gcj02") or type(at_ms) is not int):
+        return None
+    return {"lat": lat, "lon": lon, "coordinate_system": system, "at_ms": at_ms}
+
+
+def _frame_position(state, at, now):
+    system = getattr(state, "coordinate_system", None)
+    if system not in ("wgs84", "gcj02") or not -5 <= now - at <= MAX_GAP_SECONDS:
+        return None
+    try:
+        return charge_position(getattr(state, "latitude", None), getattr(state, "longitude", None),
+                               round(at * 1000), system)
+    except (TypeError, ValueError, OverflowError):
+        # Malformed optional GPS signals must never interrupt energy accounting.
+        return None
+
+
+def archived_charge_position(sample, vin):
+    """Use the recorder's original measurement clock and validity checks, not fetch time."""
+    import json
+    from .api import parse_car_state, parse_t03_car_state
+
+    raw = json.loads(sample["signals_raw"])
+    timestamps = json.loads(sample["source_timestamps"])
+    if not isinstance(raw, dict) or not isinstance(timestamps, dict):
+        return None
+    payload = {"code": 0, "data": {"vin": vin, "signalMap": raw}}
+    state = (parse_t03_car_state(payload, vin) if sample["layout"] in ("named_signal", "named_data")
+             else parse_car_state(payload))
+    state.source_timestamps = timestamps
+    state.coordinate_system = sample["coordinate_system"]
+    now = sample["received_at_ms"] / 1000
+    at = _sample_time(state, now)
+    return _frame_position(state, at, now) if at is not None and _parked_charging(state) else None
 
 
 def minute_of(value: str) -> int:
@@ -335,11 +382,7 @@ class ChargeRecorder:
         if at <= self._seen:
             return
         self._seen = at
-        speed = number(state.get("speed"))
-        gear = number(state.get("gear"))
-        valid = (state.vehicle_state == "parked" and state.charging is True
-                 and not (speed is not None and speed > 0) and gear not in (1, 3))
-        if not valid:
+        if not _parked_charging(state):
             if self.active:
                 unknown = state.charging is None or state.vehicle_state is None
                 self._finish(float(self.active["last_at"]), "状态未知" if unknown else "停止充电", partial=unknown)
@@ -364,6 +407,12 @@ class ChargeRecorder:
         if kind!="unknown" and known and kind not in known:
             self._finish(float(self.active["last_at"]),"充电枪类型改变")
             self.active={"id":f"charge-{int(at*1000)}","started_at":at,"last_at":at,"soc_start":soc,"soc_end":soc,"intervals":[],"partial":False,"power_samples":[],"soc_samples":[],"peak_kw":None,"charge_types":[]}
+        # Keep this private to the ledger. Cards and unscoped consumers use
+        # session_record(), which intentionally excludes the point.
+        if "position" not in self.active:
+            point = _frame_position(state, at, now)
+            if point:
+                self.active["position"] = point
         kinds=self.active.setdefault("charge_types", [])
         if kind not in kinds: kinds.append(kind)
         samples=self.active.setdefault("power_samples", [])

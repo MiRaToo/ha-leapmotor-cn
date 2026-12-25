@@ -532,6 +532,73 @@ def charge_frames(host, powers, *, finish=True):
     return rec, {"from_ms": start * 1000, "to_ms": (start + 600) * 1000}
 
 
+def _charge_views(host, bounds, **params):
+    return (request(host, "charging/history", **params)["sessions"][0],
+            request(host, "charging/records/v1", **bounds, **params)["rows"][0])
+
+
+def test_private_charge_fix_survives_restart_and_respects_both_grants(history):
+    history.allow("state", "mileage", "location")
+    rec, bounds = charge_frames(history, [True], finish=False)
+    start = bounds["from_ms"]
+    for i, lat in enumerate([0, GPS, GPS + 1], 1):
+        at = start + i * 60000
+        state = api.parse_car_state({"data": {"collectTime": at, "signalMap": {
+            "3": lat, "2": LON if lat else 0, "1010": 0, "1149": 1, "1319": 0, "1204": 20}}})
+        rec.process(state, now=at / 1000)
+    expected = {"lat": GPS, "lon": LON, "at_ms": start + 120000, "coordinate_system": "gcj02"}
+    assert request(history, "charging/history")["sessions"][0]["position"] == expected
+    rec.pause_capture()
+    assert "position" not in rec.view()["sessions"][0]
+    assert "position" not in history.charge_history_index.rows[rec.sessions[0]["id"]]
+    rec._store.saved = deepcopy(rec._store.pending())
+    history.charges = ChargeRecorder(None, VIN, 67, store=rec._store, timezone=rec.timezone)
+    asyncio.run(history.charges.async_load())
+    for row in _charge_views(history, bounds):
+        assert row["position"] == expected
+    for row in _charge_views(history, bounds, omit_location=True):
+        assert "position" not in row
+    history.allow("state", "mileage")
+    for row in _charge_views(history, bounds):
+        assert "position" not in row
+
+
+@pytest.mark.parametrize("named", [False, True])
+def test_charge_fix_from_native_members_only_does_not_rewrite_history(history, named):
+    history.allow("state", "mileage", "location")
+    recorder, bounds = charge_frames(history, [True] * 4)
+    snapshot = deepcopy(recorder._dump())
+    archive, vid = history.sync_archive, history.sync_vehicle_id
+    rid, start = recorder.sessions[0]["id"], bounds["from_ms"]
+    signals = {"latitude": GPS, "longitude": LON, "gearStatus": 0, "speed": 0, "chargeState": 1} if named else {
+        "3": GPS, "2": LON, "1010": 0, "1319": 0, "1149": 1}
+    def link(at, changes=None, other=False, lag=0):
+        raw = {**signals, **(changes or {})}
+        oid = archive.run("ingest", vid, "named_data" if named else "signal_map", raw,
+                          {"data.collectTime" if named else "collectTime": at}, at + lag, "gcj02")
+        archive.run("associate_observation", vid, "charge", "other" if other else rid,
+                    oid, "completed", start, start + 180000, VIN)
+
+    link(start, other=True)
+    link(start, {"speed" if named else "1319": 27})
+    link(start + 60000, {"chargeState" if named else "1149": 2})
+    link(start + 120000, lag=1_200_000)
+    link(start + 240000)
+    for row in _charge_views(history, bounds):
+        assert "position" not in row
+    # The last accepted charge frame can also be its recorded end time.
+    link(start + 180000)
+    for row in _charge_views(history, bounds):
+        assert row["position"] == {"lat": GPS, "lon": LON, "at_ms": start + 180000,
+                                   "coordinate_system": "gcj02"}
+    assert recorder._dump() == snapshot
+    assert "position" in _charge_views(history, bounds)[0]
+    for row in _charge_views(history, bounds, omit_location=True):
+        assert "position" not in row
+    history.sync_vehicle_id = history.other
+    assert "position" not in request(history, "charging/history")["sessions"][0]
+
+
 @pytest.mark.parametrize("source,powers,kwh", [
     ("soc", (False, False, False), 2.01),
     ("power", (True, True, True), 0.2),
