@@ -146,16 +146,16 @@ def test_launch_and_short_stop_windows_cool_down(tmp_path):
             assert c.interval() == 60
             c.state = sample_frame(c.vin, extra={"1298": 0})
             c._adapt(False)
-            assert c.interval() == 15
+            assert c.interval() == 6
             c._boost_until = time.monotonic() - 1
             c._adapt(False)
             assert c.interval() == 60
             c.state = sample_frame(c.vin, driving=True)
             c._adapt(False)
-            assert c.interval() == 15
+            assert c.interval() == 6
             c.state = sample_frame(c.vin)
             c._adapt(True)
-            assert c.interval() == 15
+            assert c.interval() == 6
             c.state = sample_frame(c.vin, charging=True)
             c._adapt(False)
             assert c.interval() == 60

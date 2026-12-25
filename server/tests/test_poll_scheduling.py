@@ -47,11 +47,11 @@ def test_blocked_car_cannot_delay_siblings_or_start_parallel_reads(tmp_path, mon
             rt._poll_task = asyncio.create_task(rt._poll_loop())
             try:
                 await until(lambda: polls[slow.vin] and polls[fast.vin] and fast.ref not in rt._vehicle_jobs)
-                for tick in (15, 30, 45):
+                for tick in (6, 12, 18):
                     elapsed = tick
                     rt._wake.set()
                     await until(lambda: polls[fast.vin][-1] == tick and fast.ref not in rt._vehicle_jobs)
-                assert polls[fast.vin] == [0, 15, 30, 45] and polls[slow.vin] == [0]
+                assert polls[fast.vin] == [0, 6, 12, 18] and polls[slow.vin] == [0]
                 assert list(rt._vehicle_jobs) == [slow.ref]
             finally:
                 release.set()

@@ -9,7 +9,7 @@ from server.leap.app_models import AppError
 from server.simulation import sample_frame
 from server.tests.test_recording import config, instance
 
-DEFAULT = dict(driving=15, parked=60, charging=None, viewing=None)
+DEFAULT = dict(driving=6, parked=60, charging=None, viewing=None)
 CUSTOM = dict(driving=27, parked=100, charging=150, viewing=None)
 
 
@@ -61,7 +61,7 @@ def test_boost_and_charge_do_not_override_driving(tmp_path):
             c.app_views.update("phone", "view", leave=True)
             assert c.interval() == 150
             await rt.admin("intervals", DEFAULT)
-            assert c.interval() == 60 and c.app_view_seconds == 15
+            assert c.interval() == 60 and c.app_view_seconds == 6
     asyncio.run(run())
 
 

@@ -206,7 +206,7 @@ test('interval settings hide on an older backend, preserve edits and post all fo
   }
   const { context, elements } = invitationForm();
   const panel = elements['interval-panel'], form = elements.intervals;
-  const defaults = { driving: 15, parked: 60, charging: null, viewing: null };
+  const defaults = { driving: 6, parked: 60, charging: null, viewing: null };
   form.elements = Object.fromEntries(Object.keys(defaults).map(key => [key, {
     validity: {}, focus() {}, get valueAsNumber() { return Number(this.value); },
     set defaultValue(value) { this.initial = String(value); }, get defaultValue() { return this.initial; },
@@ -228,7 +228,7 @@ test('interval settings hide on an older backend, preserve edits and post all fo
   context.renderIntervals(defaults);
   assert.equal(panel.hidden, false);
   const { driving, parked, charging, viewing } = form.elements;
-  assert.deepEqual([driving.value, parked.value, charging.value, viewing.value], ['15', '60', '', '']);
+  assert.deepEqual([driving.value, parked.value, charging.value, viewing.value], ['6', '60', '', '']);
   driving.value = '61';
   await save();
   assert.match(elements.notice.textContent, /行驶间隔不能超过驻车间隔/);

@@ -108,12 +108,12 @@ def test_standalone_foreground_interval_is_per_car_and_retains_trip_cadence(tmp_
             view = str(uuid4())
             assert one.car.interval() == two.car.interval() == parked
             await one.call("state", view_id=view)
-            assert one.car.interval() == 15 and two.car.interval() == parked
+            assert one.car.interval() == 6 and two.car.interval() == parked
             await one.call("state", end_view=view)
             assert one.car.interval() == parked
             assert one.car._next == pytest.approx(one.car._completed + parked, abs=0.01)
             await two.call("state", view_id=view)
-            assert one.car.interval() == parked and two.car.interval() == 15
+            assert one.car.interval() == parked and two.car.interval() == 6
             two.client.frames[two.car.vin] = sample_frame(two.car.vin, driving=True)
             await two.call("state", refresh=True)
             await two.call("state", end_view=view)
@@ -283,6 +283,7 @@ def test_charge_telemetry_and_history_are_independent_of_appointment_access(tmp_
                 await history.call("state")
             previous = await history.call("history/charging/history", vin=car.vin)
             assert previous["sessions"]
+            assert all("position" not in row for row in previous["sessions"])
 
             vehicle = client.vehicles[0]
             client.vehicles[0] = replace(vehicle, raw={**vehicle.raw, "rightList": "110,193,480"})
@@ -296,7 +297,13 @@ def test_charge_telemetry_and_history_are_independent_of_appointment_access(tmp_
             await no_plan(history)
             for device in (phone, history):
                 sessions = (await device.call("history/charging/history", vin=car.vin))["sessions"]
-                assert [row for row in sessions if not row["active"]] == previous["sessions"]
+                if device is history:
+                    assert all("position" not in row for row in sessions)
+                else:
+                    assert any(row.get("position") for row in sessions if not row["active"])
+                completed = [{k: v for k, v in row.items() if k != "position"}
+                             for row in sessions if not row["active"]]
+                assert completed == previous["sessions"]
                 assert [row["peak_kw"] for row in sessions if row["active"]] == [pytest.approx(6.48)]
             assert not client.sent and client.plans[car.vin]["percent"] == 90
             health = {"kind": "charge", "health": True}

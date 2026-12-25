@@ -545,7 +545,7 @@ def choose_poll_seconds(*, parked: int, trip: int, driving: bool, launch_boost: 
     """轮询档位决策(纯函数, 便于单测)。
 
     档位与依据:
-      * **行驶中** → `trip`(行程采样间隔，默认 15 秒)。
+      * **行驶中** → `trip`(行程采样间隔，默认 6 秒)。
         这个值同时决定行程轨迹点的时间分辨率。
       * **出发提速**(解锁 / 上电 / 非 P 挡, 且开关打开) → 也用 `trip`:
         停车档默认 60s, 不提速的话"出发后的头一分钟"会整段丢掉(等价 EU 版 mate 的 PARKED_ALERT)。

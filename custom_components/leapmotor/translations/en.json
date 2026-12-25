@@ -93,7 +93,7 @@
           "leapmore_media_devices": "Paired devices allowed to see vehicle images and media",
           "leapmore_revoke": "Devices to revoke"
         },
-        "description": "By default, HA checks a parked vehicle every 60 seconds and a moving vehicle every 15 seconds. Charging follows the parked interval. Longer intervals reduce requests and leave more space between route points.\n\nTrip storage usage is {usage}. Monthly tracks are removed oldest first when the storage limit is reached. Trip summaries are kept.",
+        "description": "By default, HA checks a parked vehicle every 60 seconds and a moving vehicle every 6 seconds. Charging follows the parked interval. Longer intervals reduce requests and leave more space between route points.\n\nTrip storage usage is {usage}. Monthly tracks are removed oldest first when the storage limit is reached. Trip summaries are kept.",
         "data_description": {
           "charging_poll_seconds": "Enter 0 to follow the parked interval, or choose 20–3600 seconds.",
           "view_poll_seconds": "Use 0 to follow the driving interval or choose 6–3600 seconds. When parked or charging, HA uses the shorter interval. Driving, departure and short stops follow the trip interval.",

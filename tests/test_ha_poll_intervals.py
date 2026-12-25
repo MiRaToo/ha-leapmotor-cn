@@ -25,7 +25,7 @@ def test_options_defaults_saved_values_and_invalid_charging(flow):
         return asyncio.run(options.async_step_init(data))
 
     defaults = submit()["data_schema"]({})
-    assert defaults["poll_seconds"] == 60 and defaults["driving_poll_seconds"] == 15
+    assert defaults["poll_seconds"] == 60 and defaults["driving_poll_seconds"] == 6
     assert defaults["view_poll_seconds"] == 0 and defaults["charging_poll_seconds"] == 0
     saved = dict(poll_seconds=120, driving_poll_seconds=6,
                  view_poll_seconds=31, charging_poll_seconds=85)
@@ -47,7 +47,7 @@ def state(*, driving=False, charging=False, unlocked=False):
 
 @pytest.mark.parametrize("mode", ["driving", "launch", "short_stop"])
 @pytest.mark.parametrize("options, expected", [
-    ({}, 15), ({"driving_poll_seconds": 6}, 6),
+    ({}, 6), ({"driving_poll_seconds": 15}, 15),
     ({"driving_poll_seconds": 37, "view_poll_seconds": 6}, 37),
 ])
 def test_driving_cadence_ignores_foreground_interval(runtime, mode, options, expected):
@@ -98,7 +98,8 @@ def test_charging_and_parked_front_and_background(runtime, charging, park, charg
 
 
 @pytest.mark.parametrize("options, parked, driving", [
-    ({}, 60, 15),
+    ({}, 60, 6),
+    ({"driving_poll_seconds": 15}, 60, 15),
     ({"poll_seconds": 300, "driving_poll_seconds": 60}, 300, 60),
     ({"poll_seconds": 90, "driving_poll_seconds": 6}, 90, 6),
 ])

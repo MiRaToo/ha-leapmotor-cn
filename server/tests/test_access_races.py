@@ -204,8 +204,8 @@ def test_single_foreground_view_wakes_idle_runtime_without_recording(tmp_path):
             rt._wake.clear()
             view = str(uuid4())
             await phone.call("state", view_id=view)
-            assert rt._wake.is_set() and car.polling and car.interval() == 15
-            assert 0 < car._next - time.monotonic() <= 15
+            assert rt._wake.is_set() and car.polling and car.interval() == 6
+            assert 0 < car._next - time.monotonic() <= 6
             due = car._next
             await phone.call("state", view_id=view)
             assert car._next == due  # renewing must not postpone the scheduled read

@@ -610,7 +610,7 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """拉车端数据。**车况帧是唯一每轮都拉的请求**, 其余按需。
 
         取数策略(依据: 官方 App 6 秒轮询的只有车况接口, 里程/能耗/车图都是"进页面才拉"):
-          * **车况帧**: 默认行驶 15s / 停车 60s / 出发提速 15s(见 `_adapt_poll_interval`)——
+          * **车况帧**: 默认行驶 6s / 停车 60s / 出发提速 6s(见 `_adapt_poll_interval`)——
             行程记录的唯一必需请求
           * **里程 / 能耗 / 配置**: 行驶中一律跳过; 停车时每 >= `HEAVY_REFRESH_SECONDS` 拉一次
           * **驻车照片**: 只在"启动首次 / 新泊车事件 / 总里程较上次取照片时已变化 / 手动刷新"时拉
