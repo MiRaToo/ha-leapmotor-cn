@@ -16,9 +16,7 @@
 
 已有常开主机可直接看[自管 Docker 的短信登录步骤](../server/DOCKER.md#在网页用短信验证码登录)。输入零跑短信验证码和生成手机配对码都在自己的管理网页里完成。
 
-**先验证模拟环境。** 2026-12-22 在免费 CPU（2 核、8 GB、端口 7860）上，非公开空间可以显示内嵌管理台。独立客户端访问 `*.ms.show/healthz` 返回 403，临时切换到「仅公开体验」仍然如此。平台提示的专用域名形如 `https://studio-<空间主机名>.api-inference.modelscope.net`，未携带魔搭令牌返回 401。请以自己空间的提示为准。在 LeapMore 选择「魔搭」，粘贴管理台生成的配对链接。也可粘贴该创空间的主页地址，App 会转换到专用 API 域名。切勿复制含临时登录参数的预览地址。
-
-使用临时只读令牌通过官方专用域名，在非公开模拟空间实测 40 次 HTTPS 请求，包含管理台授权、两种设备配对、重用配对码拒绝、车辆隔离、位置、媒体、蓝牙资格、档案与轨迹权限、行程、充电和撤权。另用临时只读令牌在同一个模拟空间验证了模拟解锁、锁车、通风、关窗、开启和关闭空调。6 次调用均有明确确认并读回目标车况。仅记录设备尝试控车得到 403，撤销后访问得到 401。未接触实车、没有签发钥匙。测试设备和临时令牌均已撤销。免费 CPU 的可用性、休眠策略和网关规则可能调整。真实零跑网络和持续后台采集需另测。
+请先使用模拟车辆检查连接。手机选择「魔搭」，粘贴管理台生成的配对链接或创空间主页地址。App 会使用专用 API 域名，请核对实例名并填写自己的只读令牌。不要复制带临时登录参数的预览地址。实例休眠时无法持续采集，建议定期备份。
 
 如果无法使用魔搭的复制功能，打开离线部署助手即可保存上传包和生成密文。先解压外层，上传四个文件，再到部署设置中填入两项密文。也可用 `python3 tools/build_studio_setup.py ../LeapMore-Studio.html` 在本机构建助手。开发者可用 `python3 tools/build_studio.py --quick ../LeapMore-Upload.zip` 生成扁平网页上传包，解压外层后一次多选四个文件。下列步骤保留展开源码的上传方式。
 
@@ -115,29 +113,3 @@ curl --fail http://127.0.0.1:7860/healthz
 - 先停止旧服务。设置新 `LEAPMORE_RESTORE_ID` 后重启。新副本更换实例身份，清除可用的登录和设备授权，所有采集关闭。真实模式需用原账号重新认证，逐车核对历史和电池设置，再启用采集、重新配对。切换期间不要让两个实例使用同一账号。
 - 回退时停止新实例，恢复之前的编号或移除该变量，重新启动并核对旧授权。原目录仍保留切换时的登录和设备状态，须检查期间撤销的设备。新副本中的新增记录不会自动合并。
 - 也可在服务停机后、相同配置与挂载下运行 `python -m server.backup export /path/to/new.leapmore-backup` 或 `python -m server.backup import /path/to/saved.leapmore-backup`。离线导出拒绝覆盖已有文件。恢复结果输出新的编号。
-
-## 本地验收
-
-在全新 Python 3.12 虚拟环境安装 `python -m pip install --only-binary=:all: --require-hashes -r server/requirements.txt`，按仓库测试要求安装 pytest 等开发依赖。先做单元和回放检查。
-
-```sh
-python tools/sync_api.py --check
-node --test server/tests/test_admin_pairing.mjs
-python -m pytest -q server/tests tests
-python tools/check_app_contract.py ../LeapMore/app --controls
-python tools/check_recorder_timeline.py --days 7
-python tools/check_recorder_timeline.py --days 7 --outage 259200
-```
-
-后两项加速推进本进程的模拟时钟。实时时钟和容器重建另测。
-
-管理页交互验收运行 `python -B -m server.tests.check_admin_browser`。可用 `LEAPMORE_TEST_CHROMIUM` 指定本机 Chromium、Chrome 或 Edge 可执行文件。它在回环地址启动临时模拟服务，使用独立的无头浏览器目录，检查四种屏宽、四部同名手机、两辆车的配对和权限变更，结束后清理临时目录。
-
-以下命令会构建本机镜像并创建、清理专用模拟容器及临时卷，需要可用的 Docker。最后一项持续约 91 分钟，无 App 访问容器。
-
-```sh
-python tools/check_standalone_docker.py
-python tools/check_studio_runtime.py --seconds 5460
-```
-
-进一步核对[协议说明](LEAPMORE-PROTOCOL.md)、[其他托管方式实验](HOSTING-ALTERNATIVES.md)和 LeapMore 仓库的 `docs/backend-feature-matrix.md`。真实短信授权、实车操作、目标设备蓝牙首绑和线上部署需要分别验收。

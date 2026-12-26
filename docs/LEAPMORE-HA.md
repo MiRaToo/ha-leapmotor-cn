@@ -170,79 +170,14 @@ HA 和独立服务都按新增观测逐条保存行程与充电记录的关联�
 
 **升级 HA** 前建议保留一份完整 HA 备份。新安装和升级均在首次打开 `.storage/leapmotor_sync_v1.sqlite` 时启用。原成员表原地改名为 `record_membership_baselines`，原表名 `record_membership_items` 提供给旧版查询和追加。新增观测写入 `record_membership_appends`。结构变更在同一事务中完成。初始化失败会回滚并尝试继续使用完整清单，可在 HA 日志里查看「紧凑存储初始化失败」。排除空间或写入问题后重启 HA 再试。升级无需重新配对或重建已同步的数据。
 
-**回退 HA 集成** 时，已验证 Git 基线 `1c50a2b6` 能继续读取和追加同一份档案，原有分页令牌和增量游标仍有效。停止使用新版后再切换集成代码，保留现有档案及其配套文件。旧版此后写入的新版本会恢复较高的空间占用，再次升级可继续增量追加。这项兼容性覆盖同步档案，旧版集成本身不具备新版手机接入功能。其他版本请先用备份验证。
+**回退 HA 集成** 前，先停止当前版本并备份档案及配套文件。请用备份副本确认目标版本能读取并继续写入，旧版本可能不支持手机接入。
 
 魔搭和 Docker 使用独立的加密档案。旧版独立服务可能无法完整读取紧凑记录，回退前请保留当前数据并准备好对应旧版的备份。不要让独立服务和 HA 共用正在写入的数据库。
 
-## 开发复测
-
-在仓库根目录执行。使用单独的虚拟环境，运行脚本无需现有 HA 配置、真实账户、短信、操作密码或车辆。脚本使用临时目录，只监听 `127.0.0.1:18123`。两个版本请分别运行。
-
-```sh
-python3.12 -m pytest -q tests/test_app_service.py tests/test_app_model_packages.py tests/test_app_history.py tests/test_sync_collection.py tests/test_compact_memberships.py tests/test_vehicle_selector.py
-python3.12 tools/sync_api.py --check
-```
-
-前两条命令用 600 帧模拟行程对比两种存储。脚本使用临时数据库，检查首版、中间和最终版本的全部分页。第二条命令需要已安装独立服务的 SQLCipher 依赖。第三条命令需要本地 Git 仓库包含基线提交 `1c50a2b6`，会在临时档案上演练升级、回退写入、再次升级及旧版读取，核对快照、游标与数据库完整性。
-
-```sh
-python3.12 -B tools/check_archive_growth.py --frames 600
-python3.12 -B tools/check_archive_growth.py --frames 600 --protected
-python3.12 -B tools/check_archive_upgrade.py
-```
-
-如果同时具备 LeapMore 工作副本、pytest 和 Node 24 或更高版本，可执行双向协议复测。脚本把模拟服务的真实返回值交给手机端的 TypeScript 校验函数，再把该函数生成的请求交给离线模拟客户端。另用同一批模拟车辆数据测试手机端初次同步、成员翻页、后续增量和位置隐藏。参数是本地 LeapMore 项目中的 `app` 目录。
-
-```sh
-python3.12 -B tools/check_app_contract.py ../LeapMore/app
-```
-
-安装独立服务的 SQLCipher 依赖和 LeapMore 的前端依赖后，还可以运行下面两项检查。第一项覆盖两车隔离、行驶保护、共享车限制和预约修改。第二项让手机端直接生成 16 类请求，经过独立服务的授权、密码校验和命令日志，再用手机端代码核对模拟回执、车况和预约。默认模拟车辆仍使用共享权限，哨兵模式的正向用例使用单独的模拟车主身份。
-
-```sh
-python3.12 -B -m pytest -q tests/test_app_recording.py server/tests/test_simulation_controls.py
-python3.12 -B tools/check_app_contract.py ../LeapMore/app --controls
-```
-
-最低支持版本的隔离环境可用以下命令创建。旧版 HA 的两项传递依赖需要相容版本。
-
-```sh
-work="$(mktemp -d)"
-python3.12 -m venv "$work/ha-min"
-"$work/ha-min/bin/python" -m pip install 'homeassistant==2024.11.0' 'josepy<2' 'pycares<5'
-"$work/ha-min/bin/python" -B tools/check_app_ha.py
-```
-
-另一套已验证的环境使用 Python 3.14 与 HA 2026.12.2。
-
-```sh
-work="$(mktemp -d)"
-python3.14 -m venv "$work/ha"
-"$work/ha/bin/python" -m pip install 'homeassistant==2026.12.2'
-"$work/ha/bin/python" -B tools/check_app_ha.py
-```
-
-测试使用真实 HA 的 HTTP、WebSocket、设备与实体注册表、选项表单、车辆协调器、行程存储和同步档案，替换零跑云客户端与续期动作。覆盖普通用户拒绝、两种用途发码、错误用途重试、同 VIN 多配置项隔离、重复帧与定时采集状态、旧档案读取、批量成员、位置脱敏、手动结束和重新载入行程、温度采集、跨通道去重、上游权限收窄和设备撤销。测试中的普通用户拒绝会产生一条预期的 `Unauthorized` 日志。成功时最后输出 `PASS HA` 和版本号。
-
-局域网模式在此测试环境中可选 `--serve --lan` 或 `--serve --lan-history` 并指定独立的回环 origin 及临时 credentials 路径。工具通过 HA 的[选项表单](https://developers.home-assistant.io/docs/config_entries_options_flow_handler/)真实提交模拟管理员授权，仅输出合成配对材料，不向测试手机传递 HA 令牌。测试用回环地址只在临时实例开启。
-
-### 局域网接口和备份
+## 局域网接口和备份
 
 - `POST /api/leapmotor/lan/v1` 只处理应用加密的请求。入口不使用 HA 的浏览器认证，拒绝 Cookie、Authorization 和转发头。开启新接口、生成和确认长码仍要求同一位活动 HA 管理员。每次调用检查批准人、设备、账号、车辆及权限。撤销后手机可收到已验证的失效提示。
 - 使用 [AES-GCM](https://cryptography.io/en/latest/hazmat/primitives/aead/) 和手机上的[标准加密接口](https://developer.mozilla.org/en-US/docs/Web/API/AesGcmParams)。外层只携带随机标识、随机数和密文。配对与正式设备使用不同的 256 位密钥。响应与本次请求绑定。已认证的请求须在 90 秒时间窗内，一次性随机数经持久化去重后才会分发。控车仍保留操作编号和回执查询。网络错误时不自动重复提交。
 - 备份 HA 配置时配套保留 `.storage/leapmotor_app_devices`、`.storage/leapmotor_app_lan_nonces.sqlite` 和集成档案。前者包含用于生成设备密钥的私密材料，备份也必须保密。不要手工编辑、清空或混用不同恢复点的文件。发现去重库缺失或不匹配时，局域网请求会被拒绝。请先停用旧授权，恢复同一份可信备份，重新核对设备并发码。
 
 已授权 WebSocket 命令使用 `leapmotor/app/v1/` 前缀。手机原生扩展的 `POST /api/leapmotor/app/v1/` 仅接受 `vehicles`、`state`、`control/submit`、`control/status`、`bluetooth/status`、`bluetooth/authorize` 和 `bluetooth/complete`。原生确认 `bluetooth/complete` 不在 WebSocket 上开放。该 HTTP 接口同时校验 HA 管理员会话及设备令牌。原有 `leapmotor/sync/v1/info` 仍返回协议版本 1。
-
-### 与本机浏览器中的 LeapMore 联调
-
-使用上面的 Python 3.14 隔离环境，在 macOS 或 Linux 上运行。把 `--origin` 设为实际开发服务器的本机地址和端口，保持浏览器使用相同地址。脚本只接受一个回环来源，模拟 HA 固定监听 `127.0.0.1:18123`。
-
-```sh
-"$work/ha/bin/python" -B tools/check_app_ha.py --serve \
-  --origin http://127.0.0.1:5280 --credentials "$work/ha.json" --duration 900
-```
-
-看到 `READY HA` 后，用本机测试程序读取 `ha.json` 里的 `url`、`ha_token`、`code`、`pin` 和 `vin`，5 分钟内完成一次配对。文件以权限 `0600` 新建在私有临时目录中。请勿打印这些值或把文件放入网站目录。模拟 C10 包含一段约 3.6 公里的行程和一次交流充电。所有控车操作都由本机模拟客户端处理。
-
-向该脚本的进程发送 `SIGUSR1` 可保留基础车况和里程权限，移除位置和控制等权限。发送 `SIGUSR2` 可撤销全部测试手机。按 Ctrl+C、发送 `SIGTERM` 或等待 900 秒，脚本将停止并清理凭据文件及临时 HA 配置。
