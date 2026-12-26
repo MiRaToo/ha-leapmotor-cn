@@ -1,11 +1,7 @@
 """逐日里程/能耗序列(`TripRecorder.daily_series`)等相关纯函数的测试。
 
-背景: 新卡片「零跑·里程能耗」要按"天"画折线 —— 里程/能耗只在天的粒度上有意义。
-数据源几经更迭(见 docs/PRIVATE-DEVLOG.md):
-  * 周视图曾优先用云端 `mileage/energy/detail` 的逐日明细, 月视图只用自记;
-  * 云端那个逐日字段实测不可靠(`accumulatedEnergyConsume` 逐日为 0、
-    求和远小于官方聚合), 耗电改用**官方 getEC 任意窗口**(见 tests/test_energy_daily_official.py),
-    这里只保留仍被使用的纯函数(自记按天聚合 + 带 epoch 窗口的一天序列)。
+按天汇总本地记录并处理日期窗口。云端逐日字段可能缺失或偏低，
+官方窗口能耗的测试见 tests/test_energy_daily_official.py。
 """
 from __future__ import annotations
 

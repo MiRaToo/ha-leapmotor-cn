@@ -19,10 +19,7 @@
 ### 为什么**不能**注册条目更新监听器(`entry.add_update_listener`)
 
 HA 的 update listener 在**任何**条目变化时都会触发 —— 包括集成自己把续期后的
-token 落盘(`config_entries.async_update_entry(entry, data=...)`)。历史事故:
-原监听器无条件 `async_reload`, 于是每 ~2 小时一次的 token 续期都会重载整个条目,
-每天几十次整批实体同时 `unavailable`(实测某日 49 实体同秒掉线 ≥39 次;
-连重启前一周就已存在)。正确设计:
+token 落盘(`config_entries.async_update_entry(entry, data=...)`)。若在监听器中无条件重载，续期时会导致实体短暂不可用。请按变更类型处理。
 
 * 选项变更 → `OptionsFlowWithReload`(保存后由 HA 调度一次重载, 与 update listener **互斥**);
 * 重新认证 → 认证流程里的 `async_update_reload_and_abort` 自己调度;
@@ -236,3 +233,18 @@ npm run smoke
 修改前端源码后同步构建产物；卡片版本号在 `src/lib/version.ts` 与集成注册处保持一致。新增服务时补全 `services.yaml`、翻译与字段声明。测试失败或缺少实车验证的行为应写明限制。
 
 文档分类与维护约定见 [文档索引](README.md)。
+
+
+## 9. 手机与个人后端联调
+
+从仓库根目录运行下列命令。请在隔离环境安装对应依赖，使用模拟车辆和临时数据目录。
+
+| 开发任务 | 入口 |
+| --- | --- |
+| 核对共享接口 | `python tools/sync_api.py --check` |
+| 检查 App 请求和服务端回执 | `python tools/check_app_contract.py ../LeapMore/app --controls`，需有 App 源码和前端依赖 |
+| 使用临时 HA | `python tools/check_app_ha.py --help`，请将临时凭据保存在网站目录之外 |
+| 检查独立后端和管理台 | `python -m pytest -q server/tests tests` 和 `node --test server/tests/*.mjs` |
+| 检查归档兼容性 | [升级检查工具](../tools/check_archive_upgrade.py) |
+
+[手机协议](LEAPMORE-PROTOCOL.md) · [HA 配对](LEAPMORE-HA.md) · [独立服务](LEAPMORE-STANDALONE.md)

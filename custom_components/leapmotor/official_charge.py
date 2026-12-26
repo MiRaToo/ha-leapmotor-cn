@@ -4,7 +4,7 @@
   POST /carownerservice/charge/daily/detail/page  逐笔充电明细(仅近三个月)
   POST /carownerservice/charge/statistic/year     年度统计(累计充入电量/次数/快充占比/逐月电量)
 
-设计原则(见 docs/PRIVATE-CHARGE-CENTER-1.23.05.md 的「账本接入设计」):
+同步规则
 * 只读、低频同步; 不进入实时轮询观测关联路径, 不会把当前采样帧归入新出现的账本尾记录。
 * 官方「充入电量」优先, 本地估算兜底; 匹配不到本地记录的官方明细只留在官方缓存,
   不凭空写进本地账本(避免重复、也避免破坏已有电价/分时曲线)。
