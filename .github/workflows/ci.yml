@@ -31,7 +31,7 @@ jobs:
       - name: 检查跨版归档和构建信息
         run: |
           python tools/check_archive_upgrade.py
-          python tools/build_identity.py
+          python .github/check_build.py
       - name: 校验集成里的 api.py 与 poller/api_client.py 保持同步
         run: python tools/sync_api.py --check
 
