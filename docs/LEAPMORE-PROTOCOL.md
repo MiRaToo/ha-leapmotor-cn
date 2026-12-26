@@ -116,7 +116,6 @@
 ### 档案、版本升级与手机副本
 
 - 手机校验响应中的档案身份、页码、记录版本、关联数量和采样引用。只有快照或增量全部成功后才更新游标。快照过期、服务重置或游标失效时，仅对这一档案重建一次。中断或拒绝访问时保留上次完整存储，明确撤权后停止读取其缓存。
-- [升级演练](../tools/check_archive_upgrade.py) 加载 Git 基线与当前实现，按旧版、新版、回退旧版、再次升级的顺序打开同一临时数据库。比较车辆、来源、数据集、游标和分页的连续性。
 - 手机导出的 `leapmore-history` 版本 1 使用 UTF-8，每行一个 JSON 对象，以 LF 结束。文件头记录版本、生成时间、迁移状态和是否含位置。采样序号从 1 开始。行程和充电的 `refs` 仅引用同文件序号。最后两行分别为数量摘要和前面所有行（含 LF）的 SHA-256。[离线核验器](../tools/check_history_export.py) 校验格式、摘要、完整性及关联。结果不能替代来源认证或服务备份。
 - 跨授权的本机迁移单独由手机处理。源连接需主动授权复制，目标需核对本机迁移码、车辆及权限。临时包和迁移码都不发送至服务器。服务器授权及原始档案标识始终独立。
 
@@ -131,10 +130,6 @@
 | delivery_unknown、rate_limited | 查原请求结果或等待限流结束。禁止自动重放控车。 |
 | archive_unavailable、cursor_expired、reset_required | 暂停同步、核对服务存储，必要时重建相应档案。 |
 | unsupported、invalid_format、unavailable | 检查版本和参数，保留原直连或旧 HA 入口。 |
-
-## 双仓复测
-
-在 LeapToHA 根目录运行 `python tools/check_app_contract.py ../LeapMore/app --controls`。它调用实际 TypeScript 解析和指令构造代码，再由 Python 模拟服务执行。服务层测试位于 `tests/` 与 `server/tests/`。浏览器分别运行 LeapMore 中的 `browser-standalone.mjs` 和 `browser-standalone-ha.mjs`，后者加 `--records` 可验证手机直连加 HA 历史，加 `--lan --controls` 或 `--lan --records --sources` 可验证局域网控车与只读记录授权。所有样例均为模拟车辆。
 
 ## 手机合并诊断
 
@@ -167,4 +162,4 @@
 - 本机明确没有钥匙才显示「重新同步钥匙」。用户确认后，手机在 `bluetooth/authorize` 携带本次查询的 `recovery_id` 并选择 `enroll`。后端复核登记版本和一次性回执，沿用原生签名校验。申请冲突或中断后需重新检查，不能自动重发。正常续用不会签发新钥匙。
 - 更换安装身份前，管理员须撤销原手机配对。新手机需要完整配对和本车钥匙申请权限。未能核实撤销时不允许转移。撤销无法即时通知离线手机。办理前请备好其他解锁方式，重新申请可能影响原钥匙。
 
-对应实现见 [配对及回执](../custom_components/leapmotor/app_phone_keys.py)、[云端申请](../custom_components/leapmotor/app_phone_cloud.py) 与 [HA 适配](../custom_components/leapmotor/app_ha.py)。服务端可用 `python -m pytest -q tests/test_app_phone_keys.py tests/test_app_phone_cloud.py` 复测。手机端模拟步骤见配套 LeapMore 仓库的 `docs/backend-bluetooth.md`。早期 `issuer-v1` 接口仅保留实验回归。
+对应实现见 [配对及回执](../custom_components/leapmotor/app_phone_keys.py)、[云端申请](../custom_components/leapmotor/app_phone_cloud.py) 与 [HA 适配](../custom_components/leapmotor/app_ha.py)。

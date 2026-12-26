@@ -1,8 +1,6 @@
 // 卡片基类。
 //
-// ⚠️ 现状: **六张卡片都没有采用它**(各自 `extends LitElement` 并自建 hass 调度)。
-//    保留是为了后续「命令式 DOM 收敛」的 C 档(逐面板迁到 Lit 模板时统一接线);
-//    若那条路最终不走, 这个文件应直接删掉。见 docs/PRIVATE-REFACTOR-LIT-MIGRATION.md 的「后续阶段」。
+// 现有六张卡片直接继承 LitElement，各自调度 hass 更新。
 //
 // 设计取舍: **不把 hass/config 做成 Lit 响应式属性**。HA 是直接给元素赋 `.hass`
 // (和 `setConfig()` 调用), 而且本项目现有卡片全部把 hass 存进 `this._hass`、

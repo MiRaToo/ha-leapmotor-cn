@@ -1,0 +1,31 @@
+# Local drafts, reviews and private notes
+/.release-review/
+/.release-signing/
+/.codex-attachments/
+/docs/internal/
+/docs/social/
+/social/
+/design/
+/temp_images/
+/docs/acceptance/
+/docs/reviews/
+/docs/experiments/
+/docs/**/*.evidence.json
+PRIVATE-*
+/docs/HOSTING-ALTERNATIVES.md
+/experiments/hosting/
+
+# Local configuration, credentials and caches
+.env
+.env.*
+!.env.example
+*.pem
+*.p12
+*.key
+.storage/
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+node_modules/
+.DS_Store
