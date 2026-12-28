@@ -14,6 +14,7 @@ from hashlib import sha256
 import http.client
 import json
 import re
+import secrets
 import ssl
 from urllib.parse import urlencode, urlsplit
 
@@ -52,20 +53,49 @@ def _identity(client):
     return s.account_id, s.device_id, s.car_vin
 
 
+_AUTH_CODES = frozenset(map(str, api.AUTH_ERROR_CODES))
+_SIGNATURE_CODES = frozenset(map(str, api.SIGNATURE_ERROR_CODES))
+
+
 def _success(response, *, submitted=False):
     failure = "delivery_unknown" if submitted else "unavailable"
     require(isinstance(response, dict), failure)
-    codes = [str(response[k]) for k in ("code", "status", "result") if k in response]
     status = response.get("_status", 200)
     require(type(status) is int, failure)
-    if status == 429 or any(v in ("429", "1023") for v in codes):
-        raise AppError("rate_limited")
-    if status == 401 or api.is_auth_error(response):
+    http_errors = {429: "rate_limited", 401: "upstream_auth", 403: "forbidden"}
+    if status in http_errors:
+        raise AppError(http_errors[status])
+    require(200 <= status < 300 and "_raw" not in response, failure)
+
+    # Some services put their business outcome in result under a successful
+    # HTTP envelope. Never let an ambiguous reply roll back a submitted grant.
+    codes = {k: response[k] for k in ("code", "status", "result") if k in response}
+    errors = {}
+    for field, value in codes.items():
+        require(type(value) in (int, str), failure)
+        code = str(value)
+        require(re.fullmatch(r"[0-9]{1,10}", code), failure)
+        if code in ("0", "200"):
+            continue
+        if code in ("429", "1023"):
+            errors[field] = "rate_limited"
+        elif code in ("403", "40"):
+            errors[field] = "forbidden"
+        elif code in _AUTH_CODES:
+            errors[field] = "upstream_auth"
+        elif code in _SIGNATURE_CODES:
+            errors[field] = "bluetooth_signature"
+        else:
+            errors[field] = failure
+    if errors:
+        require(len(set(errors.values())) == 1, failure)
+        kind = next(iter(errors.values()))
+        if kind == "bluetooth_signature":
+            raise AppError(failure, signature_field=next(iter(errors)))
+        raise AppError(kind)
+    if api.is_auth_error(response):
         raise AppError("upstream_auth")
-    if status == 403 or any(v in ("403", "40") for v in codes):
-        raise AppError("forbidden")
-    require(200 <= status < 300 and codes and all(code in ("200", "0") for code in codes)
-            and response.get("success", True) is True and "_raw" not in response, failure)
+    require(codes and response.get("success", True) is True, failure)
     return response.get("data", response)
 
 
@@ -147,6 +177,12 @@ def _synchronize(client, prepared):
     require(form["deviceID"] == prepared.installation, "forbidden")
     headers = {**client._account_headers(), "Content-Type": "application/x-www-form-urlencoded",
                "XFX-CDN-VRS": "v4", "XFX-CDN-CROSS-NODE": client.session.token}
+    # The assigned center can itself be the public vehicle gateway. Include
+    # its normal vehicle authentication on that one POST, never on another
+    # origin, and keep the paired installation as the sole recipient.
+    if urlsplit(prepared.origin).hostname == urlsplit(api.BASE_URL).hostname:
+        headers.update(client.build_headers(form))
+        headers.update(nonce=str(1_000_000 + secrets.randbelow(9_000_000)), digest="")
     path = api.API_PREFIX + "v3/api/bluetoothkey/combine/syncBluetoothKeys"
     conn = http.client.HTTPSConnection(urlsplit(prepared.origin).hostname, timeout=9,
                                        context=ssl.create_default_context())

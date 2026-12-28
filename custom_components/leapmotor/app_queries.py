@@ -163,13 +163,18 @@ async def _media(operation, params, client, vehicle, check, *, raw_budget=None):
 
     if operation == "parking":
         require(vehicle["grants"]["location"], "forbidden")
+        if vehicle.get("parkingPhotoSupported") is False:
+            return {"url": None, "uploadTime": None}
         response = await asyncio.to_thread(client.get_chassis_picture, vin)
         data = cloud_data(response, vin, allow_empty=True)
         if data is None:
             data = {}
         require(isinstance(data, dict), "unavailable")
         url = data.get("fileUrl")
-        picture = await asyncio.to_thread(_picture, url) if isinstance(url, str) and url else None
+        picture = None
+        if isinstance(url, str) and url:
+            await check()
+            picture = await asyncio.to_thread(_picture, url)
         return {"url": picture, "uploadTime": num(data.get("uploadTime"), 0)}
     if operation == "pictures":
         response = await asyncio.to_thread(client.get_car_picture, vin)

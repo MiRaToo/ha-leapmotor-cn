@@ -10,28 +10,28 @@
 | 魔搭创空间 | 专用 HTTPS API 的每次请求都带 `Authorization: Bearer <魔搭令牌>`。配对成功后，额外携带 `X-LeapMore-Authorization: Bearer <设备令牌>` | 服务端通过 `auth_header` 声明设备凭据头。平台鉴权失败标记为 `studio_auth`，保留设备配对，更新平台令牌后不重放先前的指令。 |
 | HA 常规连接 | 已授权管理员的 HA WebSocket。命令 `leapmotor/app/v1/<operation>`，同级 `device_token` 和 `params` 两个字段。配对时前者为空字符串 | HA 标准 result 消息，按 id 对应请求。业务错误读 error.code。此入口不开放 bluetooth/complete |
 | HA 原生扩展 | 管理员 HTTPS POST `/api/leapmotor/app/v1/<operation>`，JSON 为 `device_token` 与 `params` | 支持 vehicles、state、control/submit、control/status、bluetooth/status、bluetooth/authorize 和 bluetooth/complete，响应结构同独立服务 |
-| HA 局域网 HTTP | 私网直连 `POST /api/leapmotor/lan/v1`。请求体加密，不能携带管理员令牌、Cookie 或代理标头 | 同一路径仅返回加密的业务结果。未能认证的响应只表示连接失败 |
+| HA HTTP 加密配对 | `POST /api/leapmotor/lan/v1`。请求体加密，不能携带管理员令牌或 Cookie | 同一路径仅返回加密的业务结果。未能认证的响应只表示连接失败 |
 | 独立服务管理台 | 同源 POST `/admin/v1/<operation>`，另用管理员令牌 | 管理员令牌和设备令牌不可互换。备份下载及文件上传使用二进制 |
 
 魔搭账号的仅读令牌可以通过网关访问个人后端。可控车范围取决于零跑授权和设备权限。配对链接只含 `kind`、`url` 和一次性 `code`，不接受平台令牌参数。手机只向相应 `studio-<slug>.api-inference.modelscope.net` 的 HTTPS 入口发送魔搭令牌，拒绝重定向。仅在个人可信手机使用，该凭据也可能读取账号下其他资源。
 
-独立服务和 HA 常规连接使用受信任的 HTTPS，开发时可在本机回环测试。只有 HA 管理员与手机都明确选择局域网时，才能使用下述专用 HTTP 接口。不得通过重定向转交授权或自动降级。设备保存后端地址、连接方式、实例标识、设备标识、设备令牌及可访问车辆。HA 常规连接还需要同一地址的有效 HA 会话。授权码、令牌和操作密码不得进入 URL 查询参数或日志。独立服务的管理令牌、车辆服务令牌、HA 管理员令牌和零跑会话有不同权限。
+独立服务和 HA 常规连接使用受信任的 HTTPS，开发时可在本机回环测试。只有 HA 管理员与手机都明确选择 HTTP 加密配对时，才能使用下述专用 HTTP 接口。不得通过重定向转交授权或自动降级。设备保存后端地址、连接方式、实例标识、设备标识、设备令牌及可访问车辆。HA 常规连接还需要同一地址的有效 HA 会话。授权码、令牌和操作密码不得进入 URL 查询参数或日志。独立服务的管理令牌、车辆服务令牌、HA 管理员令牌和零跑会话有不同权限。
 
-### HA 局域网加密传输
+### HA HTTP 加密配对
 
 操作步骤见[按车授权](LEAPMORE-HA.md)。此模式对车辆接口做应用层加密。HTTP 管理网页、登录会话、页面中显示的长码仍可能被窃听或篡改。网络地址、流量大小和时间仍可见。只在可信网络中使用。旧 HA 同步与独立服务的传输方式保持原样。
 
-- 手机填写 HA 的 IPv4 直连地址和实际端口，支持自定义网段和虚拟组网。客户端和集成都排除 0/8、回环、链路本地、组播和保留地址（首段 ≥ 224）。服务核对 TCP 两端地址、请求端口、Host 和固定路径。拒绝代理标头、重定向接力和 URL 查询参数。请求的媒体类型为 `application/json`，最多 160 KiB。明文响应上限 12 MiB。
+- 手机填写可访问的 IPv4、带方括号的 IPv6 地址或域名和端口。未写端口使用 80。代理和端口映射可改变 Host、端口和 TCP 两端地址。集成仅检查 HTTP 格式、固定路径、请求体大小和凭据隔离，不用来源 IP、Host 或转发头判断身份或权限。允许代理通过 HTTP 或 HTTPS 连接上游。应用不跟随重定向，不传 URL 查询参数。请求的媒体类型为 `application/json`，最多 160 KiB。明文响应上限 12 MiB。
 - 邀请长码形如 `lmi1.<id>.<key>`，配对成功后手机保存独立的 `lmd1.<id>.<key>` 设备凭据。`id` 为 16 字节公开标识，`key` 为 32 字节密钥，均用小写十六进制。两种凭据用途分离。用户先复制长码再提交 HA 表单。普通 12 位码不能用于本接口。
 - 请求 JSON 只含 `id`、`iv`、`data`。每次用新的 12 字节随机 IV，以 AES-256-GCM 加密 UTF-8 JSON，例如 `{"ts":1797700000000,"op":"info","params":{}}`。`ts` 为本次请求的 UTC 毫秒时间戳，`op` 为操作名，`params` 为参数对象。附加认证数据为 ASCII `LeapMore/lan/v1/request/<id>`。`iv` 和密文后接 16 字节认证标签形成的 `data` 使用标准 Base64。配对时以邀请密钥为凭证，`params` 省去 `code`，之后用设备密钥。请求中不传 HA 会话和设备密钥。
 - 响应只含新生成的 `iv` 与 `data`，附加认证数据为 ASCII `LeapMore/lan/v1/response/<id>/<请求的 Base64 IV>`。认证解密后得到 `{"result":...}` 或 `{"error":{"code":"..."}}`。只有通过验证的业务结果可用来更新授权。超时、外层 HTTP 错误与无效响应不得触发撤权或自动重发控车。
 - 服务先认证请求，再校验 90 秒时钟窗口。调用 [AppService](../custom_components/leapmotor/app_service.py) 前，在 `.storage/leapmotor_app_lan_nonces.sqlite` 中持久登记每次请求的标识、IV 和到期时间。重复报文在重启后仍然会被拒绝。已有授权所需的防重放库缺失或代次不匹配时暂停服务。备份需保护设备授权存储和这份记录。
-- 发码管理员必须一直有效，服务也会逐次核对设备、车辆和操作权限。仅历史设备仍受下述范围限制。实现见[局域网传输](../custom_components/leapmotor/app_lan.py)和 [HA 授权管理](../custom_components/leapmotor/app_ha.py)。
+- 发码管理员必须一直有效，服务也会逐次核对设备、车辆和操作权限。仅历史设备仍受下述范围限制。实现见[HTTP 加密传输](../custom_components/leapmotor/app_lan.py)和 [HA 授权管理](../custom_components/leapmotor/app_ha.py)。
 
 ## 建立和撤销连接
 
 1. 后端创建 5 分钟有效的一次性配对码。独立服务的 `admin/v1/invite` 接受按车映射的 `grants`，每项至少包含 `state`。可选 `location`、`mileage`、`control`、`media`、`bluetooth` 和 `bluetooth_key`。`bluetooth` 只读，申请蓝牙钥匙需另选 `bluetooth_key` 并同时授予 `control` 和 `bluetooth`。真实生效范围还取决于当次云端车型、共享有效期、可见模块和指令。
-2. 手机调用 `pair`，提交 `code`（局域网模式省略）、新生成的 UUID `device_id`、`label` 和可选 `purpose`。申请蓝牙钥匙的 Android 或 iOS 完整配对还要注册本次安装生成的 `phone_key` 公钥。不复用已撤销设备的请求标识。成功返回 `instance_id`、`device_id`、`protocol_version: 1`、`token`。客户端拒绝不兼容版本和设备标识不匹配。
+2. 手机调用 `pair`，提交 `code`（HTTP 加密配对模式省略）、新生成的 UUID `device_id`、`label` 和可选 `purpose`。申请蓝牙钥匙的 Android 或 iOS 完整配对还要注册本次安装生成的 `phone_key` 公钥。不复用已撤销设备的请求标识。成功返回 `instance_id`、`device_id`、`protocol_version: 1`、`token`。客户端拒绝不兼容版本和设备标识不匹配。
 3. 手机直连加记录同步时发送 `purpose: "history"`。普通码可以主动缩小用途。专用记录码也要求此字段，误选完整模式返回 `history_only`，未消耗原码。只读设备只可调用 info、vehicles、历史读取和撤销本设备。必须有里程授权。新版管理界面生成的普通码用于此模式时不包含位置。需要轨迹时，在专用记录码上单独允许位置。状态字段 `state` 在此只用于列出车辆，无实时车况权限。
 4. 读取 `vehicles`，核对服务端分配的 `id`、完整 VIN 和授权，确认后再持久化连接。取消时尽力撤销未保存的配对。每次按车调用都需用 `vehicle_ref` 指向这个 id。不可凭车型、昵称、列表顺序或尾号关联车辆。手机退出时调用 `devices/revoke` 并传当前 `device_id`，管理端也可单独撤销。
 
@@ -111,7 +111,7 @@
 
 服务在 `media/manifest` 声明 `packageDelivery: "chunks-v1"` 后，手机以 `vehicle_ref` 和 `delivery: "chunks-v1"` 请求 `media/packages`。每页返回 `transfer_id`、`offset`、`h5_size`、`src_size`、`modelParam` 和 `chunk`。按 H5、资源包的顺序拼接，每页最多 512 KiB 原始字节，传输时对当页做 Base64 编码。单个压缩包上限 32 MiB。后续请求加上 `transfer_id` 和已收到的总字节数作为 `offset`。以两包的总长度确定结束，勿将 Base64 字符数作为偏移。
 
-每页检查授权、设备、车辆、顺序及传输标识。两包完整且各页长度与模型参数一致后才允许交给原有加载器。断点失效时丢弃未完成内容。HA 常规连接在同一授权 WebSocket 上读取续页，局域网模式逐页加密且只允许分片。独立 HTTP 服务单独限制续页速率。可用 [本地素材测试](../tools/check_package_media.py) 和 LeapMore 的 `tests/browser-backend-packages.mjs` 做跨端验证。
+每页检查授权、设备、车辆、顺序及传输标识。两包完整且各页长度与模型参数一致后才允许交给原有加载器。断点失效时丢弃未完成内容。HA 常规连接在同一授权 WebSocket 上读取续页，HTTP 加密配对模式逐页加密且只允许分片。独立 HTTP 服务单独限制续页速率。可用 [本地素材测试](../tools/check_package_media.py) 和 LeapMore 的 `tests/browser-backend-packages.mjs` 做跨端验证。
 
 ### 档案、版本升级与手机副本
 
@@ -159,6 +159,8 @@
 ### 本机缺少钥匙时手动恢复
 
 - 手机覆盖升级并保留配对。仅在车辆返回 `backendAccess.keyRecovery = "manual-v1"` 时，手机可在 `bluetooth/status` 附加 `recovery = "manual-v1"`。旧请求保持原响应。旧表中的 `active` 和 `submitted` 记录继续有效。新记录区分提交、封装响应及续用，均不证明手机已保存或车辆已认证。
+- 若云端提交后返回已知签名错误，保存 `submitted`，响应保留 `error.code = "delivery_unknown"` 并附 `reason = "bluetooth_signature"`。诊断只标明命中的字段名（`code`、`status` 或 `result`），不记录原值或响应正文。多个错误相互矛盾时仅报告结果不明。
+- 「检查申请状态」只读本机记录和 `bluetooth/status`，不查询云端签发结果，也不触发申请。保留原机、配对和后端记录，先核实授权及诊断。
 - 本机明确没有钥匙才显示「重新同步钥匙」。用户确认后，手机在 `bluetooth/authorize` 携带本次查询的 `recovery_id` 并选择 `enroll`。后端复核登记版本和一次性回执，沿用原生签名校验。申请冲突或中断后需重新检查，不能自动重发。正常续用不会签发新钥匙。
 - 更换安装身份前，管理员须撤销原手机配对。新手机需要完整配对和本车钥匙申请权限。未能核实撤销时不允许转移。撤销无法即时通知离线手机。办理前请备好其他解锁方式，重新申请可能影响原钥匙。
 

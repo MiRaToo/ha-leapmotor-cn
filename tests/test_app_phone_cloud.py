@@ -45,7 +45,7 @@ def lab(monkeypatch):
 
     class Transport:
         def __init__(self,hostname,*,timeout,context):
-            assert hostname == "synthetic.leapmotor.com" and timeout > 0
+            assert hostname in ("synthetic.leapmotor.com", "appgateway.leapmotor.com") and timeout > 0
             assert context.verify_mode == ssl.CERT_REQUIRED and context.check_hostname
             state.calls.append("open")
 
@@ -58,6 +58,7 @@ def lab(monkeypatch):
             assert set(fields) == {"vin","timespan","nonce","deviceID","signStr"}
             assert fields["deviceID"] == [sha256(base64.b64decode(state.key)).hexdigest()[:32]]
             assert fields["vin"] == [VIN]
+            state.headers = headers
             state.calls.append("post")
 
         def getresponse(self):
@@ -96,6 +97,41 @@ def test_client_uses_requested_vehicle_profile_and_does_not_mutate_recorder(lab,
     assert lab.host.client.session.car_type == "C10" and lab.host.client.session.operate_pwd
     with pytest.raises(AppError, match="vehicle_unavailable"):
         cloud._client(lab.host, dict(CAR, vin="TEST0000000000002"))
+
+
+def test_gateway_authenticates_first_and_only_post_to_assigned_origin(lab):
+    lab.origin = api.BASE_URL
+    run(lab)
+    assert lab.calls == ["config", "route", "open", "post", "closed"]
+    assert lab.headers["sign"] and lab.headers["token"] == "fake-service"
+    assert lab.headers["userId"] == "vehicle-profile" and lab.headers["deviceId"] == "test-host"
+    assert lab.headers["nonce"].isdigit() and lab.headers["digest"] == ""
+
+
+@pytest.mark.parametrize("field", ["result", "code", "status"])
+@pytest.mark.parametrize("envelope", [{}, {"code": 0, "status": 200}])
+@pytest.mark.parametrize("value", [39, "302002002", 302010205])
+def test_signature_failure_is_classified_without_claiming_non_delivery(lab, field, value, envelope):
+    lab.response = {**envelope, field: value, "message": "never expose"}
+    with pytest.raises(AppError, match="^delivery_unknown$") as exc:
+        run(lab)
+    assert exc.value.public_error() == {"code": "delivery_unknown", "reason": "bluetooth_signature"}
+    assert exc.value.signature_field == field
+    assert lab.calls.count("post") == 1
+    assert "token" not in lab.headers and "sign" not in lab.headers
+
+
+@pytest.mark.parametrize("code,result,expected", [
+    (0, "302002004", "upstream_auth"), (0, "403", "forbidden"), (0, 429, "rate_limited"),
+    (40, 39, "delivery_unknown"), (39, "429", "delivery_unknown"),
+    (0, True, "delivery_unknown"), (0, ["39"], "delivery_unknown"), (0, None, "delivery_unknown"),
+])
+def test_result_codes_and_ambiguous_envelopes(lab, code, result, expected):
+    lab.response = {"code": code, "result": result}
+    with pytest.raises(AppError) as exc:
+        run(lab)
+    assert exc.value.public_error() == {"code": expected}
+    assert lab.calls.count("post") == 1
 
 
 def test_current_host_login_and_paired_recipient_are_distinct(lab):

@@ -47,9 +47,18 @@ async def coalesce(inflight: dict[tuple, asyncio.Task], key: tuple, run):
 class AppError(Exception):
     """Public protocol errors must never contain upstream messages or user parameters."""
 
-    def __init__(self, code: str):
+    def __init__(self, code: str, *, signature_field: str | None = None):
         self.code = code
+        # Keep the original error for older clients and journal recovery. Only
+        # this fixed classification can cross the mobile boundary.
+        self.signature_field = (signature_field if code == "delivery_unknown" and
+                                signature_field in ("code", "status", "result") else None)
         super().__init__(code)
+
+    def public_error(self):
+        if self.signature_field:
+            return {"code": self.code, "reason": "bluetooth_signature"}
+        return {"code": self.code}
 
 
 @dataclass(frozen=True, slots=True)
@@ -319,6 +328,9 @@ def project_vehicle(binding: Binding, vehicle) -> dict:
                           **({} if binding.history_only else {"control": "control" in scopes}),
                           "historyOnly": binding.history_only},
     }
+    # An empty upload or an absent availability signal is not a hardware denial.
+    if location and "media" in scopes and type(raw.get("parkingPhotoSupported")) is bool:
+        vehicle_info["parkingPhotoSupported"] = raw["parkingPhotoSupported"]
     if (layout := integer(raw.get("seatLayout"), 0, 5)) is not None:
         vehicle_info["seatLayout"] = layout
     coord = binding.coordinator

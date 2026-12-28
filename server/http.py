@@ -127,7 +127,7 @@ def create_app(config: Config, *, polling=True):
             else:
                 reply = await handler(request)
         except AppError as err:
-            reply = _json({"error": {"code": err.code}}, _STATUS.get(err.code, 400))
+            reply = _json({"error": err.public_error()}, _STATUS.get(err.code, 400))
         except web.HTTPException as exc:
             reply = _json({"error": {"code": "unsupported"}}, exc.status)
         except Exception:

@@ -1,4 +1,4 @@
-"""Direct IPv4 transport for explicitly enrolled LeapMore devices.
+"""Encrypted HTTP transport for explicitly enrolled LeapMore devices.
 
 Only authenticated application messages enter the replay journal. HA credentials,
 vehicle data and device keys never enter it. HTTP itself remains unprotected.
@@ -10,7 +10,7 @@ import base64
 from contextlib import closing
 from dataclasses import dataclass
 import hmac
-from ipaddress import IPv4Address
+from ipaddress import IPv6Address
 import json
 import os
 from pathlib import Path
@@ -29,16 +29,13 @@ MAX_REPLY = 12 * 1024 * 1024
 WINDOW_MS = 90_000
 _FORBIDDEN = {
     "authorization", "proxy-authorization", "cookie", "x-ha-access", "x-ha-auth",
-    "x-auth-token", "x-access-token", "x-api-key", "forwarded", "x-forwarded",
-    "via", "x-real-ip", "x-client-ip", "true-client-ip", "cf-connecting-ip",
-    "x-cluster-client-ip", "client-ip", "x-rewrite-url", "content-encoding",
+    "x-access-token", "x-api-key", "x-leapmore-authorization", "content-encoding",
     "x-http-method-override", "upgrade",
 }
-_FORBIDDEN_PREFIX = ("x-forwarded-", "x-original-", "x-envoy-", "x-proxy-", "proxy-", "x-auth-")
 _ID = re.compile(r"[a-f0-9]{32}")
 _KEY = re.compile(r"[a-f0-9]{64}")
 _INVITE = re.compile(r"lmi1\.([a-f0-9]{32})\.([a-f0-9]{64})")
-_HOST = re.compile(r"([0-9.]+)(?::([1-9][0-9]{0,4}))?")
+_HOST = re.compile(r"(?:(?:[A-Za-z0-9_-]+\.)*[A-Za-z0-9_-]+\.?|\[([a-fA-F0-9:.]+)\])(?::([1-9][0-9]{0,4}))?")
 
 
 @dataclass(frozen=True, repr=False, slots=True)
@@ -68,33 +65,28 @@ def device_key(master, public_id):
     return Credential(public_id, key)
 
 
-def _direct(request, allow_loopback):
-    """Use the TCP endpoints and original Host, never forwarded address overrides."""
-    require(request.method == "POST" and request.raw_path == PATH and request.scheme == "http")
+def _validate_http(request):
+    """Validate framing only. Never use socket or forwarded metadata for identity."""
+    require(request.method == "POST" and request.raw_path == PATH and request.scheme in ("http", "https"))
     require(request.content_type == "application/json" and
             (request.content_length is None or 0 < request.content_length <= MAX_BODY))
     hosts = []
     types = 0
     for name, value in request.raw_headers:
         name = name.decode("ascii").lower().replace("_", "-")
-        require(name not in _FORBIDDEN and not name.startswith(_FORBIDDEN_PREFIX))
+        require(name not in _FORBIDDEN and not name.startswith("x-auth-")
+                and not name.endswith(("-authorization", "-cookie", "-auth-token")))
         if name == "host":
             hosts.append(value.decode("ascii"))
         elif name == "content-type":
             types += 1
     require(len(hosts) == types == 1)
+    # Port mapping and proxy rewrites can legitimately change the authority.
+    require(len(hosts[0]) <= 260)
     host = _HOST.fullmatch(hosts[0])
-    require(host)
-    peer = request.transport.get_extra_info("peername")
-    local = request.transport.get_extra_info("sockname")
-    client, server = IPv4Address(peer[0]), IPv4Address(local[0])
-    require(str(client) == request.remote and str(server) == host[1] and int(host[2] or 80) == local[1])
-    if allow_loopback is True and str(client) == str(server) == "127.0.0.1":
-        return
-    # Network membership is not proof of identity. Allow routed VPN subnets,
-    # while retaining the direct socket/Host checks and authenticated envelope.
-    for address in (client, server):
-        require(0 < address.packed[0] < 224 and not address.is_loopback and not address.is_link_local)
+    require(host and (not host[2] or int(host[2]) <= 65535))
+    if host[1]:
+        IPv6Address(host[1])
 
 
 def _object(pairs):
@@ -192,12 +184,11 @@ class LanTransport:
     def __init__(self, manager, path):
         self.manager = manager
         self.journal = ReplayJournal(path)
-        self.allow_loopback = False
         self._slots = asyncio.Semaphore(12)
         self._replies = asyncio.Semaphore(2)
 
     async def _receive(self, request):
-        _direct(request, self.allow_loopback)
+        _validate_http(request)
         raw = bytearray()
         async with asyncio.timeout(10):
             async for piece in request.content.iter_chunked(16 * 1024):
@@ -233,7 +224,7 @@ class LanTransport:
                 result = await self.manager.handle_lan(credential, epoch, op, params)
                 message = {"result": result}
             except AppError as err:
-                message = {"error": {"code": err.code}}
+                message = {"error": err.public_error()}
             except Exception:
                 message = {"error": {"code": "unavailable"}}
             async with self._replies:

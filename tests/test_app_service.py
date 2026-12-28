@@ -272,6 +272,20 @@ def test_cloud_failure_after_pin_keeps_local_switch_and_blocks_submission_and_re
     assert not any(isinstance(call, tuple) for call in host.client.calls)
 
 
+@pytest.mark.parametrize("value", [True, False, 0, 1, None, "false"])
+def test_parking_photo_capability_is_explicit_and_scoped(host, value):
+    host.client.cars[0].raw["parkingPhotoSupported"] = value
+    host.allow("state", "media", "location")
+    row = host.call("vehicles")[0]
+    if type(value) is bool:
+        assert row["parkingPhotoSupported"] is value
+    else:
+        assert "parkingPhotoSupported" not in row
+    for scope in ("location", "media"):
+        host.allow("state", scope)
+        assert "parkingPhotoSupported" not in host.call("vehicles")[0]
+
+
 def test_vehicle_recording_status_is_scoped_and_independent_of_refresh(host):
     last = now_ms() - 600_000
     host.sync_archive = SimpleNamespace(ready=True)
@@ -1075,6 +1089,15 @@ def test_media_no_keys_or_signed_urls_and_size_bounded(host, monkeypatch):
         host.call("media/parking")
     with denied("invalid_format"):
         host.call("media/pictures", {"url": url})
+
+
+def test_unsupported_parking_skips_cloud_even_if_an_older_phone_requests_a_photo(host, monkeypatch):
+    host.vehicle.raw["parkingPhotoSupported"] = False
+    monkeypatch.setattr(SimulatedClient, "get_chassis_picture", lambda *_: pytest.fail("unexpected parking request"))
+    assert host.call("media/parking") == {"url": None, "uploadTime": None}
+    host.allow("state", "media")
+    with denied("forbidden"):
+        host.call("media/parking")
 
 
 def test_picture_fallback_and_model_year(host):

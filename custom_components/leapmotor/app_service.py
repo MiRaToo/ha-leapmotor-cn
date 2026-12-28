@@ -435,6 +435,9 @@ class AppService:
             raise
         except AppError as error:
             outcome = error.code
+            if trace and error.signature_field and operation == "bluetooth/complete":
+                outcome = "bluetooth_signature"
+                trace.row["field"] = error.signature_field
             if error.code == "waf_blocked":
                 # v1 clients already understand rate_limited. Do not feed a
                 # signal-only cooldown back into account-wide rate limiting.

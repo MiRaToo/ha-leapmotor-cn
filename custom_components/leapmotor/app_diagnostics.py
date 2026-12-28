@@ -17,7 +17,7 @@ _OPERATIONS = {
 _RESULTS = frozenset({
     "ok", "cancelled", "invalid_format", "forbidden", "expired", "conflict", "rate_limited",
     "unauthorized", "upstream_auth", "vehicle_unavailable", "upstream_unavailable", "unavailable",
-    "archive_unavailable", "unsupported", "delivery_unknown", "bluetooth_address", "pairing_scope_required",
+    "archive_unavailable", "unsupported", "delivery_unknown", "bluetooth_signature", "bluetooth_address", "pairing_scope_required",
     "phone_binding_required", "account_unavailable", "phone_already_bound", "device_binding_unverified",
     "stale_state", "pin_rejected", "pin_unset", "pin_locked", "timeout",
 })

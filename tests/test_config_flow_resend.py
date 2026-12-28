@@ -392,6 +392,7 @@ def test_translation_files_match_new_flow(flow, name):
     assert "HTTP" in options["step"]["init"]["data_description"]["leapmore_lan_pair"]
     assert options["error"]["leapmore_lan_admin"].strip()
     for lan in ("leapmore_lan_pair", "leapmore_lan_history_pair"):
+        assert "HTTP" in options["step"][lan]["title"]
         description = options["step"][lan]["description"]
         assert "{code}" in description and "{count}" in description and "HTTP" in description
     assert options["error"]["leapmore_mileage_required"].strip()
@@ -473,6 +474,7 @@ def test_lan_option_needs_same_active_admin_and_explicit_submission(flow, monkey
         preview = await options.async_step_init(flags)
         submit = getattr(options, "async_step_" + expected)
         assert preview["step_id"] == expected and not manager.pending
+        assert not _fields(preview["data_schema"])
         http.current_request.set({http.KEY_HASS_USER: other})
         assert (await submit({}))["type"] == "abort" and not manager.pending
         http.current_request.set({http.KEY_HASS_USER: admin})

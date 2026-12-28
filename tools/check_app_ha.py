@@ -742,7 +742,6 @@ async def main(root, options):
             hass.data[loader.DATA_COMPONENTS]["leapmotor.config_flow"] = config_flow
             http.register_view(OptionManagerFlowIndexView(hass.config_entries.options))
             http.register_view(OptionManagerFlowResourceView(hass.config_entries.options))
-            hass.data[app_ha.MANAGER].lan.allow_loopback = options.lan
         entry = test_entry("test-entry")
         # Use the real coordinator, archive, permission checks and state refresh path.
         # Replace transport and account renewal before starting HA or the first refresh.

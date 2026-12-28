@@ -84,7 +84,7 @@
           "leapmore_enabled": "Allow LeapMore access to this vehicle",
           "leapmore_scopes": "Additional permissions",
           "leapmore_pair": "Create a one-time pairing code",
-          "leapmore_lan_pair": "Use encrypted LAN pairing over HTTP this time",
+          "leapmore_lan_pair": "Use encrypted HTTP pairing",
           "leapmore_history_only": "Allow history sync only",
           "leapmore_history_location": "Allow trip routes with a history-only code",
           "leapmore_extra_vehicles": "Other vehicles for this pairing",
@@ -107,7 +107,7 @@
           "leapmore_enabled": "Experimental. Paired devices can read vehicle state. Disabling access revokes their grants for this vehicle. Home Assistant access remains separate.",
           "leapmore_scopes": "Full pairing starts with all supported permissions selected. Clear any you do not want to share. Removing a permission here also removes it from paired devices. Bluetooth key requests require control and Bluetooth status. Pairing does not issue a key. Vehicle sharing rules and the command PIN still apply.",
           "leapmore_pair": "Requires an administrator session over HTTPS. Pairing does not restrict the Home Assistant access token itself. Keep WebSocket debug logging disabled.",
-          "leapmore_lan_pair": "Use only on a trusted network, including a trusted VPN. This creates a LAN code for this pairing and can be combined with history-only access. The phone connects directly to HA’s direct IPv4 address without an HA token. Device messages are encrypted. An HTTP admin page can still expose the code and your HA session. Avoid public networks, proxies and public port forwarding.",
+          "leapmore_lan_pair": "Use only on trusted networks. Direct connections, VPNs, port mapping and reverse proxies are supported. Enter the HA address and port reachable from your phone. No HA token is needed. History-only access is optional. Vehicle requests and replies are encrypted. An HTTP admin page can expose the code and session. Keep HTTP off the public internet.",
           "leapmore_history_only": "Create a code for history-only pairing. Each selected vehicle must grant mileage access. The phone cannot use this code to view live status or control vehicles. This applies to the current code only.",
           "leapmore_history_location": "Also selects history-only mode. Only vehicles with location permission include trip routes. By default history sync has no coordinates.",
           "leapmore_extra_vehicles": "Each selected vehicle keeps its own permissions.",
@@ -122,12 +122,12 @@
         "description": "This code grants access to {count} vehicle(s), including remote control for {control_count} and Bluetooth key requests for {key_count}. Copy **{code}** and submit to activate it. In LeapMore, connect to this Home Assistant instance and enter the code within five minutes. This code can be used once. Location is allowed for {location_count} vehicles and media for {media_count}. Pairing never issues a key."
       },
       "leapmore_lan_pair": {
-        "title": "Confirm encrypted LAN pairing",
-        "description": "Use only on a trusted network, including a trusted VPN. An HTTP admin page can expose this code. Anyone with it may obtain the selected access to {count} vehicle(s), including remote control for {control_count} and Bluetooth key requests for {key_count}. Avoid sharing, screenshots and debug logs.\n\nCopy the one-time code `{code}`. Submit to activate it. Within five minutes, enter HA’s direct IPv4 address and the code in LeapMore. No HA token is needed. Location is allowed for {location_count} vehicles and media for {media_count}. Pairing never issues a key."
+        "title": "Confirm encrypted HTTP pairing",
+        "description": "Use only on a trusted network, including a trusted VPN. An HTTP admin page can expose this code. Anyone with it may obtain the selected access to {count} vehicle(s), including remote control for {control_count} and Bluetooth key requests for {key_count}. Avoid sharing, screenshots and debug logs.\n\nCopy the one-time code `{code}`. Submit to activate it. Within five minutes, enter the HA address and port reachable from your phone and the code in LeapMore. No HA token is needed. Location is allowed for {location_count} vehicles and media for {media_count}. Pairing never issues a key."
       },
       "leapmore_lan_history_pair": {
-        "title": "Confirm encrypted LAN pairing for history only",
-        "description": "This grants history sync for {count} vehicle(s). Live status, manual trip completion and controls are disabled. Use only on a trusted network, including a trusted VPN. An HTTP admin page can expose this code. Avoid sharing, screenshots and debug logs.\n\nCopy the one-time code `{code}`. Submit to activate it. Within five minutes, enter HA’s direct IPv4 address and the code in LeapMore’s history-only mode. No HA token is needed. Trip routes are included for {location_count} vehicles."
+        "title": "Confirm encrypted HTTP pairing for history only",
+        "description": "This grants history sync for {count} vehicle(s). Live status, manual trip completion and controls are disabled. Use only on a trusted network, including a trusted VPN. An HTTP admin page can expose this code. Avoid sharing, screenshots and debug logs.\n\nCopy the one-time code `{code}`. Submit to activate it. Within five minutes, enter the HA address and port reachable from your phone and the code in LeapMore’s history-only mode. No HA token is needed. Trip routes are included for {location_count} vehicles."
       },
       "leapmore_history_pair": {
         "title": "Pair LeapMore for history sync only",

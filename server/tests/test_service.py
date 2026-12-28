@@ -518,6 +518,23 @@ async def test_read_only_location_and_command_idempotence(client, rt, config):
 
 
 @scenario
+async def test_phone_completion_http_keeps_the_original_code_and_only_a_known_reason(client, rt, config):
+    from unittest.mock import patch
+
+    ref = next(iter(rt.vehicles))
+    token = (await pair(client, rt, ["state", "bluetooth", "control"], ref=ref))["token"]
+    for code, field, status, expected in [
+        ("delivery_unknown", "result", 502, {"code": "delivery_unknown", "reason": "bluetooth_signature"}),
+        ("delivery_unknown", "private-upstream-detail", 502, {"code": "delivery_unknown"}),
+        ("conflict", "result", 409, {"code": "conflict"}),
+    ]:
+        with patch.object(rt.service, "handle", side_effect=AppError(code, signature_field=field)) as handle:
+            error = await perform(client, "bluetooth/complete", {"vehicle_ref": ref}, token, status=status)
+            assert error == expected
+            handle.assert_awaited_once()
+
+
+@scenario
 async def test_standalone_bluetooth_query_is_not_phone_enrollment(client, rt, config):
     ref = next(iter(rt.vehicles))
     device = await pair(client, rt, ["state", "bluetooth", "control"], ref=ref)

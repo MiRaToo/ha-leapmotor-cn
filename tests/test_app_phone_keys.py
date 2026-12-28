@@ -259,6 +259,32 @@ def test_upgrade_manual_recovery_only_once_per_registration(tmp_path, stage):
     asyncio.run(run())
 
 
+def test_signature_indication_is_read_only_recoverable_after_restart(tmp_path):
+    async def run():
+        lab = Lab(tmp_path)
+
+        async def rejected(*_):
+            lab.provider.calls.append("synchronize")
+            cloud._success({"result": "39", "status": 200, "message": "sensitive"}, submitted=True)
+
+        lab.provider.enroll = rejected
+        request = lab.phone.request(await lab.approve())
+        with pytest.raises(AppError, match="^delivery_unknown$") as error:
+            await lab.call("complete", request)
+        assert error.value.public_error()["reason"] == "bluetooth_signature"
+        # Approval and delivery can share a millisecond. Match the operation.
+        log, = [row for row in lab.service._recent.read(lab.binding, TOKEN) if row["kind"] == "delivery"]
+        assert (log["stage"], log["field"], log["result"]) == ("issue", "result", "bluetooth_signature")
+        assert "sensitive" not in str(log)
+        lab.service = lab.create()
+        first = await recovery_status(lab)
+        assert first["recovery"] == "submitted" and await recovery_status(lab) == first
+        with pytest.raises(AppError, match="^conflict$"):
+            await lab.approve()
+        assert lab.provider.calls.count("synchronize") == 1
+    asyncio.run(run())
+
+
 def test_unknown_delivery_then_denial_does_not_drop_prior_record(tmp_path):
     async def run():
         lab = Lab(tmp_path)

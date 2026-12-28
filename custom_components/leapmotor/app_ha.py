@@ -539,14 +539,15 @@ async def async_register(hass):
                                               request.get(KEY_HASS_USER), request)
                 return web.json_response({"result": result}, headers=headers)
             except AppError as err:
-                code = err.code
+                error = err.public_error()
             except (ValueError, TypeError):
-                code = "invalid_format"
+                error = {"code": "invalid_format"}
             except Exception:
-                code = "unavailable"
-            status = {"unauthorized": 401, "forbidden": 403, "unsupported": 404,
-                      "rate_limited": 429, "unavailable": 503, "upstream_unavailable": 503}.get(code, 400)
-            return web.json_response({"error": {"code": code}}, headers=headers, status=status)
+                error = {"code": "unavailable"}
+            status = {"unauthorized": 401, "forbidden": 403, "unsupported": 404, "conflict": 409,
+                      "rate_limited": 429, "unavailable": 503, "upstream_unavailable": 503,
+                      "delivery_unknown": 502}.get(error["code"], 400)
+            return web.json_response({"error": error}, headers=headers, status=status)
 
     class LanView(HomeAssistantView):
         url = LAN_PATH

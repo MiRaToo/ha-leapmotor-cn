@@ -115,52 +115,75 @@ def restart(manager):
     return ha.Manager(manager.hass, manager.store, deepcopy(manager.store.saved))
 
 
-@pytest.mark.parametrize("network", ["10.2.3.4", "172.16.0.1", "172.31.255.254", "192.168.0.2",
-                                     "100.64.0.1", "100.127.255.254", "100.128.0.1", "203.0.113.8"])
-def test_custom_ipv4_host_bound_to_tcp_endpoint(network):
-    lan._direct(Post({}, peer=network), False)
-    lan._direct(Post({}, local=network, peer=network), False)
-    lan._direct(Post({}, local=network, host=network, port=80), False)
+@pytest.mark.parametrize("route", [
+    {"local": "100.84.5.10", "host": "100.84.5.10", "port": 80},
+    {"local": "127.0.0.1", "peer": "127.0.0.1", "host": "100.84.5.10:80", "port": 80},
+    {"local": "::1", "peer": "::1", "host": "ha.home.arpa:8080"},
+    {"local": "172.19.0.2", "peer": "172.19.0.1", "host": "192.168.5.10"},
+    {"local": "10.0.0.7", "host": "203.0.113.8:65000"},
+    {"local": "127.0.0.1", "peer": "127.0.0.1", "host": "ha.internal:8123", "headers": [
+        (b"Forwarded", b"for=192.0.2.1"), (b"Via", b"1.1 gateway"), (b"X-Real-IP", b"192.0.2.2"),
+        (b"X-Forwarded-For", b"192.0.2.3"), (b"X-Forwarded-Host", b"ha.example"),
+        (b"X-Forwarded-Proto", b"http"), (b"X-Forwarded-User", b"admin")]},
+])
+@pytest.mark.parametrize("history", [False, True])
+def test_routes_do_not_determine_pairing_or_permissions(fixture, route, history):
+    async def run():
+        m = fixture.manager
+        code = await issue(fixture, history=history)
+        params = claim_params(**({"purpose": "history"} if history else {}))
+        def routed(body):
+            post = Post(body, **route)
+            post.remote = "192.0.2.3"  # HA may have applied trusted proxy settings.
+            return post
+
+        for rejected in (packet(code, "pair", params, aad=b"invalid"),
+                         packet(code, "pair", params, stamp=now_ms() - 120000)):
+            assert await m.lan.handle(routed(rejected)) is None
+        assert m.pending and not m.lan.journal.path.exists()
+        claim = packet(code, "pair", params)
+        device = opened(code, claim, await m.lan.handle(routed(claim)))["result"]
+        assert not m.pending
+        assert await m.lan.handle(Post(packet(code, "pair", params))) is None
+        token = device["token"]
+        query = packet(token, "vehicles")
+        vehicles = opened(token, query, await m.lan.handle(routed(query)))["result"]
+        assert vehicles[0]["grants"]["control"] is not history
+        m = restart(m)
+        assert await m.lan.handle(Post(query)) is None  # Same replay journal across paths.
+        assert await rpc(m, token, "vehicles") == vehicles
+        if history:
+            cmd = packet(token, "control/submit", BODY)
+            assert opened(token, cmd, await m.lan.handle(routed(cmd)))["error"]["code"] == "forbidden"
+        await m.configure(fixture.entry, fixture.entry.options, revoke=[device["device_id"]])
+        fresh = packet(token, "vehicles")
+        assert opened(token, fresh, await m.lan.handle(routed(fresh)))["error"]["code"] == "unauthorized"
+    asyncio.run(run())
 
 
-@pytest.mark.parametrize("address", ["127.0.0.1", "localhost", "0.1.2.3",
-                                   "169.254.2.8", "0.0.0.0",
-                                   "::1", "fd12::1", "::ffff:10.0.0.5", "224.0.0.1", "255.255.255.255"])
-def test_reject_non_server_addresses(address):
-    for post in (Post({}, peer=address), Post({}, local=address)):
-        with pytest.raises((ValueError, lan.AppError)):
-            lan._direct(post, False)
+@pytest.mark.parametrize("host", ["127.0.0.1", "localhost:8123", "[::1]:80", "ha:80", "ha.local",
+                                   "100.64.0.1", "100.127.255.254", "100.128.0.1", "203.0.113.8"])
+def test_proxy_can_rewrite_host_without_socket_identity(host):
+    post = Post({}, host=host)
+    post.scheme = "https"  # TLS upstream from a reverse proxy.
+    post.transport = None
+    lan._validate_http(post)
 
 
-@pytest.mark.parametrize("host", ["192.168.5.11:8123", "127.0.0.1:8123", "192.168.5.10:8124",
-                                 "192.168.5.10", "192.168.5.10:08123", "192.168.5.10:65536",
-                                 "192.168.5.10:8123 ", "homeassistant.local:8123", "a@192.168.5.10:8123",
-                                 "192.168.005.010:8123", "0xc0a8050a:8123", "[::ffff:192.168.5.10]:8123"])
-def test_reject_untrusted_host(host):
+@pytest.mark.parametrize("host", ["", "192.168.5.10:08123", "192.168.5.10:65536", "ha:0",
+                                  "192.168.5.10:8123 ", "ha/path", "ha#fragment", "a@192.168.5.10:8123"])
+def test_reject_malformed_host(host):
     with denied("invalid_format"):
-        lan._direct(Post({}, host=host), False)
+        lan._validate_http(Post({}, host=host))
 
 
-@pytest.mark.parametrize("header", ["Forwarded", "X-Forwarded-For", "x-forwarded-proto", "X-Forwarded-Host",
-                                   "X_Forwarded_For", "X-Real-IP", "Via", "X-Original-URL", "True-Client-IP",
-                                   "CF-Connecting-IP", "Proxy-Authorization", "Authorization", "Cookie", "X-HA-Access",
-                                   "X-Auth-Token", "Content-Encoding", "Host", "Content-Type"])
-def test_forwarding_ambient_auth_and_duplicate_headers_rejected(header):
+@pytest.mark.parametrize("header", ["Proxy-Authorization", "Authorization", "X-Forwarded-Authorization",
+                                    "X_Auth_Token", "X-HA-Access", "X-API-Key", "X-LeapMore-Authorization",
+                                    "X-Http-Method-Override", "Upgrade", "Cookie", "Content-Encoding",
+                                    "Host", "Content-Type"])
+def test_ambient_auth_and_duplicate_headers_rejected(header):
     with denied("invalid_format"):
-        lan._direct(Post({}, headers=[(header.encode(), b"ignored")]), False)
-
-
-def test_loopback_only_when_explicit_and_direct():
-    local = Post({}, peer="127.0.0.1", local="127.0.0.1")
-    with denied("invalid_format"):
-        lan._direct(local, False)
-    lan._direct(local, True)
-    for case in (Post({}, peer="127.0.0.1"), Post({}, local="127.0.0.1")):
-        with denied("invalid_format"):
-            lan._direct(case, True)
-    local.remote = "192.168.5.20"
-    with denied("invalid_format"):
-        lan._direct(local, True)
+        lan._validate_http(Post({}, headers=[(header.encode(), b"ignored")]))
 
 
 def test_only_context_admin_activates_code_and_each_request_rechecks(fixture):
@@ -279,7 +302,7 @@ def test_malformed_unauthenticated_and_too_large_never_touch_disk(fixture):
         for post in posts:
             assert await m.lan.handle(post) is None
         for key, value in (("method", "GET"), ("raw_path", lan.PATH + "?query=not-allowed"),
-                           ("content_type", "text/plain"), ("scheme", "https"), ("transport", None)):
+                           ("content_type", "text/plain"), ("scheme", "ftp")):
             post = Post(sent)
             setattr(post, key, value)
             assert await m.lan.handle(post) is None
