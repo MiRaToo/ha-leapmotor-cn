@@ -11,7 +11,7 @@ CARD_URL_STATIC = "/leapmotor-card/"
 
 
 async def async_ensure_card_resource(resources: ResourceStorageCollection, url: str) -> None:
-    """登记模块，已有的旧镜像资源保留 ID 并更新 URL。"""
+    """迁移旧资源 URL 时保留 ID。"""
     path = url.partition("?")[0]
     legacy_path = "/local" + path
     matches = []

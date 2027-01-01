@@ -1,37 +1,21 @@
-"""官方充电记录同步(App 1.23.05 充电中心「充电记录」)。
+"""低频同步官方充电记录。未匹配的明细只留在官方缓存，避免重复记账。
 
-数据来源(CN 车云, 2026-11-21 实测):
-  POST /carownerservice/charge/daily/detail/page  逐笔充电明细(仅近三个月)
-  POST /carownerservice/charge/statistic/year     年度统计(累计充入电量/次数/快充占比/逐月电量)
-
-同步规则
-* 只读、低频同步; 不进入实时轮询观测关联路径, 不会把当前采样帧归入新出现的账本尾记录。
-* 官方「充入电量」优先, 本地估算兜底; 匹配不到本地记录的官方明细只留在官方缓存,
-  不凭空写进本地账本(避免重复、也避免破坏已有电价/分时曲线)。
-* 时间匹配以「充电枪开始/结束时间」与本地会话起止的重叠为准, 唯一匹配才采用;
-  充电枪开始时间可能早于本地首次采样(插枪到开始充电有时间差), 所以允许起止容差。
-* 云端只给总量时, 分时分布与费用仍是估算: 本地区间电量按比例缩放到官方总量再按电价分配。
-* 子账号实测看不到车主充电记录(接口返回空), 此时静默保留本地估算, 不报错。
+官方数据仅校准总电量，分时电量和费用仍按本地采样估算。
 """
 
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta
 import hashlib
-import logging
 from typing import Any
 
-log = logging.getLogger(__name__)
 
-# 官方明细只保留近三个月左右; 多取几天让边界完整(服务端会自行截断)。
+# 云端明细仅覆盖近三个月，预留几天避免边界遗漏。
 DETAIL_WINDOW_DAYS = 92
-# 同一账号年度统计只取「当年 + 上一年」, 避免每次同步多次请求。
 YEAR_STAT_COUNT = 2
-# 两次同步的最小间隔(秒)。充电明细有云端延迟, 高频拉取没有意义。
 SYNC_MIN_INTERVAL_SECONDS = 6 * 3600
-# 本地会话与官方记录允许的「开始时间」最大偏差(秒)。插枪→开始充电的间隔。
+# 插枪可能早于本地首次充电采样。
 MATCH_START_TOLERANCE_SECONDS = 1800
-# 时间重叠的硬性下限(秒)。
 MATCH_MIN_OVERLAP_SECONDS = 1800
 
 CHARGE_TYPE_MAP = {
@@ -45,7 +29,7 @@ def _number(value: Any) -> float | None:
         n = float(value)
     except (TypeError, ValueError):
         return None
-    if n != n or n in (float("inf"), float("-inf")):  # NaN / inf
+    if n != n or n in (float("inf"), float("-inf")):
         return None
     return n
 
@@ -58,12 +42,12 @@ def _int_ts(value: Any) -> int | None:
 
 
 def normalize_record(raw: dict[str, Any]) -> dict[str, Any] | None:
-    """把云端逐笔明细归一化为稳定结构(不含位置, 避免把车主的停车点带进 HA)。"""
+    """归一化单笔明细，省略停车位置。"""
     if not isinstance(raw, dict):
         return None
     start_ms = _int_ts(raw.get("chargeGunStartTs"))
     end_ms = _int_ts(raw.get("chargeGunEndTs"))
-    # 官方时间戳是 epoch 毫秒; 小于 2001 年的值视为脏数据(秒级/占位值)。
+    # 毫秒时间戳下限用于排除秒级时间和占位值。
     if start_ms is None or end_ms is None or end_ms <= start_ms or start_ms < 1_000_000_000_000:
         return None
     energy = _number(raw.get("chargeInEnergy"))
@@ -134,12 +118,7 @@ def match_official_to_sessions(
     *,
     start_tolerance: float = MATCH_START_TOLERANCE_SECONDS,
 ) -> dict[str, dict[str, Any]]:
-    """官方记录 → 本地已结束充电会话的 1:1 匹配。
-
-    sessions 为 ChargeRecorder.sessions(已完成会话), 需要 `id` / `started_at` /
-    `ended_at`(缺失时用 `last_at`)。返回 {session_id: official_record}。
-    只有重叠足够(或开始时间足够接近且有重叠)才算匹配; 每条官方记录最多用一次。
-    """
+    """按时间重叠和起点偏差一对一匹配已结束的会话，返回会话 ID 到官方记录的映射。"""
     candidates: list[tuple[float, int, int]] = []  # (score, session_idx, record_idx)
     for si, session in enumerate(sessions):
         if not isinstance(session, dict):
@@ -180,10 +159,7 @@ def match_official_to_sessions(
 
 
 def scale_intervals(intervals: list, official_kwh: float | None) -> tuple[list, float | None]:
-    """把本地估算区间按比例缩放到官方充入电量。
-
-    返回 (缩放后的区间副本, 官方电量或 None)。估算总量为 0 时不缩放、也不声称官方口径。
-    """
+    """按官方总量等比缩放本地区间副本。估算总量为零时保留原值并返回 None 作为官方电量。"""
     if not intervals:
         return [], official_kwh if official_kwh else None
     if official_kwh is None or official_kwh <= 0:
@@ -207,20 +183,18 @@ def scale_intervals(intervals: list, official_kwh: float | None) -> tuple[list, 
     return scaled, official_kwh
 
 
+def _has_year_data(stats: Any) -> bool:
+    return isinstance(stats, dict) and any(
+        (v.get("total_count") or 0) > 0 or (v.get("total_energy_kwh") or 0) > 0
+        for v in stats.values() if isinstance(v, dict)
+    )
+
+
 def snapshot_is_invisible(snapshot: dict[str, Any] | None) -> bool:
     """同步结果是否"空但成功"(当前账号看不到车主充电记录)。"""
     if not isinstance(snapshot, dict) or snapshot.get("error"):
         return False
-    if snapshot.get("records"):
-        return False
-    stats = snapshot.get("year_stats")
-    if isinstance(stats, dict):
-        for value in stats.values():
-            if not isinstance(value, dict):
-                continue
-            if (value.get("total_count") or 0) > 0 or (value.get("total_energy_kwh") or 0) > 0:
-                return False
-    return True
+    return not snapshot.get("records") and not _has_year_data(snapshot.get("year_stats"))
 
 
 def official_cache_scope(account_id: str, vin: str) -> str:
@@ -231,11 +205,7 @@ def official_cache_scope(account_id: str, vin: str) -> str:
 
 
 class OfficialChargeStore:
-    """官方充电记录的持久缓存(逐笔明细 + 年度统计)。
-
-    `records` 只保留近三个月明细; `year_stats` 按年份保留。二者都是「官方口径」,
-    本地账本只有匹配成功时才会引用其中一笔记录的能量。
-    """
+    """按账号缓存近期逐笔明细和分年统计。"""
 
     STORAGE_VERSION = 1
 
@@ -290,7 +260,6 @@ class OfficialChargeStore:
     def _save(self) -> None:
         self._store.async_delay_save(self._dump, 5)
 
-    # ---- 同步 ----
     def due(self, now: float | None = None) -> bool:
         import time as _time
 
@@ -303,27 +272,16 @@ class OfficialChargeStore:
         return {"start": start.isoformat(), "end": today.isoformat()}
 
     def apply_snapshot(self, snapshot: dict[str, Any]) -> list[dict[str, Any]]:
-        """写入一次同步结果, 返回当前(可能是保留的)官方逐笔记录列表。
-
-        账号看不到车主充电记录时(子账号/权限不足), 接口会返回"空但成功"的响应;
-        这种响应不能覆盖已经拿到的官方数据, 只把 `available` 置 False 并保留缓存。
-        """
+        """返回本次可用的官方明细。账号不可见时保留原缓存，但不向调用方提供旧记录。"""
         records = snapshot.get("records")
         records = [r for r in records if isinstance(r, dict) and r.get("key")] if isinstance(records, list) else []
         stats_in = snapshot.get("year_stats") if isinstance(snapshot.get("year_stats"), dict) else {}
-        invisible = not records and not any(
-            (v.get("total_count") or 0) > 0 or (v.get("total_energy_kwh") or 0) > 0
-            for v in stats_in.values() if isinstance(v, dict)
-        )
-        has_cache = bool(self.records) or any(
-            (v.get("total_count") or 0) > 0 or (v.get("total_energy_kwh") or 0) > 0
-            for v in self.year_stats.values() if isinstance(v, dict)
-        )
+        invisible = not records and not _has_year_data(stats_in)
+        has_cache = bool(self.records) or _has_year_data(self.year_stats)
         self.fetched_at = float(snapshot.get("fetched_at") or 0) or None
         self.window = snapshot.get("window") if isinstance(snapshot.get("window"), dict) else self.window
         self.last_error = snapshot.get("error") if isinstance(snapshot.get("error"), str) else None
         if not self.account_scope or (invisible and has_cache):
-            # 无权限/不可见: 保留上次的官方缓存, 不把"看不见"当成"没有充电"。
             self.available = False
             self._save()
             return []
@@ -343,7 +301,6 @@ class OfficialChargeStore:
         self._save()
         return list(self.records)
 
-    # ---- 对外视图 ----
     def match(self, sessions: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
         return match_official_to_sessions(self.records, sessions) if self.available else {}
 
@@ -373,10 +330,7 @@ class OfficialChargeStore:
 
 def fetch_snapshot(client: Any, vin: str, *, today: date | None = None,
                    years: int = YEAR_STAT_COUNT, timezone: str = "UTC+8") -> dict[str, Any]:
-    """同步拉取一次官方数据(同步阻塞函数, 由调用方放进 executor)。
-
-    失败时返回 {"error": ...} 并尽量保留能拿到的部分, 不抛异常(低频同步不应影响轮询)。
-    """
+    """在执行器中同步拉取数据，部分失败时保留成功结果并返回错误信息。"""
     import time as _time
 
     today = today or datetime.now().date()

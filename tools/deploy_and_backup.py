@@ -1,13 +1,6 @@
-"""把重构后的卡片部署到 HA 实机, 并**先做可撤回备份**。
+"""在 HA 主机上备份现有集成后再上传，--restart 可选。
 
-凭据只从环境变量读(HA_HOST/HA_USER/HA_PASSWORD), 不写进仓库。
-
-流程:
-  1. 在 HA 上把现有 /config/custom_components/leapmotor 打包成 tar 备份(带回滚路径)
-  2. 上传集成文件(复用 tools/deploy_ha.py 的文件清单与 sudo/cat 写法)
-  3. 可选重启(ha core restart)
-
-    HA_HOST=192.168.1.157 HA_USER=hassio HA_PASSWORD=... python tools/deploy_and_backup.py --restart
+连接参数取自 HA_HOST、HA_USER 和 HA_PASSWORD 环境变量。
 """
 from __future__ import annotations
 
@@ -52,7 +45,6 @@ def main() -> int:
 
     dst = posixpath.join(args.config_dir, "custom_components", "leapmotor")
 
-    # ── 1. 备份(可撤回) ──
     ts = run("date +%Y%m%d-%H%M%S").split("[rc")[0].strip()
     backup = f"{args.config_dir}/leapmotor-backup-{ts}.tar.gz"
     print("== 备份现有集成 →", backup)
@@ -64,7 +56,6 @@ def main() -> int:
         c.close()
         return 1
 
-    # ── 2. 上传 ──
     print("== 上传集成文件")
     print(run(f"sudo mkdir -p {dst}/translations")[:200])
     n = 0
@@ -95,7 +86,6 @@ def main() -> int:
         c.close()
         return 1
 
-    # ── 3. 校验版本已到位 ──
     print("== 主机上的版本常量")
     print(run(f"grep -E 'CARD_VERSION|TRIPS_CARD|CONTROL_CARD|ENERGY_CARD|LASTWEEK_CARD' "
               f"{dst}/__init__.py"))

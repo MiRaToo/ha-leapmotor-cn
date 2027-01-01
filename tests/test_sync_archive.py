@@ -222,6 +222,18 @@ def test_restore_then_regrow_rejects_cursor_from_abandoned_branch(tmp_path):
     b.close(); b.shutdown()
 
 
+def test_compact_page_limit_counts_utf8_and_separators():
+    first = {"text": "零跑"}
+    last = {"text": ""}
+    limit = 500 * 1024
+    last["text"] = "x" * (limit - len(_MODULE._json([first, last]).encode("utf-8")))
+    assert _MODULE._byte_limited_page([first, last, {}]) == [first, last]
+    last["text"] += "x"
+    assert _MODULE._byte_limited_page([first, last]) == [first]
+    with pytest.raises(ValueError, match="invalid_format"):
+        _MODULE._byte_limited_page([{"text": "x" * limit}])
+
+
 def test_byte_limited_pages_include_every_raw_sample(tmp_path):
     a,vid,_=archive(tmp_path); cursor=a.bootstrap(vid)["cursor"]
     ids={a.ingest(vid,"signal_map",{"2":"x"*40000,"1178":i},{"sts":i+1},i) for i in range(20)}
@@ -373,3 +385,32 @@ def test_discarded_trip_retries_keep_native_observations(tmp_path):
     assert len(a.observations(vid)["points"]) == 1
     a.close()
     a.shutdown()
+
+
+def test_large_membership_checks_every_batch_before_publishing(tmp_path):
+    a, va, vb = archive(tmp_path)
+    try:
+        a.put_record(va, "trip", "long", {"phase": "completed", "revision": 1})
+        ids = [a.ingest(va, "signal_map", {"1204": i}, {"sts": i + 1}, i) for i in range(501)]
+        other = a.ingest(vb, "signal_map", {}, {"sts": 1}, 1)
+        removed = a.ingest(va, "signal_map", {}, {"sts": 999}, 1)
+        a.delete_entity(va, "observation", removed)
+        records = a.records_page(va)
+        initial = a.membership_page(va, "trip", "long")
+        for bad_id in (other, removed):
+            with pytest.raises(ValueError, match="not_found"):
+                a.replace_record_membership(va, "trip", "long", [*ids, bad_id], "complete")
+            assert a.membership_page(va, "trip", "long") == initial
+            assert a.records_page(va) == records
+
+        revision = a.replace_record_membership(va, "trip", "long", ids, "complete")
+        assert revision == {"membership_revision": 2, "coverage": "complete", "observation_count": 501}
+        page = a.membership_page(va, "trip", "long", limit=200)
+        received = list(page["observation_ids"])
+        while page["has_more"]:
+            page = a.membership_page(va, "trip", "long", page_token=page["next_page_token"], limit=200)
+            received.extend(page["observation_ids"])
+        assert received == ids
+    finally:
+        a.close()
+        a.shutdown()

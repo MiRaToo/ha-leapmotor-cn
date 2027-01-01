@@ -505,3 +505,25 @@ def test_lan_option_needs_same_active_admin_and_explicit_submission(flow, monkey
         assert ordinary["description_placeholders"]["key_count"] == "0"
         assert re.fullmatch(r"[A-F0-9]{12}", ordinary["description_placeholders"]["code"])
     _run(run())
+
+
+@pytest.mark.parametrize("saved", [True, False])
+def test_new_vehicle_selection_filters_existing_and_duplicate_vins(flow, client, monkeypatch, saved):
+    instance = _flow(flow)
+    entry = SimpleNamespace(entry_id="old", data={"phone": instance._phone, "vin": "VIN-A"})
+    instance.hass.config_entries.async_entries = lambda _: [entry]
+    vehicles = [SimpleNamespace(vin=vin, car_type="C10", nick_name="test")
+                for vin in ("vin-a", "VIN-B", "vin-b", "VIN-C")]
+    monkeypatch.setattr(client, "get_vehicle_list", lambda self: vehicles)
+
+    async def select(sess, vehicle):
+        return {"vin": vehicle.vin, "type": "create_entry"}
+
+    instance._create_selected_entry = select
+    if saved:
+        result = _run(instance.async_step_user({"existing_account": "old"}))
+    else:
+        result = _run(instance.async_step_code({"sms_code": "123456"}))
+    assert result["step_id"] == "vehicle"
+    assert [v.vin for v in instance._vehicles] == ["VIN-B", "VIN-C"]
+    assert _run(instance.async_step_vehicle({"vin": "VIN-C"})) == {"vin": "VIN-C", "type": "create_entry"}

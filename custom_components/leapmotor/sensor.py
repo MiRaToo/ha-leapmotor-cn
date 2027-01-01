@@ -21,7 +21,7 @@ from homeassistant.const import (
     UnitOfTemperature,
 )
 
-from .api import is_reev, reev_ranges
+from .api import reev_ranges
 from .const import DOMAIN
 from .coordinator import LeapmotorCoordinator, token_expiry
 from .entity import LeapmotorEntity

@@ -27,24 +27,19 @@ IMAGE_HOSTS = {
     "lp-website-oss-static.leapmotor.com",
 }
 
-# Official legacy configurator pages are a separate provider from both mall
-# feeds. Keep verified route metadata here; the adapter itself is model- and
-# year-agnostic so adding another confirmed route needs data, not new logic.
+# Verified legacy configurator routes are a separate product feed.
 CONFIG_PAGE_ROUTES = (
     {"model": "C11", "year": "2023", "code": "C11-230801", "energy": "纯电"},
 )
 
-# These older model aliases are still accepted by the public resource lookup,
-# even though they are no longer present in the current home-page catalogue.
-# Unavailable aliases (for example S01 today) are omitted after lookup.
+# Retain legacy aliases accepted by the public resource lookup.
 LEGACY_MODEL_ALIASES = ("C01", "T03", "Lafa5", "S01")
 KNOWN_BEV_MODELS = {"A05", "A10", "B01", "B10", "T03", "LAFA5"}
 
 
 @lru_cache(maxsize=256)
 def _read(url, bucket):
-    # Reuse the client's IPv4-first dialing without changing global DNS/socket
-    # behavior. Two unreachable AAAA records otherwise cost 12 seconds each.
+    # Reuse the client's IPv4-first dialing without changing global DNS behavior.
     opener = _build_opener(ssl.create_default_context())
     with opener.open(url, timeout=12) as response:
         import json
@@ -92,9 +87,7 @@ def _reader(read):
 def _resource_car_type(code, read):
     if not code:
         return ""
-    # New mall deployments use carod-center; older official site pages use
-    # the community resource directory. Resolve the resource through both
-    # before treating the supplied model/code itself as a carType.
+    # Resolve through current and legacy directories before using code as carType.
     lookups = (
         (MARKET_BASE, "/mallResourceConfig/getByCode"),
         (COMMUNITY_BASE, "/app-community/resourceConfig/getByCode"),
@@ -119,8 +112,7 @@ def _energy(specs="", vehicle_type="", hint=""):
         return "纯电"
     if hint in ("增程", "纯电"):
         return hint
-    # The mall omits vehicleSpecs for several all-electric series. Infer BEV
-    # only for the known series; leave future/unknown models unclassified.
+    # Infer BEV only for known series when vehicleSpecs is absent.
     return "纯电" if type_text in KNOWN_BEV_MODELS else ""
 
 
@@ -205,6 +197,21 @@ def _legacy_sale_rows(payload):
     return rows
 
 
+def _configuration_data(code, read):
+    try:
+        payload = read(CONFIG_PAGE_BASE + "/vehicleMatching/getVehicleConfig?" + urlencode({"carType": code}))
+    except Exception:
+        return {}
+    data = payload.get("data")
+    return data if isinstance(data, dict) else {}
+
+
+def _edition_name(row, model):
+    name = str(row.get("carName") or "").strip()
+    prefix = model.upper() + " "
+    return name[len(prefix):].strip() if name.upper().startswith(prefix) else name
+
+
 def _configuration_page_rows(model, read, year=None):
     """Return trims from verified official legacy configurator routes."""
     model_key = str(model or "").strip().upper()
@@ -213,70 +220,37 @@ def _configuration_page_rows(model, read, year=None):
         if route["model"].upper() != model_key or (year and str(route["year"]) != str(year)):
             continue
         year, code = str(route["year"]), route["code"]
-        try:
-            payload = read(CONFIG_PAGE_BASE + "/vehicleMatching/getVehicleConfig?" + urlencode({"carType": code}))
-        except Exception:
-            continue
-        data = payload.get("data") or {}
-        if not isinstance(data, dict):
-            continue
-        for row in data.values():
+        for row in _configuration_data(code, read).values():
             if not isinstance(row, dict):
                 continue
             model_id = str(row.get("carType") or "").strip()
-            car_name = str(row.get("carName") or "").strip()
-            if not model_id or not car_name:
+            edition = _edition_name(row, model_key)
+            if not model_id or not edition:
                 continue
-            prefix = model_key + " "
-            edition = car_name[len(prefix):].strip() if car_name.upper().startswith(prefix) else car_name
-            if not edition:
-                continue
-            out.append(({
+            out.append({
                 "id": model_id,
                 "year": str(year),
                 "energy": route.get("energy") or "",
                 "edition": edition,
                 "source": "configuration_page",
                 "config_code": code,
-                "model": model_key,
-            }, row))
+            })
     return out
 
 
 def _configuration_page_product(model_id, route, read):
     """Translate a historical official trim into the common product shape."""
-    config_code = route["code"]
-    try:
-        payload = read(CONFIG_PAGE_BASE + "/vehicleMatching/getVehicleConfig?" + urlencode({"carType": config_code}))
-    except Exception:
-        return {}
-    data = payload.get("data") or {}
-    if not isinstance(data, dict):
-        return {}
+    data = _configuration_data(route["code"], read)
     row = data.get(str(model_id))
     if not isinstance(row, dict):
         row = next((value for value in data.values()
                     if isinstance(value, dict) and str(value.get("carType") or "") == str(model_id)), None)
     if not isinstance(row, dict):
         return {}
-    colors = []
-    for item in row.get("outColor") or []:
-        if not isinstance(item, dict):
-            continue
-        colors.append({
-            "color": item.get("color"),
-            "appearanceCarImgs": (
-                item.get("appearanceCarImgs") or item.get("slideshowImgsPc")
-                or item.get("slideshowImgsH5") or item.get("image")
-            ),
-        })
-    car_name = str(row.get("carName") or "").strip()
-    prefix = route["model"].upper() + " "
-    edition = car_name[len(prefix):].strip() if car_name.upper().startswith(prefix) else car_name
     return {
         "vehicleYear": str(route["year"]),
-        "vehicleModel": edition,
-        "outColor": colors,
+        "vehicleModel": _edition_name(row, route["model"]),
+        "outColor": row.get("outColor") or [],
     }
 
 
@@ -340,9 +314,7 @@ def _variants_for_model(model, read, catalog=None, year=None):
                         variants[item["id"]] = item
             except Exception:
                 pass
-        # Some retired site builds call the sale edition API directly with the
-        # resource code. Try it only as a fallback, never mixing its products
-        # into a year unless the row itself identifies that year.
+        # Use the retired sale API only as fallback; require each row to identify its year.
         after = (sum(item["year"] == requested_year for item in variants.values())
                  if requested_year else len(variants))
         if provider_code and after == before:
@@ -357,7 +329,7 @@ def _variants_for_model(model, read, catalog=None, year=None):
                     found_resource = True
             except Exception:
                 pass
-    for item, _row in _configuration_page_rows(model, read, requested_year or None):
+    for item in _configuration_page_rows(model, read, requested_year or None):
         if requested_year and item["year"] != requested_year:
             continue
         if item["id"] not in variants:
@@ -389,7 +361,6 @@ def fetch_market_catalog(read=None):
     for name, variants in zip(missing, results):
         if variants:
             models.append({"name": name, "code": name})
-            seen.add(name.casefold())
     return {"models": models, "source": "official_market"} if models else {
         "models": [], "reason": "商城目录暂未提供可选车型"
     }
@@ -414,32 +385,30 @@ def fetch_market_variants(model, read=None, year=None):
 
 
 def choose_model(models, model, year, reev, edition="", model_id=""):
-    rows = []
+    wanted_energy = "增程" if reev else "纯电"
     for row in models.get("modelList", []):
         if str(row.get("vehicleYear") or "") != str(year):
             continue
         row_type = str(row.get("vehicleType") or "").replace("增程", "").strip().upper()
         if row_type and row_type != str(model).upper():
             continue
-        wanted_energy = "增程" if reev else "纯电"
         if _energy(row.get("vehicleSpecs"), row.get("vehicleType")) != wanted_energy:
             continue
         if edition and str(row.get("vehicleModel") or "").strip() != str(edition).strip():
             continue
         if model_id and str(row.get("carModel")) != str(model_id):
             continue
-        rows.append(row)
-    return rows[0] if rows else None
+        return row
+    return None
 
 
 def picture_from_product(product, color=""):
     rows = pictures_from_product(product)
-    if color:
-        rows = [row for row in rows if row["color"] == color]
-    if not rows:
+    selected = next((row for row in rows if not color or row["color"] == color), None)
+    if not selected:
         return {}
     return {
-        **rows[0],
+        **selected,
         "year": product.get("vehicleYear"),
         "edition": product.get("vehicleModel"),
         "source": "official_market",
@@ -470,22 +439,16 @@ def _product_config(model_id, source, read, config_code=""):
     if source == "configuration_page":
         route = _configuration_route(config_code)
         return _configuration_page_product(model_id, route, read) if route else {}
-    if source == "legacy_sale":
-        try:
-            response = read(MARKET_BASE + "/vehicleSaleConfig/getSaleVehicleConfig?"
-                            + urlencode({"carType": model_id}))
-            product = response.get("data") if isinstance(response, dict) else None
-            if isinstance(product, dict) and (product.get("outColor") or product.get("vehicleYear")):
-                return product
-        except Exception:
-            pass
-    endpoints = ["getVehicleProductConfigV4", "getVehicleProductConfig"]
+    endpoints = ["/vehicleProduct/getVehicleProductConfigV4", "/vehicleProduct/getVehicleProductConfig"]
     if source == "legacy":
         endpoints.reverse()
+    elif source == "legacy_sale":
+        endpoints.insert(0, "/vehicleSaleConfig/getSaleVehicleConfig")
+    query = "?" + urlencode({"carType": model_id})
     for endpoint in endpoints:
         try:
-            response = read(MARKET_BASE + "/vehicleProduct/" + endpoint + "?" + urlencode({"carType": model_id}))
-            product = response.get("data") or {}
+            response = read(MARKET_BASE + endpoint + query)
+            product = response.get("data") if isinstance(response, dict) else None
             if isinstance(product, dict) and (product.get("vehicleYear") or product.get("outColor")):
                 return product
         except Exception:
@@ -499,7 +462,7 @@ def _product_for_model(model, year, *, reev=False, edition="", model_id="", read
     read = _reader(read)
     variants, _ = _variants_for_model(model, read)
     wanted_energy = "增程" if reev else "纯电"
-    chosen = None
+
     def find_variant(rows):
         return next((variant for variant in rows
                      if (not model_id or variant["id"] == str(model_id))

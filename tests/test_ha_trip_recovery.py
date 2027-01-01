@@ -43,7 +43,7 @@ def _retry(host):
 
 
 def _card(host, method, **params):
-    ws = extract({method}, {"_coordinator": lambda *_: host, "log": logging})
+    ws = extract({method, "_recorder"}, {"_coordinator": lambda *_: host, "log": logging})
     connection = Connection()
     asyncio.run(ws[method](host.hass, connection, {"id": 1, **params}))
     return connection

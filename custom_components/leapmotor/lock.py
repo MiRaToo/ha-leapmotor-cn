@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import logging
 
 from homeassistant.components.lock import LockEntity
 from homeassistant.config_entries import ConfigEntry
@@ -13,8 +12,6 @@ from .const import DOMAIN
 from .coordinator import LeapmotorCoordinator
 from .entity import LeapmotorEntity
 
-log = logging.getLogger(__name__)
-
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry,
                             add: AddEntitiesCallback) -> None:
@@ -22,11 +19,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry,
 
 
 class LeapmotorLock(LeapmotorEntity, LockEntity):
-    """车门锁: 下发 state=1 上锁 / state=2 解锁。
-
-    状态来自车况信号 **1298**(1=已锁, 0=未锁)。车端还没上报过(信号缺失)时
-    退回"假定状态", 这样实体仍可点、不会显示成 Unknown。
-    """
+    """缺少车端信号时使用假定状态，保留控制能力。"""
 
     _attr_name = "车门锁"
 

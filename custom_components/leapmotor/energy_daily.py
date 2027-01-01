@@ -1,21 +1,6 @@
-"""官方逐日能耗(getEC)缓存 + 逐日序列组装。
+"""逐日行驶能耗取自 getEC 的驱动、空调和其他分项，不含驻停与待机。
 
-背景: 里程/能耗卡的「耗电」线原先用云端 `mileage/energy/detail` 的
-`accumulatedEnergyConsume` —— 实测该字段**不可靠**(逐日大量为 0、7 天求和 11 kWh vs
-官方聚合 44.6; 老日子也不"沉淀"; kerniger 版把它标 `presumed_driving_only / confirmed:false`,
-mate 干脆不用)。但官方 getEC(`getLastweekEC?begintime=&endtime=`)实测**支持任意窗口**
-(单日也返回), 给的是驱动/空调/其它拆分 —— 与官方 App 周报同源、0.1 kWh、且口径明确
-(**不含驻停/待机**)。本模块就把这张卡的数据源换到它上面。
-
-做法(参照 leapmotor-mate 的账本思路, 不抄代码):
-  * **已完结的日子**只拉一次, 存持久缓存 → 历史不变、月视图零请求;
-  * 缺的日子按需补拉(`plan` 决定顺序与预算): 单次调用有上限, 没补完的报 `pending` 让卡片续拉;
-  * **今天**还在进行中: 按 TTL 重取; 云端对"今天还没记到行驶"回 `未找到数据` —— 此时**不落
-    缓存**、交给调用方回退本机自记(行程表), 免得把 0 当成"今天一度没花";
-  * **过去某天** `未找到数据` = 官方认为那天没有行驶能耗 → 记 **0**(与 mate 一致);
-  * 失败(超时/签名族/未知载荷) 不落任何东西, 下次调用自然重试。
-
-本模块**不 import HA 的运行时**(Store 延迟导入, 与 trips.py 同一做法), 纯函数部分可离线单测。
+云端 accumulatedEnergyConsume 常缺报，不能代替分项合计。
 """
 from __future__ import annotations
 
@@ -29,11 +14,11 @@ from zoneinfo import ZoneInfo
 log = logging.getLogger(__name__)
 
 STORE_VERSION = 1
-ENERGY_FETCH_BUDGET_WS = 10      # 卡片按需补拉: 一次 WS 调用最多补几天(月视图分几轮补完)
-ENERGY_FETCH_BUDGET_HEAVY = 3    # 轮询的重数据周期里最多补几天(首次升级后分几轮补齐; 平时 1 天/天)
-ENERGY_TODAY_TTL_SECONDS = 1800  # "今天"的结果最多用 30 分钟, 之后重取(仅卡片按需路径)
-ENERGY_MISS_RETRY_SECONDS = 3600 # 失败的(过去)日子 1 小时内不再重试 —— 免得死磕烂数据
-ENERGY_KEEP_DAYS = 400           # 缓存保留天数(getEC 可回溯, 但我们只需卡片窗口那点历史)
+ENERGY_FETCH_BUDGET_WS = 10  # 补拉预算以天为单位，分别限制单次 WebSocket 请求与后台轮询。
+ENERGY_FETCH_BUDGET_HEAVY = 3
+ENERGY_TODAY_TTL_SECONDS = 1800
+ENERGY_MISS_RETRY_SECONDS = 3600
+ENERGY_KEEP_DAYS = 400
 V1_STORE_KEY = "daily_energy_v1"
 V1_STORE_VERSION = 2
 V1_TODAY_TTL_SECONDS = 1800
@@ -41,13 +26,9 @@ V1_MISS_RETRY_SECONDS = 3600
 
 
 def parse_getec_day(resp: Any) -> dict[str, float] | str | None:
-    """把一次 getEC 响应解析成三种结果:
+    """返回能耗分项（kWh）、明确无数据的 "empty" 或需要重试的 None。
 
-      * `{"driver","ac","other","total"}` —— 有数据(kWh, float);
-      * `"empty"`  —— 官方明确"这个窗口没有行驶能耗"(`code/result == 100` 或"未找到数据");
-      * `None`     —— 其它异常(网络超时/签名族/未知载荷), **不落缓存**, 调用方稍后重试。
-
-    注意 `code=2`(请求参数含非法字符)常见于"窗口终点晚于现在", 按异常处理(重试会自愈)。
+    查询终点晚于当前时间可能返回 code=2，按可重试错误处理。
     """
     if not isinstance(resp, dict):
         return None
@@ -71,11 +52,7 @@ def parse_getec_day(resp: Any) -> dict[str, float] | str | None:
 
 
 def parse_getec_day_v1(resp: Any) -> dict[str, float] | str | None:
-    """Strict official three-component parser for daily-energy v1.
-
-    All three components must be finite non-negative JSON numbers or decimal numeric
-    strings. Partial sums, booleans and code100 zero promotion are rejected.
-    """
+    """v1 要求三个分项均为有限非负数，拒绝布尔值，缺报时不补零。"""
     if not isinstance(resp, dict):
         return None
     data = resp.get("data")
@@ -342,22 +319,30 @@ def compose_days_v1(windows: list[tuple[str, int, int]], parsed_days: dict[str, 
 def trip_rows_by_windows_v1(trips: list[Any], windows: list[tuple[str, int, int]],
                             zone: ZoneInfo) -> dict[str, dict[str, float | None]]:
     """Bucket completed trips by HA-configured local day, with same-zone windows."""
-    ended: list[tuple[Any, int]] = []
+    if not windows:
+        return {}
+    first_begin = min(begin for _, begin, _ in windows)
+    last_end = max(end for _, _, end in windows)
+    ended_by_day: dict[str, list[tuple[Any, int]]] = {}
+    first_stamp: int | None = None
     for trip in trips:
         value = getattr(trip, "ended_at", None)
         if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value)) and value > 0:
-            ended.append((trip, int(value)))
-    first_day = (datetime.fromtimestamp(min(value for _trip, value in ended), zone).date().isoformat()
-                 if ended else None)
+            stamp = int(value)
+            if first_stamp is None or stamp < first_stamp:
+                first_stamp = stamp
+            if first_begin <= stamp <= last_end:
+                day = datetime.fromtimestamp(stamp, zone).date().isoformat()
+                ended_by_day.setdefault(day, []).append((trip, stamp))
+    first_day = (datetime.fromtimestamp(first_stamp, zone).date().isoformat()
+                 if first_stamp is not None else None)
     rows: dict[str, dict[str, float | None]] = {}
     for day, begin, end in windows:
         known = first_day is not None and day >= first_day
         km = 0.0 if known else None
         kwh = 0.0 if known else None
-        for trip, stamp in ended:
+        for trip, stamp in ended_by_day.get(day, ()):
             if stamp < begin or stamp > end:
-                continue
-            if datetime.fromtimestamp(stamp, zone).date().isoformat() != day:
                 continue
             distance = getattr(trip, "distance_km", None)
             energy = getattr(trip, "energy_kwh", None)
@@ -373,12 +358,7 @@ def trip_rows_by_windows_v1(trips: list[Any], windows: list[tuple[str, int, int]
 
 
 class EnergyDayStore:
-    """逐日官方能耗的持久缓存(一天一条; 纯内存 + 延迟落盘)。
-
-    数据结构:
-        days:  {"<日期>": {"driver":…, "ac":…, "other":…, "total":…, "empty": bool, "at": ts}}
-        tried: {"<日期>": ts}   # "今天"的拉取尝试记录(空结果/失败也节流, 免得反复问)
-    """
+    """按日缓存官方能耗，单独记录空结果和失败的尝试时间以限制重试频率。"""
 
     def __init__(self, hass: Any, vin: str, store: Any = None) -> None:
         self.vin = vin
@@ -390,7 +370,6 @@ class EnergyDayStore:
         self._days: dict[str, dict] = {}
         self._tried: dict[str, float] = {}
 
-    # ── 持久化 ──
     async def async_load(self) -> None:
         data = await self._store.async_load() or {}
         days = data.get("days") if isinstance(data, dict) else {}
@@ -417,20 +396,12 @@ class EnergyDayStore:
             for day in sorted(self._tried)[:-3]:
                 self._tried.pop(day, None)
 
-    # ── 读 ──
     def snapshot(self) -> dict[str, dict]:
         return self._days
 
     def get(self, day: str) -> dict | None:
         return self._days.get(day)
 
-    def totals(self, days: list[str]) -> dict[str, Any]:
-        """给传感器用: 求和 + 覆盖情况(缺的天不算进去, 由 covered 如实报出)。"""
-        vals = [self._days[d]["total"] for d in days if d in self._days]
-        return {"total": round(sum(vals), 2) if vals else None,
-                "covered": len(vals), "missing": len(days) - len(vals)}
-
-    # ── 写 ──
     def record(self, day: str, parsed: dict, now: float | None = None) -> None:
         self._days[day] = {"driver": parsed.get("driver"), "ac": parsed.get("ac"),
                            "other": parsed.get("other"), "total": parsed.get("total"),
@@ -440,8 +411,7 @@ class EnergyDayStore:
 
     def record_empty(self, day: str, now: float | None = None,
                      *, is_today: bool = False) -> None:
-        """官方明确"没有数据"。过去的日子 = 真实的 0(记下来); 今天 = **不落值**,
-        只记一次尝试(那个 0 只是"还没记到", 回退自记更诚实)。"""
+        """历史日期明确无数据时记零，今天只记尝试时间，以便回退到本地记录。"""
         now = now or time.time()
         if is_today:
             self._tried[day] = now
@@ -451,22 +421,15 @@ class EnergyDayStore:
         self._save_soon()
 
     def record_miss(self, day: str, now: float | None = None, *, is_today: bool = False) -> None:
-        """拉取失败/未知载荷: 不写值, 只记一次尝试时刻(过去的日子 1 小时内不再重试)。"""
+        """请求失败时只记录尝试时间。"""
         self._tried[day] = now or time.time()
         self._save_soon()
 
-    # ── 补拉计划 ──
     def plan(self, windows: list[tuple[str, float, float]], now: float,
              *, fetch_today: bool, budget: int,
              today_ttl: float = ENERGY_TODAY_TTL_SECONDS,
              retry_after: float = ENERGY_MISS_RETRY_SECONDS) -> list[tuple[str, int, int]]:
-        """决定这次该去云端补哪几天, 旧→新最多 `budget` 天。
-
-        windows: `[(day, begin_epoch, end_epoch)]`(见 `trips.recent_day_windows`)。
-        规则:
-          * 过去的日子: 没缓存、且上次尝试不在 `retry_after` 内就补(失败不许死磕);
-          * 今天(最后一项): 只有 `fetch_today` 时补; 已有值/刚试过且未过 TTL 就跳过。
-        """
+        """按时间顺序补齐缺失日期。最后一个窗口视为今天，单独应用 TTL。"""
         today = windows[-1][0] if windows else ""
         todo: list[tuple[str, int, int]] = []
         for day, begin, end in windows:
@@ -481,7 +444,7 @@ class EnergyDayStore:
             else:
                 if day in self._days:
                     continue
-                if last > 0 and now - last < retry_after:   # 试过且还在冷却期才跳过
+                if last > 0 and now - last < retry_after:
                     continue
             todo.append((day, int(begin), int(end)))
             if len(todo) >= budget:
@@ -490,12 +453,7 @@ class EnergyDayStore:
 
     def missing(self, windows: list[tuple[str, float, float]],
                 now: float | None = None) -> int:
-        """还差几天没有官方数据(不含今天 —— 今天的数据本来就可能还没生成)。
-
-        处在失败冷却期(1 小时)里的日子**不算 pending** —— 否则卡片会"pending>0 → 8 秒后
-        重拉"无限循环(后端计划看到冷却会跳过, 白白打 WS)。冷却过后下一次自然加载/重数据周期
-        会再试。
-        """
+        """排除今天和仍在冷却的日期，避免卡片在无法补拉时持续重试。"""
         now = now or time.time()
         today = windows[-1][0] if windows else ""
         return sum(1 for day, _b, _e in windows
@@ -508,12 +466,7 @@ def compose_days(windows: list[tuple[str, float, float]],
                  official: dict[str, dict],
                  trip_by_day: dict[str, dict],
                  min_eff_km: float = 0.5) -> tuple[list[dict], str]:
-    """把三个来源拼成卡片要的逐日序列(纯函数)。
-
-    优先级: 官方 getEC > 本机自记(仅当官方没有时兜底)。
-    返回 `(days, source)`, source ∈ {"official","mixed","trip"}(总体标注; 每天还带
-    `kwh_src` 供气泡标注"自记")。
-    """
+    """按天优先采用官方能耗，缺失时回退到本地行程。返回逐日数据与总体来源。"""
     out: list[dict] = []
     n_off = n_trip = 0
     for day, _begin, _end in windows:

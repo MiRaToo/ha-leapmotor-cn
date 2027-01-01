@@ -290,18 +290,38 @@ class PhoneApprovals:
                 await confirm(upstream=True)
                 if transfer:
                     require(await self._can_transfer(current), "forbidden")
-                submitted = await self._record(subject, "submitted", current)
-                try:
+                submitted = None
+
+                async def before_send(route=None):
+                    nonlocal submitted
+                    require(submitted is None, "conflict")
                     await confirm()
-                except BaseException:
-                    await self._record(subject, "denied", submitted, current)
-                    raise
-                try:
+                    # SQLite runs in a worker. Cancellation cannot stop a commit already in progress.
+                    saving = asyncio.create_task(self._record(subject, "submitted", current))
+                    try:
+                        pending = await asyncio.shield(saving)
+                    except asyncio.CancelledError:
+                        await self._record(subject, "denied", await saving, current)
+                        raise
+                    try:
+                        await confirm()
+                    except BaseException:
+                        await self._record(subject, "denied", pending, current)
+                        raise
+                    submitted = pending
                     if trace:
                         trace.enter("issue")
-                    payload["activation"] = await self.provider.enroll(b.coordinator, vehicle, prepared)
+                        if route in ("center", "gateway"):
+                            trace.row["route"] = route
+                    return submitted.revision(subject)
+
+                recovery = current.revision(subject) if current and not transfer and current.stage == "submitted" else None
+                try:
+                    payload["activation"] = await self.provider.enroll(
+                        b.coordinator, vehicle, prepared, before_send=before_send, recovery=recovery)
+                    require(submitted is not None, "unavailable")
                 except AppError as exc:
-                    if exc.code in ("forbidden", "upstream_auth", "rate_limited"):
+                    if submitted is not None and exc.code in ("forbidden", "upstream_auth", "rate_limited"):
                         await self._record(subject, "denied", submitted, current)
                     raise
             if trace:

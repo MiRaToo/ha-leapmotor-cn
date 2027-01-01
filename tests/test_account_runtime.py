@@ -124,6 +124,27 @@ def test_account_refresh_is_shared_and_persisted_without_merging_vehicle_fields(
         assert entry.data[mod.AUTH_GENERATION_FIELD] == 1
 
 
+def test_account_only_refresh_shares_success_and_discards_unchanged_worker():
+    class AccountCoordinator(Coordinator):
+        def _account_refresh_if_needed(self, *, force=False):
+            self.renew_calls[0] += 1
+            self.session.token = "refreshed" if force else "discard"
+            return force
+
+    a, b = make_entry("a", "VIN-A"), make_entry("b", "VIN-B")
+    hass = Hass([a, b])
+    ca, cb = AccountCoordinator(hass, a), AccountCoordinator(hass, b)
+    context = mod.attach(ca)
+    mod.attach(cb)
+    context.lock = ImmediateLock()
+    assert run_immediate(mod.async_refresh_account(ca, force=True, observed_revision=0))
+    assert run_immediate(mod.async_refresh_account(cb, force=True, observed_revision=0))
+    assert ca.renew_calls == [1] and cb.renew_calls == [0]
+    assert not run_immediate(mod.async_refresh_account(cb))
+    assert context.revision == 1
+    assert ca.session.token == cb.session.token == a.data["token"] == b.data["token"] == "refreshed"
+
+
 def test_late_coordinator_starts_from_latest_complete_auth_generation():
     a = make_entry("a", "VIN-A")
     hass = Hass([a])

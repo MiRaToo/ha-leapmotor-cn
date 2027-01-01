@@ -1,11 +1,15 @@
 """车型能力状态：只有明确能力证据才判不支持，不把缺信号当作无硬件。"""
 import time
 
+_WINDOW_STATES = tuple(f"window_state_{i}" for i in range(1, 5))
+_WINDOW_PERCENTAGES = tuple(f"window_percent_{side}" for side in
+                            ("left_front", "right_front", "left_rear", "right_rear"))
+
 FEATURES = (
     ("lock", "车门锁", ("lock_status",), None, "lock"),
     ("trunk", "后备箱", ("trunk_open",), None, "trunk"),
-    ("windows", "车窗状态", tuple(f"window_state_{i}" for i in range(1, 5)), None, "windows"),
-    ("window_percent", "四窗开度", tuple(f"window_percent_{s}" for s in ("left_front","right_front","left_rear","right_rear")), None, "windows"),
+    ("windows", "车窗状态", _WINDOW_STATES, None, "windows"),
+    ("window_percent", "四窗开度", _WINDOW_PERCENTAGES, None, "windows"),
     ("sunshade", "遮阳帘", ("sunshade_percent",), None, "sunshade"),
     ("rear_heat", "二排加热", ("seat_heat_rear_left","seat_heat_rear_right"), "22", None),
     ("rear_vent", "二排通风", ("seat_vent_rear_left","seat_vent_rear_right"), "67", None),
@@ -41,9 +45,8 @@ def control_values(state, *, s01=False):
     if s01:
         windows = s01_windows_open(state)
     else:
-        flags = any_open(tuple(f"window_state_{i}" for i in range(1, 5)))
-        positions = any_open(tuple("window_percent_" + side for side in
-                                   ("left_front", "right_front", "left_rear", "right_rear")))
+        flags = any_open(_WINDOW_STATES)
+        positions = any_open(_WINDOW_PERCENTAGES)
         windows = True if flags or positions else (False if False in (flags, positions) else None)
     actual={"lock":state.locked,"trunk":state.flag("trunk_open"),
             "windows": windows,

@@ -48,7 +48,7 @@ def context(tmp_path):
     async def executor(func, *args):
         return func(*args)
 
-    hass = SimpleNamespace(async_add_executor_job=executor)
+    hass = SimpleNamespace(async_add_executor_job=executor, config=SimpleNamespace(time_zone="UTC"))
     tree = ast.parse(WS_PATH.read_text(encoding="utf-8-sig"))
     functions = [node for node in tree.body if isinstance(node, ast.FunctionDef)
                  and node.name in ("_daily_energy_capability", "_charging_history_capability")]
@@ -62,6 +62,22 @@ def context(tmp_path):
     yield archive, va, vb, hass, namespace["_sync_call"]
     archive.run("close")
     archive.shutdown()
+
+
+def test_sync_info_reads_archive_once(context):
+    archive, _, _, hass, call = context
+    connection = Connection()
+    calls = []
+
+    async def executor(func, *args):
+        calls.append(args)
+        return func(*args)
+
+    hass.async_add_executor_job = executor
+    run(call(hass, connection, {"id": 1}, "info"))
+    assert calls == [("info",)]
+    assert not connection.errors
+    assert connection.results == [(1, archive.run("info"))]
 
 
 def test_every_public_sync_command_requires_admin():

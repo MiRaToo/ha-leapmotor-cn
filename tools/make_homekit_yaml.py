@@ -1,26 +1,10 @@
 #!/usr/bin/env python3
-"""生成一份"只暴露零跑汽车实体"的 HomeKit 桥 YAML —— 复制到 configuration.yaml 即可。
+"""生成只向 HomeKit 桥暴露指定零跑实体的 YAML。
 
-为什么需要它
-------------
-HA 的 HomeKit 桥有两条配置路径:
+仅列出 include_entities，避免 include_domains 将同域的其他实体也加入桥。
+默认从实体注册表推断前缀，亦可按 lock.<slug>_che_men_suo 手动指定。
 
-* **界面**:设置 → 设备与服务 → 添加集成 → HomeKit Bridge。
-  但界面的"实体"列表是**按你选的域过滤**的 —— 域留空就一个实体都选不到,
-  而且只要选了域,该域下**所有**实体都会被暴露(过滤规则是并集,不是交集)。
-* **YAML**(本脚本生成的):只写 `include_entities`、不写 `include_domains`,
-  按 HA 过滤规则第 6 条 = "只有列出的实体进入",这才是"只暴露这几个"。
-
-所以:想要"家庭 App 里只有车的配件",就用这份 YAML。
-
-用法
-----
-    python tools/make_homekit_yaml.py                          # 自动探测实体前缀
-    python tools/make_homekit_yaml.py --slug ling_pao_c10_123456
-    python tools/make_homekit_yaml.py --port 21065 --name 零跑汽车 > /tmp/homekit.yaml
-
-`--slug` 就是实体 ID 中间那一段(实体形如 `lock.<slug>_che_men_suo`);
-不知道的话在 HA 里看一眼任意零跑实体的 entity_id 即可。
+    python tools/make_homekit_yaml.py --slug ling_pao_c10_123456 --port 21065 --name 零跑汽车
 """
 
 from __future__ import annotations
@@ -30,8 +14,7 @@ import re
 import sys
 from pathlib import Path
 
-# 按"实体 key 后缀"列出的推荐清单: (域, key 后缀, 说明)
-# key 后缀 = 实体 ID 里 slug 之后的部分, 例如 lock.<slug>_che_men_suo → che_men_suo
+# 域、实体 ID 中 slug 后的部分、名称。
 RECOMMENDED: list[tuple[str, str, str]] = [
     ("lock", "che_men_suo", "车门锁"),
     ("climate", "kong_diao", "空调"),
@@ -42,7 +25,6 @@ RECOMMENDED: list[tuple[str, str, str]] = [
     ("switch", "fang_xiang_pan_jia_re", "方向盘加热"),
     ("switch", "hou_shi_jing_jia_re", "后视镜加热"),
     ("button", "xun_che_ming_di", "寻车鸣笛"),
-    # 车窗是 0~10 四档, HA 里是四个按钮
     ("button", "che_chuang_kai", "车窗-全开"),
     ("button", "che_chuang_wei_kai", "车窗-微开"),
     ("button", "che_chuang_ban_kai", "车窗-半开"),
@@ -53,12 +35,8 @@ RECOMMENDED: list[tuple[str, str, str]] = [
     ("sensor", "che_nei_wen_du", "车内温度(temperature, HomeKit 支持)"),
 ]
 
-# 说明: 上面写的是"实体 ID 里 slug 之后那一段", 以你自己 HA 里看到的为准 ——
-# 老安装里实体 ID 可能还是旧名字(改名不会改已注册的 entity_id), 例如车窗-全开
-# 可能仍叫 ..._che_chuang_kai。哨兵模式**不在清单里**: 零跑主账号无法把哨兵授权
-# 给子账号(云端回 code=40), 本集成已移除该实体, 见 docs/PROTOCOL.md §6.2。
+# 老安装可能沿用更名前的实体 ID，以 HA 注册表为准。
 
-# HomeKit 不支持的域(在 HA + C10 上实测: 写进去也不会进桥)
 UNSUPPORTED_DOMAINS = {
     "device_tracker": "车辆位置(界面里能选, 但 HomeKit 没有对应配件类型)",
     "time": "预约充电起止时间",
@@ -66,21 +44,12 @@ UNSUPPORTED_DOMAINS = {
     "text": "原始指令",
     "number": "充电上限 / 座椅加热通风 —— HomeKit **不支持 number 域**",
 }
-# 传感器里"不会单独出现"的: battery 只作为别的配件的"关联电池"
 UNSUPPORTED_SENSORS = [
     ("sensor", "dian_liang", "电量 —— battery 类传感器在 HomeKit 里只作\"关联电池\", 不单独成配件"),
     ("sensor", "xu_hang", "续航(distance, HomeKit 无对应类型)"),
     ("sensor", "tai_ya_zuo_qian", "胎压(pressure, HomeKit 无对应类型)"),
     ("sensor", "zong_li_cheng", "总里程(distance)"),
 ]
-
-# HomeKit 不支持的域(放进去也不会出现), 仅用于提示
-UNSUPPORTED = {
-    "device_tracker": "车辆位置(HomeKit 无对应配件类型)",
-    "time": "预约充电起止时间",
-    "image": "驻车照片",
-    "text": "原始指令",
-}
 
 
 def detect_slug(registry: Path | None = None) -> str | None:
@@ -114,18 +83,12 @@ def build(slug: str, name: str, port: int) -> str:
         "      include_entities:",
     ]
     for domain, key, label in RECOMMENDED:
-        lines.append(f"        - {domain}.{slug}_{key}")          # {label}
+        lines.append(f"        - {domain}.{slug}_{key}")
     lines.append("")
     lines.append("# 下面这些**不会**出现在家庭 App(HomeKit 的限制, 不是配置错):")
     for domain, key, label in UNSUPPORTED_SENSORS:
         lines.append(f"#   - {domain}.{slug}_{key}   # {label}")
     for domain, why in UNSUPPORTED_DOMAINS.items():
-        lines.append(f"#   {domain}: {why}")
-    lines += [
-        "",
-        "# 下面这些域 HomeKit 不支持(放进来也不会出现在家庭 App):",
-    ]
-    for domain, why in UNSUPPORTED.items():
         lines.append(f"#   {domain}: {why}")
     lines.append("")
     return "\n".join(lines)

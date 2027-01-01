@@ -28,7 +28,8 @@ class TestApproval:
         print("SIMULATED_DISCOVERY" if discovery else "SIMULATED_ADDRESS", flush=True)
         return "local-fixture"
 
-    async def enroll(self, coordinator, vehicle, prepared):
+    async def enroll(self, coordinator, vehicle, prepared, *, before_send, recovery):
+        await before_send()
         assert self.ready(coordinator) and prepared == "local-fixture"
         self.count += 1
         import os

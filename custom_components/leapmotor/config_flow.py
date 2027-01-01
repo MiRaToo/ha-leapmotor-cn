@@ -1,7 +1,4 @@
-"""配置流程: 手机号 + 短信验证码 → 车端交换 → 建立集成。
-
-全程在 HA 的「设备与服务」里完成, 不需要 MQTT、不需要附加组件。
-"""
+"""配置短信登录、车辆选择和重新认证。"""
 
 from __future__ import annotations
 
@@ -15,7 +12,6 @@ import voluptuous as vol
 
 from homeassistant import config_entries
 from homeassistant.helpers import selector
-from homeassistant.core import HomeAssistant
 from homeassistant.config_entries import ConfigFlowResult
 
 from .api import (LeapmotorClient, Session, account_refresh_succeeded, car_exchange_succeeded,
@@ -81,10 +77,12 @@ def _sms_error(response: Any) -> str | None:
     return "sms_failed"
 
 
-class LeapmotorConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
-    """手机号 + 验证码登录 → 换取车端 token → 建条目。"""
+def _session_from_data(data: dict[str, Any]) -> Session:
+    return Session(**{k: v for k, v in data.items() if k in Session.__dataclass_fields__})
 
-    VERSION = 4      # v2: 行程记录(采样 6s / 停车 60s / 提速 / 电池容量); v4: 可用容量 67.0
+
+class LeapmotorConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
+    VERSION = 4
 
     def __init__(self) -> None:
         self._phone = ""
@@ -92,7 +90,6 @@ class LeapmotorConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self._reauth_entry: config_entries.ConfigEntry | None = None
         self._vehicles: list[Any] = []
 
-    # ── 第一步: 填手机号, 发验证码 ──
     async def async_step_user(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         errors: dict[str, str] = {}
         accounts = self._existing_accounts()
@@ -105,24 +102,15 @@ class LeapmotorConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     errors["base"] = "account_unavailable"
                 else:
                     self._phone = str(entry.data.get(CONF_PHONE) or "").strip()
-                    self._session = {**entry.data}
-                    sess = Session(**{k: v for k, v in entry.data.items()
-                                      if k in Session.__dataclass_fields__})
+                    sess = _session_from_data(entry.data)
                     client = LeapmotorClient(sess)
-                    sess, client, self._vehicles = await self._saved_account_vehicles(
+                    sess, _, self._vehicles = await self._saved_account_vehicles(
                         entry, sess, client)
+                    result = await self._select_new_vehicle(sess)
+                    if result is not None:
+                        return result
                     self._session = asdict(sess)
-                    if self._vehicles:
-                        available = self._available_vehicles(self._vehicles)
-                        if not available:
-                            errors["base"] = "no_new_vehicle"
-                        elif len(available) == 1:
-                            return await self._create_selected_entry(sess, available[0])
-                        else:
-                            self._vehicles = available
-                            return await self.async_step_vehicle()
-                    elif not errors:
-                        errors["base"] = "no_vehicle"
+                    errors["base"] = "no_new_vehicle" if self._vehicles else "no_vehicle"
             elif user_input.get(CONF_PHONE):
                 phone = str(user_input[CONF_PHONE]).strip()
                 sess = Session()
@@ -216,22 +204,24 @@ class LeapmotorConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         masked = (digits[:3] + "****" + digits[-4:]) if len(digits) >= 7 else "已保存账号"
         return f"{masked} · {str(data.get('car_nickname') or data.get('car_type') or '零跑账号')}"
 
-    def _available_vehicles(self, vehicles: list[Any]) -> list[Any]:
-        configured = {
-            str(entry.data.get("vin") or "").upper()
-            for entry in self.hass.config_entries.async_entries(DOMAIN)
-            if entry.data.get("vin")
-        }
-        seen: set[str] = set()
-        result = []
-        for vehicle in vehicles:
-            vin = str(getattr(vehicle, "vin", "") or "").strip()
-            canonical = vin.upper()
-            if not vin or canonical in seen or canonical in configured:
-                continue
-            seen.add(canonical)
-            result.append(vehicle)
-        return result
+    async def _select_new_vehicle(self, sess: Session) -> ConfigFlowResult | None:
+        if not self._vehicles:
+            return None
+        seen = {str(entry.data["vin"]).upper() for entry in self.hass.config_entries.async_entries(DOMAIN)
+                if entry.data.get("vin")}
+        available = []
+        for vehicle in self._vehicles:
+            vin = str(getattr(vehicle, "vin", "") or "").strip().upper()
+            if vin and vin not in seen:
+                seen.add(vin)
+                available.append(vehicle)
+        if not available:
+            return None
+        if len(available) == 1:
+            return await self._create_selected_entry(sess, available[0])
+        self._session = asdict(sess)
+        self._vehicles = available
+        return await self.async_step_vehicle()
 
     def _vehicle_schema(self) -> vol.Schema:
         def label(vehicle: Any) -> str:
@@ -269,8 +259,7 @@ class LeapmotorConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         )
 
     async def _create_selected_entry(self, sess: Session, vehicle: Any) -> ConfigFlowResult:
-        # PIN and its encoding are vehicle settings, not part of the shared login.
-        # A newly added car starts with the existing safe defaults for its own options.
+        # 车辆间共享登录会话，各自保存 PIN 和编码方式。
         sess.operate_pwd = ""
         sess.operate_pwd_mode = DEFAULT_PWD_MODE
         sess.car_vin = str(vehicle.vin)
@@ -282,23 +271,14 @@ class LeapmotorConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                      "vehicle_source": str(getattr(vehicle, "source", "unknown"))})
         await self.async_set_unique_id(f"{DOMAIN}_{vehicle.vin}")
         self._abort_if_unique_id_configured()
-        # Existing-account vehicle additions may have obtained a newer auth
-        # snapshot. Persist that whole generation to sibling entries before the
-        # new entry becomes available to the runtime.
+        # 新增车辆可能触发续期，先把完整的新会话同步给同账号的其他车辆。
         data[AUTH_GENERATION_FIELD] = sync_new_auth(self.hass, data)
         return self.async_create_entry(
             title=f"零跑 {vehicle.car_type or ''} {str(vehicle.vin)[-6:]}".strip(),
             data=data,
         )
 
-    # ── 验证码: 输入 / 重新发送 ──
-    #
-    # 教训(别改回去): 「重新发送验证码」曾经是验证码表单里的一个勾选框, 而验证码字段是必填。
-    # 验证码超时后用户清空输入框、勾上勾选框再提交, 会被 HA 前端拦下
-    # (ui.panel.config.integrations.config_flow.not_all_required_fields),
-    # 请求根本到不了这里。HA 的配置表单只有一个提交按钮, 所以:
-    #   * 验证码字段必须是**可选**的 —— 留空提交 = 我要一条新验证码;
-    #   * 重发必须是**单独的一步**(菜单按钮), 不能塞回表单里。
+    # 验证码字段可选：留空提交进入独立重发步骤，避免 HA 表单校验拦截。
 
     def _code_form(self, errors: dict[str, str] | None = None,
                    step_id: str = "code") -> ConfigFlowResult:
@@ -314,7 +294,6 @@ class LeapmotorConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         if user_input is not None:
             code = str(user_input.get(CONF_SMS_CODE) or "").strip()
             if not code:
-                # 没填验证码就提交 → 用户要的是重发(验证码过期/没收到), 直接给按钮。
                 return await self.async_step_code_resend()
             sess = Session(**self._session)
             client = LeapmotorClient(sess)
@@ -381,22 +360,15 @@ class LeapmotorConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                                       "vehicle_source") if k in data},
                         )
                 else:
-                    available = self._available_vehicles(self._vehicles)
-                    if not available:
-                        errors["base"] = "already_configured"
-                    elif len(available) == 1:
-                        return await self._create_selected_entry(sess, available[0])
-                    else:
-                        self._session = asdict(sess)
-                        self._phone = self._phone
-                        self._vehicles = available
-                        return await self.async_step_vehicle()
+                    result = await self._select_new_vehicle(sess)
+                    if result is not None:
+                        return result
+                    errors["base"] = "already_configured"
 
         return self._code_form(errors)
 
     async def async_step_code_resend(self,
                                      user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
-        """重发验证码菜单: 重发是单独按钮, 不需要先填验证码。"""
         return self.async_show_menu(
             step_id="code_resend",
             menu_options=["resend", "code"],
@@ -405,7 +377,6 @@ class LeapmotorConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     async def async_step_resend(self,
                                 user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
-        """菜单里的「重新发送验证码」; 成功后停在验证码表单上。"""
         sess = Session(**self._session)
         client = LeapmotorClient(sess)
         try:
@@ -421,18 +392,12 @@ class LeapmotorConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     async def async_step_code_resent(self,
                                      user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
-        """重发成功后的验证码表单(文案不同), 提交后走正常校验。"""
         if user_input is None:
             return self._code_form(step_id="code_resent")
         return await self.async_step_code(user_input)
 
-    # ── 重新认证: 账号 token(约 6 小时)过期后, HA 会弹出「重新认证」 ──
     async def async_step_reauth(self, entry_data: dict[str, Any]) -> ConfigFlowResult:
-        """重新登录: 手机号已知, 直接发验证码, 用户只填 6 位数字即可。
-
-        deviceId 沿用原条目的 —— 账号 token 与设备绑定, 换 id 等于换设备,
-        容易在服务端留下多余会话。
-        """
+        """重新认证沿用原 deviceId，避免为同一账号另建会话。"""
         self._reauth_entry = self._get_reauth_entry()
         self._phone = str(entry_data.get(CONF_PHONE) or
                           self._reauth_entry.data.get(CONF_PHONE) or "")
@@ -462,27 +427,18 @@ class LeapmotorConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         return LeapmotorOptionsFlow(entry)
 
 
-# HA 有 `OptionsFlowWithReload`(保存后由 HA 自动重载条目)时优先用它; 老版本没有
-# 这个基类 —— 退回普通 OptionsFlow 并在保存后手动调度一次重载(见 async_step_init)。
+# 新版 HA 保存选项时自动重载；旧版在 async_step_init 中手动调度。
 _OptionsFlowBase = getattr(config_entries, "OptionsFlowWithReload", config_entries.OptionsFlow)
 
 
 class LeapmotorOptionsFlow(_OptionsFlowBase):
-    """选项: 操作密码 + 轮询间隔。
-
-    设计约束(重载风暴的教训, 改动前先读):
-      * 集成里**不得**再注册 update listener —— 它在任何条目变化(含集成自己落盘
-        token 的 data 变化)时都会触发, 会造成每天几十次整批实体 unavailable;
-      * 选项变更后的重载由 `OptionsFlowWithReload` 负责(HA 源码里与 update listener
-        明确互斥); 老版本 HA 退回手动调度(见 async_step_init);
-      * 重新认证的重载由它自己的流程调度(见 reauth 分支的 async_update_reload_and_abort)。
-    """
+    """保存车辆选项后仅重载一次，兼容旧版 HA。"""
 
     def __init__(self, entry: config_entries.ConfigEntry) -> None:
         self._entry = entry
 
     async def _usage_text(self) -> str:
-        """配置页里显示的"当前占用"(取不到就留空 —— 不影响打开配置)。"""
+        """存储统计不可用时留空，避免阻塞选项页。"""
         try:
             coord = (self.hass.data.get(DOMAIN) or {}).get(self._entry.entry_id)
             rec = getattr(coord, "trips", None)
@@ -642,7 +598,6 @@ class LeapmotorOptionsFlow(_OptionsFlowBase):
                 vol.Optional(CONF_AMAP_KEY, default=opts.get(CONF_AMAP_KEY, "")): selector.TextSelector(
                     selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD)
                 ),
-                # 车辆操作密码(4 位数字) —— 掩码输入, 解锁等敏感指令需要
                 vol.Optional(
                     CONF_OPERATE_PWD, default=opts.get(CONF_OPERATE_PWD, "")
                 ): selector.TextSelector(
@@ -702,8 +657,6 @@ class LeapmotorOptionsFlow(_OptionsFlowBase):
                     CONF_LAUNCH_BOOST,
                     default=opts.get(CONF_LAUNCH_BOOST, DEFAULT_LAUNCH_BOOST),
                 ): selector.BooleanSelector(),
-                # 短停快档: 一趟行程结束后, 继续按"行程采样间隔"轮询这么久 ——
-                # 便于抓住"下车买个东西/接人, 很快又出发"这种短停再出发(0 = 关闭)。
                 vol.Optional(
                     CONF_SHORT_STOP_SECONDS,
                     default=opts.get(CONF_SHORT_STOP_SECONDS, DEFAULT_SHORT_STOP_SECONDS),
@@ -714,7 +667,6 @@ class LeapmotorOptionsFlow(_OptionsFlowBase):
                         unit_of_measurement="秒",
                     )
                 ),
-                # 电池可用容量: 只用于把 ΔSOC 折算成 kWh(行程耗电/能耗)
                 vol.Optional(
                     CONF_BATTERY_KWH,
                     default=opts.get(CONF_BATTERY_KWH, DEFAULT_BATTERY_KWH),
@@ -725,8 +677,6 @@ class LeapmotorOptionsFlow(_OptionsFlowBase):
                         unit_of_measurement="kWh",
                     )
                 ),
-                # 轨迹存储上限: 只约束"轨迹"(按月分片), 行程摘要是纯文本账本、永久保留;
-                # 超出后从最老的月份整月清理(当月不清理)。0 = 不限制。
                 vol.Optional(
                     CONF_TRIP_STORE_MB,
                     default=opts.get(CONF_TRIP_STORE_MB, DEFAULT_TRIP_STORE_MB),
@@ -737,10 +687,7 @@ class LeapmotorOptionsFlow(_OptionsFlowBase):
                         unit_of_measurement="MB",
                     )
                 ),
-                # ── 能源类型: 决定要不要建"剩余燃油/燃油续航/油电总续航/油耗"这几个实体 ──
-                # auto = 按车端信号自动判定(燃油在给里程做贡献才按增程, 见 api.is_reev);
-                # 实测有纯电车会报一个假的"油量"(无油箱) —— 这类车手动选"纯电"即可,
-                # 增程车若被判成纯电(信号缺失)也可手动选"增程"。
+                # 部分车型会误报油量，允许手动覆盖能源类型。
                 vol.Optional(
                     CONF_ENERGY_TYPE,
                     default=opts.get(CONF_ENERGY_TYPE, DEFAULT_ENERGY_TYPE),
@@ -750,9 +697,6 @@ class LeapmotorOptionsFlow(_OptionsFlowBase):
                         translation_key="energy_type",
                     )
                 ),
-                # ── 3D 车模(控制卡片的车辆区) ──
-                # 车漆: 留空 = 跟云端实车色; 填车型色表里的色名(如"漫宇蓝")或
-                # #RRGGBB 自定义色。素材按 VIN 懒装配(见 car3d.py), 选项只影响显示。
                 vol.Optional(CONF_CAR3D_COLOR,
                              default=opts.get(CONF_CAR3D_COLOR, "")): str,
                 vol.Optional(
@@ -764,7 +708,6 @@ class LeapmotorOptionsFlow(_OptionsFlowBase):
                         translation_key="car3d_bg",
                     )
                 ),
-                # 自定义外观图: 填了就不用 3D(卡片直接显示这张图), 留空 = 用 3D 车模
                 vol.Optional(CONF_CAR3D_IMAGE,
                              default=opts.get(CONF_CAR3D_IMAGE, "")): str,
                 **app_fields,

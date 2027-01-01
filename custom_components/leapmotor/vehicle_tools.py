@@ -1,6 +1,6 @@
 """预约、目的地与全景壁纸；按所选实体解析车辆，写入均要求管理员。"""
 from __future__ import annotations
-import base64,io,json,math,time,uuid
+import base64,io,json,time,uuid
 from datetime import datetime,timedelta
 
 def weekdays(value):
@@ -50,7 +50,6 @@ def validate_panorama(encoded):
 def register(hass):
     import voluptuous as vol
     from homeassistant.components import websocket_api as ws
-    from .const import DOMAIN
     from .vehicle_selector import VehicleSelectionError, resolve_coordinator
     from .amap import CONF_AMAP_KEY, search_places, validate_key
 

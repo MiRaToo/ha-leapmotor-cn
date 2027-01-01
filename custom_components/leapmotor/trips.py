@@ -1,40 +1,15 @@
-"""行程记录: 状态机 + 记账 + 轨迹 + 持久化。
+"""从轮询车况帧记录行程，不依赖云端行程接口。
 
-数据**全部来自轮询到的车况帧**(见 `coordinator._refresh_car_data`), 不依赖任何云端行程接口
-—— 实测: 云端的逐条行程 `drivingRecordList` **恒为空数组**(官方 App 里也写着
-"因相关法规规定, 不再提供查看里程详情功能"), 所以行程只能自己记录。
+行驶由挡位或速度判定，回到 P 挡后按采样间隔连续确认停车；重复车端时间戳不增加轨迹点或能耗。
+里程优先采用总里程差分，只有跨 1 km 且 GPS 轨迹不足 0.5 km 时采用 GPS；小于 0.2 km 的行程丢弃。
+漏采里程按充电情况记为 `offline_gaps` 或无轨迹的重建行程。异常里程跳变过滤；补记时长仅在均速可信时提供。
 
-设计取舍(对照 EU 版 mate 的实测结论与官方 App 的行为):
-
-* **用挡位判行程**, 不靠点火信号: D/R/N 挡或车速 >1 视为行驶; 回 P 挡要**连续确认**才结束
-  (红灯时挡位仍是 D, 不会把一段路切成好几段)。
-* **确认窗口按采样间隔换算**: 保证"停车确认"至少 `PARKED_CONFIRM_SECONDS`(60 秒);
-  6 秒采样下约 10 帧, 300 秒采样下 2 帧。
-* **重复帧(车端时间戳 `sts` 未变)只喂状态机, 不写轨迹点、不计能耗** —— 车端休眠时云端会
-  反复回同一帧, 不排除会把停车时间算进行程、把同一段路画成重复点。
-* **里程优先用总里程差分**(整数 km, 不受采样密度影响), GPS 轨迹只作兜底;
-  跨公里边界的挪车歧义(Δodo=1 且轨迹 <0.5 km)信 GPS。
-* **短行程(<0.2 km)丢弃** —— mate 在真车上踩出来的阈值(0.5 km 曾把"去便利店"的车丢掉)。
-* **漏采兜底**: 停车期间总里程跳变 >=1 km 且没有进行中的行程 → 记一条"重建行程"
-  (只有里程/耗电, **没有轨迹**, 标 `reconstructed`); 若是充电造成的跳变, 记进 `offline_gaps`。
-* **补记护栏**(对照 mate 的 `_RECONSTRUCT_MAX_TRIP_KM`): 单帧总里程跳变超过
-  ±1500 km 判为毛刺(本帧里程按缺失处理, 也不立成下一帧的基线); 补记出的时长若隐含均速
-  不在 8~160 km/h 区间(观测区间里混着停车/失联), 时长留空 —— 里程照记, 不写不可信的数字。
-* 轨迹: 行驶中每帧 1 点(WGS-84), 跳过 (0,0) 与重复坐标; 单段上限 `MAX_TRACK_POINTS`。
-
-存储: **索引 + 按月轨迹分片**(都是 HA Store, 防抖落盘; 重启能接续未完成行程):
-  * 索引 `.storage/leapmotor_<vin>_trips` —— 只放行程摘要(含 `point_count`/`track_dropped`)、
-    漏采记录、帧基准与未完成行程(它的点还在索引里, 因为要接续);
-  * 轨迹 `.storage/leapmotor_<vin>_tracks_<YYYY-MM>` —— 每月一个文件, `{trip_id: [[lat,lon,speed,ts],…]}`。
-    内存里只常驻最近几个月(见 TRACK_CACHE_MONTHS), 旧月份按需读盘。
-  * 旧布局(轨迹点存在索引里)在加载时**自动迁移**到分片, 留一份 `.pre-shard.bak`;
-  * "轨迹存储上限"(用户选项, MB)只清最老月份的**轨迹**, **摘要永久保留**。
-"""
+索引与按月轨迹分片分别持久化。旧轨迹布局加载时自动迁移并保留备份；空间上限仅清除旧轨迹，保留摘要。
+轨迹为 WGS-84，单段最多 `MAX_TRACK_POINTS` 个点。"""
 
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import math
 import os
@@ -52,10 +27,7 @@ if TYPE_CHECKING:                      # 只用于类型标注 —— 让本模�
 log = logging.getLogger(__name__)
 
 STORE_VERSION = 1
-# 存储里"坐标的空间版本"标记(独立于 STORE_VERSION, 只是 dump 里的一个键):
-#   1(或缺失)= 旧坐标空间 —— GCJ↔WGS 换算的经度多项式写错(已修复),
-#              当时对外发布的 WGS-84 偏东 300~800 米;
-#   2        = 修复后的正确 WGS-84。加载到 1 时自动迁移(见 _migrate_point)。
+# 独立于 STORE_VERSION 的坐标版本；旧版本坐标加载时由 _migrate_point 校正。
 COORDS_VERSION = 2
 
 MIN_TRIP_KM = 0.2                # 短于这个距离的行程丢弃(挪车)
@@ -64,15 +36,11 @@ PARKED_CONFIRM_SECONDS = 60      # 停车确认窗口(至少这么久没动才�
 FROZEN_LIMIT_SECONDS = 600       # 10 分钟没有新行驶或泊车证据，按最后移动时刻收尾
 MAX_TRACK_POINTS = 3000          # 单段轨迹点存储上限(6 秒采样 ≈ 5 小时)
 TRACK_COMPACT_BATCH = 120        # 满后一次腾出约 12 分钟的空间，避免每帧重扫
-# 单帧总里程跳变超过这个值判为毛刺(信号异常/云端串帧), 不记账也不立基线。
-# 依据: 对照 mate 的 `_RECONSTRUCT_MAX_TRIP_KM`(1500 km) —— 一次未观测区间再长,
-# 也不该长到 1500 km; 真跳这么大只能是脏数据。
+# 单帧总里程跳变超过此值判为毛刺，不记账也不更新基线。
 MAX_ODO_JUMP_KM = 1500
-# 补记行程的"隐含均速"合理区间(km/h)。落在区间外说明观测区间里混着停车(太慢)或者
-# 里程是一段以上行程凑出来的(太快), 时长都不代表任何真实行程 → 留空而不是写个骗人的数字。
+# 补记时长只在隐含均速处于此范围内提供。
 RECON_MIN_SPEED_KMH = 8.0
 RECON_MAX_SPEED_KMH = 160.0
-# ── 轨迹分片与空间上限 ──
 SHARD_VERSION = 1                # 索引里的"轨迹已分片"标记(缺失 = 旧布局, 加载时自动迁移)
 SHARD_STORE_VERSION = 1          # 分片文件自身的版本
 TRACK_CACHE_MONTHS = 4           # 轨迹点常驻内存的月份数(LRU; 当前月与最新行程所在月固定常驻)
@@ -86,12 +54,7 @@ DEFAULT_CAPACITY_KWH = 67.0      # C10 纯电 RWD **可用**容量(仅用于 ΔS
 TripLink = tuple[str, str | None, str, int | None, int | None]
 
 
-# ── 坐标空间迁移(换算公式修复的配套) ──────────────────────────
-# 背景: GCJ↔WGS 换算的原实现把**经度**也用了纬度多项式(见 api_client._transform_lon 的
-# 说明), 于是"对外发布的 WGS-84"一直偏东 300~800 米。轨迹里存的正是这些错误坐标。
-# 好消息: 错公式的**正反变换自洽**(往返误差 <1 mm), 所以旧值可以被确定性还原:
-#     旧存储值 --(旧错误正向)--> 车端原始 GCJ-02 --(修复后的正确逆向)--> 正确的 WGS-84
-# 本段代码**冻结旧公式**(只服务迁移, 永不用于新数据), 并借用 api 里修好的逆向函数。
+# 坐标公式修复的配套迁移：冻结旧正向公式，将历史点还原为 GCJ-02 后转换到正确 WGS-84。
 _A_GCJ_LEGACY = 6378245.0
 _EE_GCJ_LEGACY = 0.00669342162296594323
 
@@ -155,19 +118,7 @@ def _migrate_trip_coords(tr: "Trip") -> int:
 
 def pick_distance_with_source(odo_delta: float | None,
                              gps_km: float | None) -> tuple[float | None, str]:
-    """同 `pick_distance_km`, 但**同时告诉调用方这个值是按哪个口径算的**。
-
-    为什么要在意口径(实测, C10):
-      * 车端**只有整数公里的总里程**(信号 1318), 云端每日里程也是整数 ——
-        所以按总里程算出来的行程里程天然是整数(17.0 而不是 17.4), 误差上界 ±1 km;
-      * GPS 轨迹看着更"细", 但实测**更不准**: 采样稀疏时折线会抄近道 ——
-        同一辆车 53 个点的 17 km 行程 GPS 只量到 16.63 km(−2.2%),
-        10 个点的 5 km 行程只量到 4.15 km(−17%)。
-    所以: 以总里程为主, 只在"整数里程跨了 1 km 但轨迹明显不足 0.5 km"(典型挪车)
-    这种歧义场景才信 GPS。`source` 会写进行程, 便于在卡片/属性里区分。
-
-    返回 (距离 km, source):source 取 "odo" / "gps" / ""(都没有)。
-    """
+    """返回距离及来源：总里程差分优先，跨 1 km 但 GPS 小于 0.5 km 时选 GPS。"""
     odo_valid = odo_delta is not None and odo_delta >= 0
     has_gps = gps_km is not None and gps_km > 0
     if odo_valid and odo_delta == 1 and has_gps and gps_km < 0.5:
@@ -182,16 +133,7 @@ def pick_distance_with_source(odo_delta: float | None,
 
 
 def pick_distance_km(odo_delta: float | None, gps_km: float | None) -> float | None:
-    """总里程差分 vs GPS 轨迹 —— 谁更可信(纯函数, 有单测)。
-
-    总里程是**整数公里**, 采样再密也只有一个格子; GPS 轨迹连续但会切弯道、且采样稀疏时
-    抄近道更严重(实测少 2%~17%)。规则(移植 mate 的决策表, 并加了口径标注):
-
-    * Δodo == 1 且 GPS 轨迹 < 0.5 km → 信 GPS(典型的"跨过一个公里边界"的挪车)
-    * Δodo >= 1 → 信总里程
-    * 总里程不可用 → 信 GPS
-    * 都不行 → None(行程仍保留, 只是没有里程)
-    """
+    """按里程来源规则返回距离；无总里程和 GPS 数据时返回 None。"""
     return pick_distance_with_source(odo_delta, gps_km)[0]
 
 
@@ -206,11 +148,7 @@ def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
 
 
 def track_length_km(points: list[list[float]]) -> float | None:
-    """轨迹点序列的总长度(km); 少于 2 点返回 None。
-
-    点可以是 [lat, lon] 或 [lat, lon, speed] —— 只用前两维, 按**下标**取而不是解包
-    (解包成两个变量会在遇到带 speed 的三元点时抛 ValueError)。
-    """
+    """返回轨迹总长度；点可含速度，少于两点时返回 None。"""
     if not points or len(points) < 2:
         return None
     total = 0.0
@@ -267,12 +205,7 @@ def _compact_track(points: list) -> None:
 
 def reconstruction_duration_min(distance_km: float | None,
                                 seconds: float | None) -> float | None:
-    """补记行程的时长: 观测区间秒数 → 分钟; **隐含均速不合理时返回 None**。
-
-    补记的时间窗只是"两次观测之间"—— 窗口里车可能停了半个小时、也可能中间回过家;
-    只有隐含均速落在 RECON_MIN/MAX_SPEED_KMH 内时, 这个窗口才大致等于"一段连续行驶"。
-    否则宁缺毋滥: 里程/耗电照记, 时长留空(卡片显示"—")。
-    """
+    """将观测区间换算为分钟；隐含均速超出合理范围时返回 None。"""
     if not seconds or seconds <= 0 or distance_km is None or distance_km <= 0:
         return None
     speed = float(distance_km) / (float(seconds) / 3600.0)
@@ -282,12 +215,7 @@ def reconstruction_duration_min(distance_km: float | None,
 
 
 def recent_day_starts(days: int = 7, now: float | None = None) -> list[tuple[str, float]]:
-    """最近 N 个自然日(含今天): [(YYYY-MM-DD, 当天0点 epoch 秒), …], 旧 → 新。
-
-    时区 = HA 宿主的本地时区(与 stats() 的日界一致)。逐日回退用 "减一天再加 12 小时
-    归一" 实现, **不用裸 86400 直接取整** —— 跨 DST 那天 +86400 会落在 23 点或 1 点,
-    加 12 小时后取当天 0 点才是稳妥的(12 小时偏移不会越过两个午夜)。
-    """
+    """按宿主本地时区返回最近 N 个自然日的起点，按时间从旧到新排列并兼容 DST。"""
     now = now or time.time()
     days = max(1, min(int(days), 31))
     day0 = time.mktime(time.localtime(now)[:3] + (0, 0, 0, 0, 0, -1))
@@ -302,12 +230,7 @@ def recent_day_starts(days: int = 7, now: float | None = None) -> list[tuple[str
 
 
 def recent_day_windows(days: int = 7, now: float | None = None) -> list[tuple[str, float, float]]:
-    """同 `recent_day_starts`, 但每天附上**闭区间** [0点, 当天最后1秒]。
-
-    给"按天查询云端 getEC"用(实测: 传任意窗口都返回, 单日也行; end 取
-    23:59:59 而不是次日 0 点, 跨 DST 的 23/25 小时日也安全)。今天那天的 end 收在
-    `now` —— 云端对"窗口终点晚于现在"会回 `code=2 请求参数含非法字符`。
-    """
+    """返回按本地自然日划分的闭区间；今天的终点不超过当前时刻。"""
     now = now or time.time()
     seq = recent_day_starts(days, now)
     starts = [s for _d, s in seq]
@@ -406,10 +329,6 @@ class Trip:
     end_reev_basis: str | None = None
     _end_range_candidate: tuple | None = field(default=None, repr=False)
 
-    @property
-    def valid_time(self) -> bool:
-        return bool(self.started_at and self.ended_at and self.ended_at >= self.started_at)
-
     def summary(self) -> dict[str, Any]:
         """不含轨迹点的摘要(给列表/属性用)。"""
         return {key: getattr(self, key) for key in _SUMMARY_FIELDS}
@@ -478,7 +397,6 @@ class TripRecorder:
         self._manual_end_ts: float | None = None
         self._last_frame_ts: float | None = None      # 车端时间戳(sts), 判重复帧
         self._last_moving_ts: float = 0.0             # 最后一次"确实在动"的帧时刻
-        self._last_frame_wall: float = 0.0            # 最近一次收到帧的墙钟时间
         self._last_fresh_wall: float = 0.0            # 最近一次收到**非重复帧**的墙钟时间
         self._last_trip_signal_wall = 0.0             # 只有行驶、停车或里程推进才延长行程
         self._parked_since: float | None = None
@@ -486,15 +404,12 @@ class TripRecorder:
         self._last_soc: float | None = None
         self._prev_frame_time: float | None = None   # 上一帧的时间(补记时当起点用)
         self._prev_pos: tuple[float, float] | None = None  # 最后已知的 WGS 坐标
-        self._last_seen_wall: float = 0.0            # 上次"看到车"的墙钟时刻(补记的起点边界)
-        self._started_wall: float = 0.0
         self._last_saved_frame_ts: float | None = None   # 上次落盘的帧基准(心跳节流用)
         self._last_persist_wall: float = 0.0             # 上次因心跳而落盘的墙钟
         self._save_pending = False
         self._odo_glitch_count: int = 0                  # 连续多少个**新帧**的总里程跳变超限
         self._last_odo_glitch_log: float = 0.0           # 里程毛刺日志节流(毛刺持续时别刷屏)
 
-    # ── 持久化 ──
     async def async_load(self) -> None:
         data = await self._store.async_load() or {}
         self.trips = [Trip(**{k: v for k, v in d.items() if k in Trip.__dataclass_fields__})
@@ -548,7 +463,6 @@ class TripRecorder:
             if self._active._end_range_candidate is not None:
                 self._active._end_range_candidate = tuple(self._active._end_range_candidate)
             log.info("行程记录: 接续上次未完成的行程(起点 %s)", self._dt(self._active.started_at))
-        # ── 坐标空间迁移(换算公式修复): 旧数据版本缺失/为 1 → 就地校正并回写 ──
         coords_v = int(data.get("coords_version") or 1) if data else COORDS_VERSION
         if coords_v < COORDS_VERSION:
             try:
@@ -568,7 +482,6 @@ class TripRecorder:
             if (coords_v == COORDS_VERSION and isinstance(distance, (int, float))
                     and math.isfinite(distance) and distance >= 0):
                 self._unthinned_km = distance
-        # ── 轨迹分片迁移(旧布局把轨迹点存在索引里) + 常驻月预热 ──
         migrated = await self._migrate_to_shards()
         if migrated:
             self._save_soon(delay=1)
@@ -631,7 +544,6 @@ class TripRecorder:
         self._save_pending = True
         self._store.async_delay_save(self._dump, delay)
 
-    # ── 轨迹分片(按月) ──────────────────────────────────────
     # 索引只放摘要; 每个有行程的月份一个分片文件。内存里常驻最近 TRACK_CACHE_MONTHS 个月
     # (当前月 + 最新行程所在月固定常驻), 其余按需读盘、LRU 淘汰。
     def _shard_key(self, month: str) -> str:
@@ -910,7 +822,6 @@ class TripRecorder:
         if not live_only:
             self._save_soon()
 
-    # ── 主入口: 每帧调用 ──
     def process(self, st, now: float | None = None, *, reev: bool | None = None,
                 frame_received: bool = True, c10: bool = False) -> bool:
         """处理实收帧，返回该采样是否可关联到行程。缓存、旧帧和重复帧均不新增采样。"""
@@ -941,8 +852,6 @@ class TripRecorder:
             self._manual_end_ts = None
         # 补记的起点=最后一次**非重复帧**的墙钟(重复帧的数据是旧的, 不能当观测边界)
         prev_seen_wall = self._last_fresh_wall or None
-        self._last_seen_wall = now
-        self._last_frame_wall = now
         prev_pos = self._prev_pos                  # 更新前先留下"上一帧的位置"
         lat_now, lon_now = st.latitude_wgs, st.longitude_wgs
         if not stale and lat_now is not None and lon_now is not None:
@@ -993,7 +902,6 @@ class TripRecorder:
             self._remember_frame(frame_time, st)
             return True
 
-        # ── 行程进行中 ──
         if not stale:
             self._remember_frame(frame_time, st)
         if range_frame:
@@ -1047,7 +955,6 @@ class TripRecorder:
         lat, lon = st.latitude_wgs, st.longitude_wgs
         self._prev_pos = (lat, lon) if lat is not None and lon is not None else None
 
-    # ── 状态机 ──
     def _guard_odometer(self, odo: float | None, *, fresh: bool, now: float) -> float | None:
         """总里程毛刺护栏: 单个**新帧**比上一帧跳变超过 ±MAX_ODO_JUMP_KM → 按缺失处理。
 
@@ -1097,7 +1004,6 @@ class TripRecorder:
         self._points = []
         self._unthinned_km = None
         self._active_samples = []
-        self._started_wall = now
         self._last_moving_ts = frame_time
         self._last_fresh_wall = now
         self._last_trip_signal_wall = now
@@ -1188,7 +1094,7 @@ class TripRecorder:
             self._finish(None, now, frozen=True)
         self._last_odo = self._last_soc = self._prev_frame_time = self._prev_pos = None
         self._parked_since = self._last_frame_ts = self._manual_end_ts = None
-        self._last_fresh_wall = self._last_moving_ts = self._last_seen_wall = 0.0
+        self._last_fresh_wall = self._last_moving_ts = 0.0
         self._save_soon()
 
     def _finish(self, st, now: float, frozen: bool, odo: float | None = None) -> None:
@@ -1269,13 +1175,7 @@ class TripRecorder:
                                prev_soc: float | None, soc: float | None,
                                started: float | None, ended: float | None, st,
                                reason: str = "", prev_pos=None) -> None:
-        """把"一段没观测到的里程"记账: 期间充过电 → offline_gaps; 否则 → 一条补记行程。
-
-        ⚠️ 这类行程**没有轨迹**, 时间也只是"两次观测之间"(`approx_time=True`) ——
-        因为那段时间云端给的是旧帧, 我们并不知道车到底什么时候动的、走了哪条路。
-        宁可如实标注"补记 + 时间近似 + 无轨迹", 也不要编出一个看起来精确的值。
-        (踩过的坑: 早先拿"当前帧时间"当起点, 结果出现"结束早于开始"的时间段。)
-        """
+        """将漏采里程记为充电期间的 offline_gap，或标记近似时间的无轨迹补记行程。"""
         if prev_odo is None or odo is None:
             return
         delta = float(odo - prev_odo)
@@ -1325,7 +1225,6 @@ class TripRecorder:
         log.warning("漏采里程 %.0f km -> 补记一条无轨迹的行程 %s(%s; 未观测区间约 %s 秒)",
                     delta, trip.id, reason, int(gap_s) if gap_s else "?")
 
-    # ── 空间上限(只清轨迹; 摘要永久保留) ──────────────────────
     def _schedule_enforce(self) -> None:
         """行程结束后异步跑一次上限检查(没有 hass 时留给调用方 await)。"""
         if not self.store_limit_mb or self.hass is None:
@@ -1426,7 +1325,6 @@ class TripRecorder:
             self._enforcing = False
         return dropped
 
-    # ── 存储占用(配置页/传感器显示用) ──────────────────────
     def _index_bytes_estimate(self) -> int:
         """没有文件系统时的索引体积估算(每段摘要按经验值)。"""
         return 512 + len(self.trips) * 420 + len(self.gaps) * 130
@@ -1466,7 +1364,6 @@ class TripRecorder:
         """同步读最近一次占用统计(传感器属性用; 由协调器周期性刷新)。"""
         return self._usage_cache[1] if self._usage_cache else None
 
-    # ── 查询(实体与卡片用)──
     @property
     def last_trip(self) -> Trip | None:
         for t in reversed(self.trips):
@@ -1635,7 +1532,6 @@ class TripRecorder:
             out.append({"trip": t.summary(), "points": await self.track(t.id, max_points)})
         return out
 
-    # ── 杂项 ──
     def set_capacity(self, kwh: float) -> None:
         self.capacity_kwh = float(kwh or DEFAULT_CAPACITY_KWH)
 

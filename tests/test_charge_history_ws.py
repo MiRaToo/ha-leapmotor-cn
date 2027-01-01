@@ -93,8 +93,7 @@ def test_charging_records_handler_returns_scoped_snapshot_and_existing_history_c
                 "vehicle_id": "vehicle-a", "vin": "VIN-A"}
 
     namespace = extract({"ws_charging_records_v1"}, {
-        "_coordinator": lambda hass, msg: coordinator,
-        "_send_vehicle_error": lambda hass, connection, msg: None,
+        "_coordinator": lambda hass, connection, msg: coordinator,
         "_charging_archive_identity": identity,
         "log": SimpleNamespace(warning=lambda *args, **kwargs: None),
     })
@@ -160,7 +159,7 @@ def test_charging_identity_uses_complete_archive_vehicle_list_and_coordinator_sc
         return function(*args)
 
     namespace = extract(
-        {"_charging_archive_identity", "_resolve_daily_archive_identity"},
+        {"_charging_archive_identity", "_archive_identity", "_resolve_daily_archive_identity"},
         {"_configured_sync_vehicles": lambda hass: []},
     )
     result = run(namespace["_charging_archive_identity"](

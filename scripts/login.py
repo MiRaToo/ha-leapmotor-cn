@@ -1,23 +1,9 @@
 #!/usr/bin/env python3
-"""零跑汽车一键登录 —— **纯 HTTP**,不需要模拟器 / root / frida / App。
+"""通过手机号和短信验证码登录，保存车辆会话。
 
-    ✅ 手机号 + 短信验证码 登录(账号服务)
-    ✅ 用账号 token 换车端 JWT + 密钥材料(全局服务)
-    ✅ 本地派生车控签名密钥(纯 Python 异或,已实测逐字节吻合)
-    ✅ 拉一次车辆列表验证会话可用
-
-全过程与官方 App 走的是同一套接口, 只是不需要装 App。
-
-⚠️ 风控注意事项(实测结论):
-    * **不要**传 `smDeviceId` —— 省略时服务端放行;传伪造值会被判"环境高风险"
-    * 不要短时间反复重试: `code 1023 您的账号环境疑似高风险` 出现后,
-      继续请求会**不断续期**该冷却(我们踩过:90s 轮询把 10 分钟拖成数小时),
-      应静默等待 ≥30 分钟再试**一次**
-    * 换设备 ID 更容易触发风控, 所以本脚本会复用已存会话里的 device_id
-
-用法:
-    python scripts/login.py --phone 138xxxxxxxx
     python scripts/login.py --phone 138xxxxxxxx -o session.json
+
+复用已保存的设备 ID。收到 1023 后应至少等待 30 分钟，反复请求可能延长冷却时间。
 """
 
 from __future__ import annotations
@@ -35,8 +21,8 @@ from poller.api_client import (  # noqa: E402
     new_device_id,
 )
 
-RISK_COOLDOWN = 1023      # 环境疑似高风险
-SMS_TOO_OFTEN = 36        # 验证码发送频繁
+RISK_COOLDOWN = 1023
+SMS_TOO_OFTEN = 36
 SMS_OK = 200
 
 SUBACCOUNT_NOTICE = """
@@ -103,7 +89,6 @@ def main() -> int:
     client = LeapmotorClient(sess)
     print(f"设备 ID: {sess.device_id}")
 
-    # ── 1. 发验证码 ──
     print(f"\n正在向 {args.phone} 发送验证码 …")
     r = client.request_sms_code(args.phone)
     code = r.get("code")
@@ -124,7 +109,6 @@ def main() -> int:
 
     print("✅ 验证码已发送,请查看手机短信")
 
-    # ── 2. 输入验证码 → 账号登录 ──
     sms_code = args.code or input("请输入收到的验证码: ").strip()
     if not sms_code:
         print("未输入验证码,退出。")
@@ -141,7 +125,6 @@ def main() -> int:
         return 1
     print(f"  账号 token: 已获得    userId: {sess.user_id}")
 
-    # ── 3. 车端交换 ──
     print("\n[2/3] 换取车端 JWT 与密钥材料 …")
     r2 = client.car_login()
     if not sess.car_token or not sess.sign_param:
@@ -151,12 +134,10 @@ def main() -> int:
     print(f"  车端 JWT : {sess.car_token[:40]}…（{len(sess.car_token)} 字符）")
     print(f"  signParam: r2={str(sess.sign_param.get('r2'))[:16]}… r3={str(sess.sign_param.get('r3'))[:16]}…")
 
-    # ── 4. 本地派生签名密钥 ──
     key = sess.seal_key()
     print("\n[3/3] 本地派生签名密钥 …")
     print(f"  HKDFKey  : {key}  ({len(key)//2} 字节)")
 
-    # ── 5. 验证: 拉车辆列表 ──
     print("\n验证: 拉取车辆列表 …")
     try:
         vehicles = client.get_vehicle_list()

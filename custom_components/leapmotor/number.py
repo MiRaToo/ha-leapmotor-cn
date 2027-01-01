@@ -1,4 +1,4 @@
-"""数值类: 充电上限 + 四个座椅的加热/通风档位(0~3)。"""
+"""充电上限与座椅加热、通风档位。"""
 
 from __future__ import annotations
 
@@ -29,10 +29,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry,
         LeapmotorSeat(c, "seat_vent_copilot", "副驾座椅通风", "copilot", heat=False,
                       signal="seat_vent_passenger", icon="mdi:car-seat-cooler"),
         LeapmotorChargeLimit(c),
-        # ── 后排座椅(C16 这类多排座车型; 纯电 C10 上这些信号缺失 → 不会创建) ──
-        #   CN App 的取值: 二排 left_rear/right_rear、三排 left_third/right_third;
-        #   加热复用 cmdId 301、通风复用 370, payload 与前排同形。
-        #   ⚠️ 后排**没有真车实测样本**(EU 三个项目也都没测过), 以 App 源码为准。
+        # 后排沿用前排加热和通风指令，位置参数来自国内 App，尚未实车验证。
         *([LeapmotorSeat(c, "seat_heat_rear_left", "二排左座椅加热", "left_rear",
                          heat=True, signal="seat_heat_rear_left", icon="mdi:car-seat-heater"),
            LeapmotorSeat(c, "seat_heat_rear_right", "二排右座椅加热", "right_rear",
@@ -53,7 +50,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry,
 
 
 class LeapmotorChargeLimit(LeapmotorEntity, NumberEntity):
-    """充电上限 50~100(下发 cmdId 190, 保留当前计划的其它字段)。"""
+    """修改上限时保留充电计划的其他字段。"""
 
     _attr_name = "充电上限"
     _attr_native_min_value = 50
@@ -74,17 +71,14 @@ class LeapmotorChargeLimit(LeapmotorEntity, NumberEntity):
     async def async_set_native_value(self, value: float) -> None:
         resp = await self.coordinator.async_call("set_charge_plan", soc=int(value))
         if isinstance(resp, dict) and resp.get("code") == 0:
-            # 立刻反映到界面, 再拉一次真实值(车端写库有延迟)
+            # 车端写入有延迟，先缓存已受理的上限。
             self.coordinator.set_charge_plan_cache("percent", int(value))
             await self.coordinator.async_request_refresh()
         self.async_write_ha_state()
 
 
 class LeapmotorSeat(LeapmotorEntity, NumberEntity):
-    """座椅加热/通风: 0=关, 1~3=档位。
-
-    实测形态(EU 版在 B10/C10 上验证): {"position":"driver","level":"2"}
-    """
+    """座椅档位为 1 至 3，0 表示关闭。"""
 
     _attr_native_min_value = 0
     _attr_native_max_value = 3
@@ -94,7 +88,7 @@ class LeapmotorSeat(LeapmotorEntity, NumberEntity):
     def __init__(self, coordinator: LeapmotorCoordinator, key: str, name: str,
                  position: str, heat: bool, signal: str = "", icon: str = "") -> None:
         super().__init__(coordinator, key)
-        self._key = key                      # remember/recall 用(基类只存 _attr_unique_id)
+        self._key = key
         self._attr_name = name
         self._position = position
         self._heat = heat

@@ -1,4 +1,4 @@
-"""数据协调器: 轮询车辆信息, 并在 token 快过期时自动续期。"""
+"""每辆车独立轮询车况，同账号共享会话续期。"""
 
 from __future__ import annotations
 
@@ -59,7 +59,6 @@ from .const import (
     HEAVY_REFRESH_SECONDS,
     LASTWEEK_EC_REFRESH_SECONDS,
     LAUNCH_BOOST_MAX_SECONDS,
-    PHOTO_RETRY_EVERY_SECONDS,
     PHOTO_RETRY_STEPS,
     PHOTO_RETRY_WINDOW_SECONDS,
     RATE_LIMIT_COOLDOWN_SECONDS,
@@ -88,7 +87,6 @@ from .energy_daily import (
     trip_rows_by_windows_v1,
 )
 
-# 账号 token 续期窗口: 到期前 30 分钟就用 refreshToken 免短信续一次(实测可用)
 ACCOUNT_RENEW_SKEW_SECONDS = 1800
 
 log = logging.getLogger(__name__)
@@ -105,9 +103,19 @@ def token_expiry(token: str) -> int:
         return 0
 
 
-class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
-    """一个 coordinator 固定管理一辆车。"""
+def _daily_mileage(windows, trip_rows, cloud_km):
+    """云端逐日里程会取整，仅用于补齐本地缺失的日期。"""
+    mileage, sources = {}, {}
+    for day, _, _ in windows:
+        km = (trip_rows.get(day) or {}).get("km")
+        if km is not None:
+            mileage[day], sources[day] = float(km), "trip"
+        elif cloud_km.get(day) is not None:
+            mileage[day], sources[day] = float(cloud_km[day]), "official"
+    return mileage, sources
 
+
+class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry, timezone: ZoneInfo) -> None:
         self.timezone = timezone
         self.entry = entry
@@ -115,23 +123,17 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             k: v for k, v in entry.data.items() if k in Session.__dataclass_fields__
         })
         self.session.seal_key()          # 老条目也能补出密钥
-        # ⚠️ `_apply_options()` 会读 `self.trips`(行程记录器的电池容量), 所以这些字段
-        #    必须在它**之前**初始化 —— 这个顺序踩过坑: 曾经把它放在下面, 结果 `__init__`
-        #    第 79 行一调用就 AttributeError, 整个集成 setup_error。
-        self.trips = None                # 行程记录器(见 trips.py, 由 __init__.py 挂上)
-        self.energy_days = None          # 官方逐日能耗缓存(见 energy_daily.py, 由 __init__.py 挂上)
+        # _apply_options 需要在行程记录器挂载前访问 self.trips。
+        self.trips = None
+        self.energy_days = None
         self.daily_energy_v1 = None
         self._daily_energy_v1_lock = asyncio.Lock()
         self.charge_history_index = None
-        self.official_charges = None       # 官方充电记录缓存(见 official_charge.py)
+        self.official_charges = None
         self._official_charge_lock = asyncio.Lock()
-        self.charges = None              # 驻车充电账本，仅吃本轮成功取得的原始帧
-        # 是不是增程车: 带记忆的判定(只升不降, 见 api.resolve_reev)。持久化在 config entry
-        # 的 `data["reev"]` 里 —— 上次判定过就直接沿用, 不必等这一帧再"看到油"。
-        # 选项「能源类型」可以手动推翻: 自动判定对个别车会出错(实测某纯电车报假油量;
-        # 也可能有增程车的信号我们没见过), 车主自己指定即可, 不必等我们猜。
+        self.charges = None  # 只接收本轮成功读取的原始帧。
         self.reev = self._energy_pref_is_reev()
-        self._trips_usage_at = 0.0       # 上次统计"行程存储占用"的时刻(见 _refresh_car_data)
+        self._trips_usage_at = 0.0
         self._apply_options()
         self.client = LeapmotorClient(self.session)
         self.vin: str = str(entry.data.get("vin") or self.session.car_vin or "")
@@ -155,21 +157,14 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.sync_archive = None
         self.sync_vehicle_id = ""
         self.last_result: str = ""
-        # 会话/轮询出的问题(空 = 正常)。账号 token 只有约 6 小时, 过期后需要重新认证
         self.session_problem: str = ""
-        # 车况这一路的问题(空 = 正常)。它和会话是两回事: token 有效也可能拉不到车况
+        # 账号会话有效时也可能取不到车况。
         self.car_state_problem: str = ""
         self._last_renew = 0.0
-        # 会话提醒: **只在真的续期失败、且已影响服务时**弹一次(见 _warn_expired);
-        # 会话恢复健康后自动清掉残留通知并把此标记复位(见 _clear_stale_session_notices)。
         self._expiry_warned = False
         self._notices_cleared = False           # 本轮健康期是否已清过历史通知(避免每轮都调服务)
-        self._plug_energy = {}                   # 增程车的电耗/油耗(见 _refresh_heavy)
-        # ── 重数据快照(里程/能耗/配置/照片地址)──
-        # 这些数据"变化慢、拉取重", 且**云端偶发取不到**。两处用它:
-        #   1) 取不到时**保留上一份**(不要把好数据洗成 unknown);
-        #   2) 落盘持久化 → HA 重启后先亮出上次的值, 不必等第二轮重数据周期(否则里程/能耗
-        #      传感器在重启后有一段时间是 unknown —— 也就是"重启后实体未知")。
+        self._plug_energy = {}
+        # 缓存里程、能耗和配置，重启或云端暂时不可用时沿用上次结果。
         self._config: dict = {}
         self._charge_plan: dict = {}
         # 已受理的计划字段保留到云端确认或超时；同车计划写入按顺序执行。
@@ -179,20 +174,17 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         entry.async_on_unload(self._cancel_charge_plan_confirmation)
         self._mileage: dict = {}
         self._energy: dict = {}
-        self._heavy_store = None                 # 懒建 Store(见 async_load_heavy)
+        self._heavy_store = None
         self._heavy_loaded = False
-        self._last_heavy = 0.0                  # 上次拉"不常变"数据(配置/里程/能耗)的时刻
-        # ── 驻车照片(只在泊车时拍一次, 之后请求拿回同一张)──
-        self._photo_upload_ms = 0               # 上次取到的照片上传时刻(判"有没有新照片")
-        self._photo_odo = None                  # 上次取照片时的总里程(变了说明又动过车)
-        self._photo_retry_until = 0.0           # 迟到重试窗口的截止时刻
-        self._photo_last_try = 0.0              # 上次尝试取照片的时刻
+        self._last_heavy = 0.0
+        self._photo_upload_ms = 0
+        self._photo_odo = None
+        self._photo_retry_until = 0.0
+        self._photo_last_try = 0.0
         self._photo_pending = False             # True = 地址有了但还没换成新照片(上传中)
-        self._photo_retry_count = 0             # 本轮"等上传"窗口里已重试几次(递增退避用)
+        self._photo_retry_count = 0
         self._photo_upload_ms_acc = 0           # 最近一次拿到的 uploadTime(供传感器展示)
-        self._photo_force = False               # 「刷新车况」按钮强制重取一次
-        # ── 上周能耗拆分(驱动/空调/其它)──
-        # 按需取(卡片打开/手动刷新时), **不占轮询**; 缓存在这里, 窗口翻篇或过 1 小时才重取。
+        self._photo_force = False
         self._lastweek_ec: dict = {}
         self._lastweek_ec_ts = 0.0
         self._lastweek_ec_fetching = False
@@ -203,14 +195,9 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._short_stop_until = 0.0            # 短停快档的截止时刻(行程刚结束后的一段时间)
         self._launch_hint_prev = False
         self._prev_vehicle_state = None
-        # 首轮刷新只拉车况帧(见 __init__.py 的 async_setup_entry):
-        # 启动时别把里程/能耗/照片那 5~6 个请求也串起来 —— 网络慢的时候，每个请求最多等
-        # 20 秒超时，实测把 HA 启动拖了 4 分钟(bootstrap 连续 4 条 "Waiting for integrations")。
+        # 首次刷新只取车况，避免其他请求拖慢启动。
         self.light_first_refresh = False
-        # 上一轮轮询实际花了多久(诊断用: 请求本身只要 0.2 秒, 若这里显示几十秒,
-        # 说明这一轮在**网络层/重试**上花了时间(实测：某个地址族被黑洞时, 标准库会逐个地址串行等超时)。
         self.last_cycle_seconds = 0.0
-        # 命令后的临时状态: 车端上报新 collectTime 前, 实体以本地值为准
         self.overrides = StateOverrides()
         self._control_confirmation_task: asyncio.Task | None = None
         self._control_confirmation_refresh_tasks: set[asyncio.Task] = set()
@@ -221,8 +208,7 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         super().__init__(
             hass, log, name=f"{DOMAIN} {self.vin}", update_interval=timedelta_seconds(poll)
         )
-        # DataUpdateCoordinator installs `self.hass`; account_runtime.attach uses it
-        # to register this VIN-bound coordinator in the shared account context.
+        # attach 依赖父类初始化的 self.hass。
         from .account_runtime import attach
         attach(self)
 
@@ -251,8 +237,6 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         return None
 
     def _apply_options(self) -> None:
-        # 行程记录: 电池可用容量会影响耗电/能耗的折算, 选项一改就跟着改。
-        # 用 getattr 兜底 —— 这个函数在 __init__ 早期就会被调用, 属性顺序不该成为地雷。
         if getattr(self, "trips", None) is not None:
             self.trips.set_capacity(float(
                 self.entry.options.get(CONF_BATTERY_KWH) or DEFAULT_BATTERY_KWH))
@@ -263,7 +247,6 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self.entry.options.get(CONF_OPERATE_PWD_MODE) or DEFAULT_PWD_MODE
         )
 
-    # ── 重数据快照的持久化(重启后先亮上次的值, 免一段时间 unknown)──
     async def async_load_heavy(self) -> None:
         """载入上次的里程/能耗/配置/照片地址快照(在首轮刷新前调用)。失败静默。"""
         if self._heavy_loaded:
@@ -285,7 +268,7 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             log.debug("载入重数据快照失败(忽略): %s", err)
 
     def _save_heavy(self) -> None:
-        """把重数据快照延迟落盘(有变化才写; 失败静默 —— 它只是优化, 不影响主流程)。"""
+        """仅在快照变化时延迟写入，失败不影响轮询。"""
         try:
             if self._heavy_store is None:
                 from homeassistant.helpers.storage import Store
@@ -349,7 +332,7 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return self.car_picture_url
 
     def invalidate_car_picture_url(self) -> None:
-        """清掉外观图元数据缓存 —— 图片下载失败(如签名 URL 过期)时调用, 下次会重新取地址。"""
+        """图片下载失败时清除元数据，以便重新获取签名地址。"""
         self._car_picture_refresh_at = 0.0
 
     # ── 数据刷新 ──
@@ -446,7 +429,7 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     return {**self.data, "session_problem": self.session_problem}
                 raise UpdateFailed(str(err)) from err
         finally:
-            # 官方充电记录(App 1.23.05): 低频只读同步, 失败不影响本轮轮询。
+            # 官方充电明细独立同步，失败不影响实时轮询。
             official = getattr(self, "official_charges", None)
             if official is not None and self.charges is not None and time.time() >= self._waf_blocked_until:
                 try:
@@ -454,14 +437,12 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         self.hass.async_create_task(self.async_sync_official_charges())
                 except Exception:  # noqa: BLE001 - 同步调度失败不应影响车况轮询
                     pass
-            # 诊断用: 请求本身约 0.2 秒; 这里常年几十秒说明网络层在等超时/重试(不是 HA 线程池)
             self.last_cycle_seconds = time.monotonic() - t0
             if self.last_cycle_seconds > 60:
                 log.warning("本轮轮询耗时 %.0f 秒(请求本身约 0.2 秒; 多半在等网络超时/重试)",
                             self.last_cycle_seconds)
         return result
 
-    # ---- 官方充电记录(App 1.23.05; 低频只读, 只补充电账本) ----
     def sync_official_account(self) -> None:
         """Immediately withdraw old evidence when HA installs a different login."""
         from .official_charge import OfficialChargeStore, official_cache_scope
@@ -481,12 +462,7 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             recorder.history_index.restrict_official(scope, False, {s["id"] for s in recorder.sessions})
 
     async def async_sync_official_charges(self, *, force: bool = False) -> dict[str, Any]:
-        """同步官方充电逐笔明细与年度统计, 并把官方充入电量并入本地充电账本。
-
-        - 只读云端, 失败不抛异常(返回 error 字段), 不影响轮询。
-        - 首次调用或距上次成功超过 `SYNC_MIN_INTERVAL_SECONDS` 才真正请求。
-        - 官方明细只覆盖近三个月; 更早的历史仍以本地记录/估算为准。
-        """
+        """低频同步官方充电记录并校准本地账本。失败通过 error 返回，不中断轮询。"""
         from .official_charge import fetch_snapshot
 
         store = getattr(self, "official_charges", None)
@@ -516,8 +492,7 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 matches = store.match(recorder.sessions)
                 changed = recorder.apply_official(matches)
             else:
-                # 当前作用域看不到官方数据: 清掉可能残留的绑定,
-                # 避免把上一个账号/上一次同步的车主私密数据展示给现在的账号。
+                # 当前账号看不到官方数据时，清除上一账号留下的绑定。
                 matches = {}
                 changed = recorder.clear_official()
                 if recorder.history_index is not None:
@@ -544,8 +519,7 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         from .account_runtime import async_renew, async_refresh_account
 
         await async_renew(self)
-        # 车辆信息(VIN/授权指令/能力)是**静态的**, 存一次就够 —— 没必要每轮都去拉,
-        # 而拉列表用的是账号 token(6 小时就过期)。少依赖它 = 会话过期后还能多干活。
+        # 缓存车辆列表中的静态信息，减少对账号令牌的依赖。
         if self.vehicle is not None:
             await self._refresh_car_data()
             return self._build_result()
@@ -555,7 +529,6 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         except WAFBlockedError:
             raise
         except Exception as err:  # noqa: BLE001
-            # 车端 token 赶在续期节流窗口里过期 → 立刻强制续期一次再重试, 避免"失明"十几分钟
             expired = token_expiry(self.session.car_token) < time.time() + 60
             if expired:
                 log.warning("车端 token 已过期, 立即强制续期(跳过节流)")
@@ -573,22 +546,17 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if vehicles:
                 self.session_problem = "已绑定车辆当前不在账号车辆列表中；保留原 VIN 和历史数据"
                 raise RuntimeError(f"账号车辆列表中找不到已绑定 VIN {self.vin[-6:]}")
-            # 列表为空时**回原接口看一次原因** —— 账号会话失效就是在这里暴露的
-            # (get_vehicle_list 只返回列表, 把错误码吞掉了)
+            # get_vehicle_list 不返回错误码，空列表需重查原始响应以识别会话失效。
             raw = await self.hass.async_add_executor_job(
                 self.client.global_call, EP_VEHICLE_LIST)
             if is_waf_blocked(raw):
                 raise WAFBlockedError()
             self._last_resp = raw
             if is_auth_error(raw):
-                # ★ 账号 token 过期**不再等于必须短信重登**: 先用 refreshToken 免短信续期
-                #   (实测 `getnewtoken` code=200; 哪怕 token 已过期也能救回)
                 if not account_retried and await async_refresh_account(
                         self, force=True, observed_revision=list_revision):
                     return await self._collect(account_retried=True)
                 if self._car_token_alive():
-                    # 账号会话死了, 但**车端 token 还能用** —— 车况/控车都走车端接口,
-                    # 所以照常干活, 只提醒用户尽快重新认证(实测能多撑约 2 小时)。
                     log.warning("账号会话已过期, 但车端 token 仍有效, 继续提供服务")
                     self.session_problem = (
                         "账号会话已过期(车端 token 仍有效, 还能用约 "
@@ -603,7 +571,7 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 if isinstance(raw, dict) else "账号下没有可用车辆")
         self.session_problem = ""
         self.car_state_problem = ""
-        await self._refresh_car_data()      # 内部会重算轮询档位
+        await self._refresh_car_data()
         return self._build_result()
 
     async def _refresh_car_data(self) -> None:
@@ -624,19 +592,7 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """
         now = time.time()
 
-        # ── 车况帧(每轮必拉)──
-        #
-        # 两个坑(深夜实测踩到):
-        #   1. `get_car_state` 对"被服务端拒收/没有 signalMap"的响应**不抛异常**,
-        #      而是回一个**空 CarState** —— 直接赋值会把好数据覆盖成一片 null
-        #      (表现为: 电量/续航/位置全变 unknown, 日志里却什么都没有)。
-        #   2. 服务端会**不定时把签名材料换掉**(连续观测定性: 每天约 40 次
-        #      首拉被 `302010205` 拒签, 换一次车端 token 后重试**必成功**; 与 HA 重启
-        #      无关 —— 09-29 零重启那天也有 59 次)。换 token 是签名族错误的唯一解药。
-        # 所以: 空结果重试一次 —— **只有签名族错误才换 token**(`is_signature_error`),
-        # 网络抖动/未知错误码原样重试即可: 换 token 对它们是白费请求, 还会让别处的
-        # 会话失效(单账号单会话)。两次都拿不到就**沿用上一份**, 并把原因写进
-        # `car_state_problem`(会出现在「会话状态」传感器上, 不再静默)。
+        # 缺少 signalMap 时客户端返回空车况。只在签名错误时更换令牌，避免使其他会话失效。
         state = None
         why = "未知原因"
         waf_blocked = False
@@ -770,8 +726,6 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     await self._sync_associate_live_record("charge", now, before)
                 except Exception as err:  # noqa: BLE001
                     log.warning("驻车充电记录处理失败: %s", type(err).__name__)
-            # 车况拉到了 = 会话是活的: 顺手清掉历史会话提醒(老版本留下的"快到期"通知,
-            # 或已恢复后残留的"已过期"通知), 并把提醒标记复位。
             await self._clear_stale_session_notices()
         else:
             if not waf_blocked:
@@ -789,13 +743,11 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 except Exception as err:
                     log.warning("同步采集失败事实写入失败: %s", type(err).__name__)
 
-        # ── 新泊车事件 → 打开照片重试窗口(照片此刻刚拍, 可能还没上传完)──
         cur_state = self.state.vehicle_state if self.state else None
         if self._prev_vehicle_state == "driving" and cur_state == "parked":
             self._photo_retry_until = now + PHOTO_RETRY_WINDOW_SECONDS
             self._photo_pending = True
-            # 短停快档: 行程刚结束的一段时间内继续用快档, 便于抓住"短停再出发"
-            self._photo_retry_count = 0          # 新一轮"等上传": 退避从头开始
+            self._photo_retry_count = 0
             short = int(self.entry.options.get(CONF_SHORT_STOP_SECONDS,
                                                DEFAULT_SHORT_STOP_SECONDS) or 0)
             self._short_stop_until = (now + short) if short > 0 else 0.0
@@ -805,8 +757,6 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if cur_state:
             self._prev_vehicle_state = cur_state
 
-        # ── 重数据(里程/能耗/配置): 行驶中跳过, 停车时每 >=600s ──
-        #    (轻量首轮刷新期间一律跳过 —— 见 light_first_refresh 的说明)
         driving = bool(self.state and (
             self.state.vehicle_state == "driving" or (self.state.get("speed") or 0) > 0))
         # Phone-initiated reads still run archive, trip and charging processing.
@@ -823,11 +773,9 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self._last_heavy = now
                 await self._refresh_heavy()
 
-            # ── 驻车照片(按需 + 迟到兜底)──
             if self._photo_due(self.state, now):
                 await self._refresh_photo(self.state, now)
 
-        # ── 行程记录: 把这一帧喂给记录器(状态机/记账/轨迹都在里面)──
         if self.trips is not None and self.state is not None:
             try:
                 async with self.trips.transition_lock:
@@ -846,7 +794,6 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     await self._sync_associate_live_record("trip", now, before, include_observation=accepted)
             except Exception as err:  # noqa: BLE001
                 log.warning("行程记录处理异常: %s", err)
-            # 存储占用统计: 给"行程统计"传感器的属性用(内部 60 秒缓存, 这里 5 分钟刷一次即可)
             if now - self._trips_usage_at >= TRIPS_USAGE_REFRESH_SECONDS:
                 self._trips_usage_at = now
                 try:
@@ -854,7 +801,6 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 except Exception as err:  # noqa: BLE001
                     log.debug("行程存储占用统计失败: %s", err)
 
-        # ── 轮询档位: 每轮都要重算(以前只在首轮算, 导致"行驶中提速"从未生效)──
         if getattr(self, "charges", None) is not None:
             before = self._sync_group_marker("charge")
             self.charges.expire(now)
@@ -964,14 +910,6 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 break
 
     async def _refresh_heavy(self) -> None:
-        """里程 / 能耗 / 配置 —— 变化慢, 只按需拉(见 `_refresh_car_data` 的说明)。
-
-        取数优化:
-          * **三个请求并发**(原来串行 ~0.85s → 现在约等于最慢的一个 ~0.3s);
-          * **去掉一个重复请求**: `mileage/energy/detail` 带时间窗口时会同时返回
-            `totalmileage` / `deliveryDays`(与不带窗口的调用同一个端点), 所以
-            原来那次额外的 `get_mileage_detail` 是多余的 —— 直接省掉。
-        """
         import asyncio
 
         async def _call(fn, *args):
@@ -983,12 +921,11 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 return {}
 
         jobs = [
-            _call(self.client.get_car_config, self.vin),        # 充电计划/车辆配置
-            _call(self.client.get_energy_rank, self.vin),       # 百公里能耗 + 排名 + 周明细
-            _call(self.client.get_mileage_range, self.vin, 7),  # 近 7 天(含总里程/交付天数)
+            _call(self.client.get_car_config, self.vin),
+            _call(self.client.get_energy_rank, self.vin),
+            _call(self.client.get_mileage_range, self.vin, 7),
         ]
         if self.reev:
-            # 增程车才有意义(纯电车这接口没数据)
             jobs.append(_call(self.client.get_plug_energy, self.vin))
         results = await asyncio.gather(*jobs)
         config = results[0] or {}
@@ -999,9 +936,7 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if plug:
                 self._plug_energy = plug
 
-        # ⚠️ 只在**取到**时才覆盖: 每个 `_call` 在异常时返回 `{}` —— 无条件赋值会把上一次
-        # 的好数据洗成空, 于是「百公里能耗/交付天数/总里程」等传感器在云端偶发抽风时变成
-        # unknown(即"某些时候实体未知")。保留上一份, 下一轮自然会补上。
+        # _call 失败时返回空字典，保留上次有效值。
         if config:
             self._config = config
             self._charge_plan = ((config.get("config") or {}) if isinstance(config, dict) else {}).get("3") or {}
@@ -1009,11 +944,9 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._mileage = {**mileage_raw, "mileage7": mileage_raw}
         if energy:
             self._energy = energy
-        self._save_heavy()          # 快照落盘(重启后能先亮出上次的值)
+        self._save_heavy()
 
-        # ── 官方逐日能耗(getEC): 缓慢补拉缺的日子 ──
-        # 刚升级时缓存是空的, 卡片按需路径会补大头; 这里每轮重数据周期再补几天兜底,
-        # 保证"不点卡片也能把历史补齐"。失败的日有 1 小时重试间隔, 不会死磕。
+        # 未打开卡片时也要逐步补齐历史能耗。
         if getattr(self, "daily_energy_v1", None) is not None:
             try:
                 await self.ensure_energy_days_v1(7, budget=ENERGY_FETCH_BUDGET_HEAVY)
@@ -1026,25 +959,11 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 log.debug("官方逐日能耗补拉失败(忽略): %s", err)
 
     def _photo_due(self, st, now: float) -> bool:
-        """现在该不该去取驻车照片(按需, 不是每轮)。
-
-        触发条件(与"不白问"的取舍):
-          * 启动后还没拿到过地址;
-          * 用户手动刷新;
-          * **新泊车事件后的窗口内** —— 车端拍照是异步上传的, 所以停车后一段时间里
-            按**递增退避**重试(15s→30s→60s→120s→300s): 头几次试得快(照片通常秒级到),
-            之后越试越慢(车端迟迟不传时快速收敛, 不再浪费请求);
-          * 总里程变了(说明车又动过, 可能拍了新照片)。
-
-        速度上限由**车端**决定: 它什么时候传完我们才知道 —— 窗口给足 15 分钟是为了"不错过",
-        退避是为了"不白问"; 拿到新的 uploadTime 会立即把窗口关掉(见 `_refresh_photo`)。
-        """
         if self._photo_force:
             return True
         if not self.parking_url:
-            return True                                   # 启动后还没拿到过
+            return True
         if now < self._photo_retry_until:
-            # 窗口内: 按递增退避决定这一轮要不要试
             idx = min(self._photo_retry_count, len(PHOTO_RETRY_STEPS) - 1)
             if now - self._photo_last_try >= PHOTO_RETRY_STEPS[idx]:
                 return True
@@ -1054,7 +973,7 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         return False
 
     async def _refresh_photo(self, st, now: float) -> None:
-        """取驻车照片。以 `uploadTime` 判断是否换了新照片 —— 这是"迟到兜底"的核心。"""
+        """依据 uploadTime 区分新照片和仍在上传时返回的旧照片。"""
         self._photo_last_try = now
         self._photo_force = False
         self._photo_retry_count += 1
@@ -1090,7 +1009,7 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self._photo_retry_until = now + PHOTO_RETRY_WINDOW_SECONDS
         if st is not None:
             self._photo_odo = st.get("odometer")
-        self._save_heavy()      # 照片地址/uploadTime 也进快照(重启后直接亮出上次的地址)
+        self._save_heavy()
 
     def force_photo_refresh(self) -> None:
         """「刷新车况」按钮: 强制重取一次照片与重数据(不管节流)。"""
@@ -1115,7 +1034,7 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     RATE_LIMIT_COOLDOWN_SECONDS)
 
     def _enter_rate_limit(self, why: str) -> None:
-        """命中限流/风控 -> 退避一段时间(期间用慢档), 并写在诊断属性里。"""
+        """限流后暂用慢档，并记录诊断信息。"""
         now = time.time()
         context = getattr(self, "_auth_context", None)
         if context is not None:
@@ -1150,7 +1069,6 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "last_result": self.last_result,
             "session_problem": self.session_problem,
             "car_state_problem": self.car_state_problem,
-            # 诊断: 每轮实际耗时(请求本身约 0.2s; 常年几十秒说明在网络层等超时)
             "cycle_seconds": round(self.last_cycle_seconds, 1),
             "photo_upload_ms": self._photo_upload_ms_acc,
             "photo_pending": self._photo_pending,
@@ -1227,7 +1145,7 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             log.debug("轮询间隔 -> %s 秒(%s)", target, why)
 
     def remember(self, key: str, value: Any) -> None:
-        """命令成功后记下"我认为它现在是什么状态"(车端一上报新数据就自动失效)。"""
+        """暂存命令预期状态，等待车端回报。"""
         self.overrides.remember(key, value, self.state.collect_time if self.state else 0)
         self._schedule_control_confirmation()
 
@@ -1292,8 +1210,7 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 if not self.overrides.pending_confirmations():
                     break
                 try:
-                    # 确认轮询在后台进行；网络慢时不能拖过 180s 的确认截止时间。
-                    # 已有读取尚未完成时只推进截止计时，不再叠加刷新请求。
+                    # 确认超时独立计时，避免慢请求延长等待或触发并发刷新。
                     if (not self._control_confirmation_refresh_tasks
                             and time.time() >= self._rate_limited_until):
                         refresh = self.hass.async_create_background_task(
@@ -1329,19 +1246,11 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         return self._car_token_left() > 120
 
     async def _warn_expired(self) -> None:
-        """**唯一**的会话提醒: 免短信续期也没救回来、且服务端已拒收时, 提醒用户重新认证。
-
-        触发条件(见 `_collect` 的登录分支): 车端请求被服务端判为会话失效, 且
-        `_account_refresh_if_needed(force=True)` 也没成功。此时车端 token 可能还活着
-        (能再撑约 2 小时), 所以是"提醒"而不是立刻停摆。
-        "快到期"之类的提前提醒已删除: 账号 token 平时会被静默续期,
-        提前提醒纯属噪音; 提醒发出后若会话恢复健康, 本通知会被
-        `_clear_stale_session_notices` 自动清掉。
-        """
+        """服务端确认会话失效且续期失败时提醒重新认证。"""
         if self._expiry_warned:
             return
         self._expiry_warned = True
-        self._notices_cleared = False        # 发出提醒后, 等健康周期再清一遍(届时复位标记)
+        self._notices_cleared = False
         try:
             from . import account_runtime
             await self.hass.services.async_call(
@@ -1367,18 +1276,7 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         return self._build_result()
 
     async def _clear_stale_session_notices(self) -> None:
-        """会话健康时清掉历史会话提醒, 并把"已提醒"标记复位。
-
-        两个用途:
-          * 清掉**老版本**可能留下的「登录会话快到期」通知(该预提醒已删除, 但仍挂在
-            用户的通知栏里)—— 这条一律清, 因为那个概念已不存在;
-          * 「需要重新认证」通知: **只在会话已恢复健康时**才撤掉 —— 如果车端 token
-            还活着(账号会话死了但车还能用), 车况帧照常能拉到, 此时**不能**把刚发出的
-            提醒撤掉(否则等于没提醒)。
-
-        每次"健康期"只清一次(`_notices_cleared` 节流), 不用每轮都调服务;
-        对不存在的通知 dismiss 是无操作, 所以开机首轮也会顺手清一次老残留。
-        """
+        """会话恢复后清除过期提醒并复位提醒标记。"""
         if self._notices_cleared:
             return
         self._notices_cleared = True
@@ -1411,33 +1309,23 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         blocking=False,
                     )
                 if self._expiry_warned:
-                    self._expiry_warned = False   # 会话已恢复: 将来真出问题时还能再提醒
+                    self._expiry_warned = False
                     log.info("会话已恢复健康: 已清理会话提醒, 后续失败仍会重新提醒")
         except Exception as err:  # noqa: BLE001
             log.debug("清理会话提醒失败: %s", err)
 
-    # ── token 续期 ──
     def _renew_if_needed(self, *, force: bool = False) -> bool:
-        """车端 token 只有 2 小时; 账号 token 约 6 小时, 用它自动续期。
-
-        ⚠️ 本函数跑在**执行器线程**里, 所以不能碰 hass.config_entries
-        (实测: 在工作线程里调 async_update_entry 会抛 RuntimeError 并把整个更新搞挂)。
-        需要持久化时返回 True, 由事件循环侧调用 _persist()。
-        """
+        """按服务端签名错误及 token 到期时间续期车端 token。"""
         exp = token_expiry(self.session.car_token)
         if force:
-            # 已经被服务端以签名类错误拒收了 —— 不管本地怎么算到期时间都得换一份
             log.info("签名被服务端拒收, 强制重新交换车端 token")
         else:
             if not exp or exp - time.time() > RENEW_SKEW_SECONDS:
                 return False
-            if time.time() - self._last_renew < 900:  # 15 分钟硬性节流
+            if time.time() - self._last_renew < 900:
                 return False
         acct_exp = self.session.account_token_expires_at
         if acct_exp and time.time() > acct_exp - 60:
-            # 本地估算的到期时间**不作为判死依据** —— 之前就是因为这里硬抛异常,
-            # 导致会话其实还能用时整个设备被标成不可用。真正失效由服务端响应决定
-            # (见 _collect 里的 is_auth_error), 届时 HA 会弹「重新认证」。
             log.info("账号 token 本地估算已到期, 仍尝试续期(以服务端返回为准)")
         self._account_refresh_if_needed()
         self._last_renew = time.time()
@@ -1457,13 +1345,7 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         return True
 
     def _account_refresh_if_needed(self, *, force: bool = False) -> bool:
-        """账号 token(6 小时)**免短信续期** —— 车端 token 续期前顺手做掉。
-
-        形状与实测来源见 `api_client.refresh_account_token()` 的 docstring:
-        实测 `code=200`;refreshToken 不轮换, 只要在它有效期内调用就能
-        一直续(6 小时 → 长期无需短信重登)。失败**不致命**: 交给 car_login()/
-        服务端响应给出真实结论, 避免把还能用的会话误判成失效。
-        """
+        """使用 refresh token 续期账号 token，无需短信认证。"""
         exp = self.session.account_token_expires_at
         if not self.session.refresh_token:
             return False
@@ -1491,14 +1373,7 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     async def ensure_lastweek_ec(self, max_age: float = LASTWEEK_EC_REFRESH_SECONDS,
                                  *, force: bool = False) -> dict:
-        """上周能耗拆分(驱动/空调/其它, kWh)—— 缓存读, 过期才去云端拉。
-
-        取数策略(实测后定的): 这是**周汇总**(上周一~上周日, 周一零点才翻篇),
-        所以只在"卡片打开 / 手动刷新"这类按需时刻取; 缓存失效条件(任一满足):
-          * 超过 `max_age`(默认 1 小时);
-          * "上周"窗口本身翻篇了(周一凌晨, 缓存里记的 begin 与当前算出的不一致)。
-        失败时保留上一次的好数据 —— 数据自带它所属的周窗口, 卡片会如实标出是哪一周。
-        """
+        """返回缓存的上周能耗拆分；缓存过期时按需刷新。"""
         now = time.time()
         begin, end = previous_week_window_seconds()
         fresh = bool(self._lastweek_ec) and self._lastweek_ec.get("begin") == begin             and (now - self._lastweek_ec_ts) < max_age
@@ -1527,17 +1402,8 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         log.debug("上周能耗拆分已更新: %s", parsed)
         return self._lastweek_ec
 
-    # ── 官方逐日能耗(getEC 任意窗口 + 持久缓存, 见 energy_daily.py) ──
     async def ensure_energy_days(self, days: int = 7, *, budget: int = 0) -> dict:
-        """补齐最近 `days` 天的官方逐日能耗, 返回序列(卡片/传感器共用)。
-
-        官方 getEC 一次只问一天(实测单日窗口可用), 所以:
-          * **已完结的日子**拉一次就进持久缓存, 历史不再重问(月视图第二次打开零请求);
-          * **今天**还在累积, 按 TTL(30 分钟)重取; 云端还没记到(=未找到数据)时**不落缓存**,
-            调用方用本机自记兜底(不会把"今天 0 消耗"错画出来);
-          * 单次调用最多补 `budget` 天(卡片按需 20 天、轮询重数据 3 天), 没补完由返回的
-            `pending` 计数告知, 卡片会稍后自动续拉(分批到位, 首屏不等一长串请求)。
-        """
+        """补齐并返回最近指定天数的官方逐日能耗。"""
         from .trips import recent_day_windows
 
         now = time.time()
@@ -1572,31 +1438,18 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     def energy_days_view(self, days: int = 7, *, now: float | None = None,
                          windows: list | None = None) -> dict:
-        """从缓存组装逐日序列(不联网; 供 WS 命令与传感器读取)。
-
-        - `km/eff` 的兜底序: 自记行程 → 「近7天里程」传感器(仅 7 天窗口);
-        - `kwh` 优先官方 getEC, 官方没有的日子用自记(标 `kwh_src:"trip"` 供界面注明);
-        - `pending` = 还差几天没官方数据 —— **不含今天**(今天本来就可能还没生成),
-          卡片据此决定要不要过一会儿再拉一次。
-        """
+        """从本地缓存组装逐日能耗数据，不发起网络请求。"""
         from .trips import recent_day_windows
 
         now = now or time.time()
         win = windows if windows is not None else recent_day_windows(int(days), now)
         if not win:
             return {"days": [], "source": "official", "pending": 0, "coverage_from": None}
-        # 里程: 优先自记(与行程卡同口径); 自记没有的那几天退回云端逐日里程(官方口径)
+        # 云端逐日里程会取整，仅用于补齐本地缺失的日期。
         trip = (self.trips.daily_series(len(win), now) if self.trips is not None
                 else {"days": []})
         trip_by_day = {d["day"]: d for d in trip.get("days", [])}
-        km_by_day: dict[str, float] = {}
-        cloud_km = self._cloud_mileage_by_day()
-        for day, _b, _e in win:
-            t = trip_by_day.get(day) or {}
-            if t.get("km") is not None:
-                km_by_day[day] = float(t["km"])
-            elif cloud_km.get(day) is not None:
-                km_by_day[day] = float(cloud_km[day])
+        km_by_day, _ = _daily_mileage(win, trip_by_day, self._cloud_mileage_by_day())
         store: EnergyDayStore | None = self.energy_days
         official = store.snapshot() if store is not None else {}
         out, source = compose_days(win, km_by_day, official, trip_by_day)
@@ -1609,26 +1462,18 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     def daily_energy_v1_available(self) -> bool:
         """Whether every local prerequisite for advertising daily-energy v1 exists."""
         store = getattr(self, "daily_energy_v1", None)
-        archive = getattr(self, "sync_archive", None)
-        return bool(
-            store is not None
-            and getattr(self, "trips", None) is not None
-            and self.timezone.key == self.hass.config.time_zone
-            and str(getattr(store, "vin", "") or "").strip().upper()
-                == str(getattr(self, "vin", "") or "").strip().upper()
-            and getattr(archive, "ready", False)
-            and str(getattr(self, "sync_vehicle_id", "") or "").strip()
-        )
+        return (store is not None and getattr(self, "trips", None) is not None
+                and self.timezone.key == self.hass.config.time_zone and self._archive_matches(store))
 
     def charge_history_v1_available(self) -> bool:
-        """Whether the persistent charge index and archive identity are ready."""
-        index = getattr(self, "charge_history_index", None)
-        archive = getattr(self, "sync_archive", None)
+        return self._archive_matches(getattr(self, "charge_history_index", None))
+
+    def _archive_matches(self, store) -> bool:
         return bool(
-            index is not None
-            and str(getattr(index, "vin", "") or "").strip().upper()
+            store is not None
+            and str(getattr(store, "vin", "") or "").strip().upper()
                 == str(getattr(self, "vin", "") or "").strip().upper()
-            and getattr(archive, "ready", False)
+            and getattr(getattr(self, "sync_archive", None), "ready", False)
             and str(getattr(self, "sync_vehicle_id", "") or "").strip()
         )
 
@@ -1663,9 +1508,7 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 else:
                     # code100 and malformed/partial payloads are never official zero.
                     store.miss(day, started_at)
-            # A network call may cross local midnight. Cache rows fetched under the old
-            # window remain useful only with their exact proof bounds; regenerate today's
-            # response window after all waits complete.
+            # 请求可能跨越本地午夜，等待结束后重新计算当天窗口。
             generated_at = int(time.time())
             current_windows = day_windows_v1(days, zone, generated_at)
             return self.energy_days_v1_view(days, now=generated_at, windows=current_windows)
@@ -1682,17 +1525,7 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             raise ValueError("invalid_format")
         trip_rows = (trip_rows_by_windows_v1(list(self.trips.trips), win, zone)
                      if self.trips is not None else {})
-        cloud_km = self._cloud_mileage_by_day()
-        km_by_day: dict[str, float] = {}
-        km_sources: dict[str, str] = {}
-        for day, _begin, _end in win:
-            trip_row = trip_rows.get(day) or {}
-            if trip_row.get("km") is not None:
-                km_by_day[day] = float(trip_row["km"])
-                km_sources[day] = "trip"
-            elif cloud_km.get(day) is not None:
-                km_by_day[day] = float(cloud_km[day])
-                km_sources[day] = "official"
+        km_by_day, km_sources = _daily_mileage(win, trip_rows, self._cloud_mileage_by_day())
         official = {}
         official_status = {}
         today = win[-1][0]
@@ -1703,7 +1536,8 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         rows = compose_days_v1(win, official, km_by_day, km_sources, trip_rows,
                                now=stamp, today=today,
                                official_status=official_status)
-        known = [row for row in rows if row["km"] is not None or row["kwh"] is not None]
+        coverage = next((row["day"] for row in rows
+                         if row["km"] is not None or row["kwh"] is not None), None)
         sources = {row[source] for row in rows
                    for source in ("km_src", "kwh_src") if row[source] is not None}
         source = ("mixed" if len(sources) > 1
@@ -1713,7 +1547,7 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         return {"daily_energy_version": 1, "time_zone": zone.key, "generated_at": stamp,
                 "days": rows, "source": source,
                 "pending": sum(1 for row in rows if row["km_status"] == "pending" or row["kwh_status"] == "pending"),
-                "coverage_from": known[0]["day"] if known else None}
+                "coverage_from": coverage}
 
     def _cloud_mileage_by_day(self) -> dict[str, float]:
         """「近7天里程」传感器那份逐日里程(day → km); 拿不到就空 dict。"""
@@ -1737,12 +1571,7 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         return out
 
     def set_charge_plan_cache(self, key: str, value) -> None:
-        """本地先记下刚写成功的值, 让界面立刻反映。
-
-        计划字段均开一个 HOLD 窗口: 车端写库有延迟, 紧接着的重数据刷新
-        会拿回旧值, 表现为"点完立刻弹回"。窗口内由 `_effective_charge_plan` 顶住本地值,
-        云端一旦报出同一个值就立刻解除(见 `_effective_charge_plan`)。
-        """
+        """暂存已受理的计划字段，避免云端写入延迟导致界面回退。"""
         from .charge_plan import FIELDS
         if key in FIELDS:
             self._charge_plan_hold[key] = (value, time.time() + CHARGE_LIMIT_HOLD_SECONDS)
@@ -1751,10 +1580,7 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.async_set_updated_data({**(self.data or {}), "charge_plan": plan})
 
     def _effective_charge_plan(self) -> dict:
-        """对外(实体/卡片)看到的充电计划。
-
-        已受理字段在云端回报一致或窗口超时后自动交回，不把本地回显当成实车确认。
-        """
+        """云端回报一致或等待超时后解除本地覆盖。本地回显不能作为实车确认。"""
         from .charge_plan import effective_plan
         return effective_plan(getattr(self, "_charge_plan", {}) or {}, self._charge_plan_hold, time.time())
 
@@ -1792,11 +1618,7 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._charge_plan_confirm_task = None
 
     def _persist(self) -> None:
-        """把刷新后的会话写回 config entry(HA 会持久化)。
-
-        以原条目数据为底再合并当前会话，保留新旧版本的未知字段、车辆选项和记录器记忆；
-        会话里的 car_vin/car_type 则始终写回本协调器固定绑定的那辆车。
-        """
+        """合并新会话时保留条目中的其他字段，车辆信息始终使用本协调器绑定的 VIN 和车型。"""
         data = dict(self.entry.data)
         data.update(asdict(self.session))
         data["vin"] = self.vin
@@ -1807,23 +1629,13 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             data["vehicle_source"] = self.vehicle.source
         data["car_nickname"] = self.entry.data.get("car_nickname", "")
         data["phone"] = self.entry.data.get("phone", "")
-        # 手动选了「纯电」时顺手把增程记忆清掉 —— 否则切回「自动」会把那次误判捡回来。
+        # 选择纯电时清除增程记忆，避免切回自动模式后恢复误判。
         data["reev"] = False if self.energy_pref() == ENERGY_BEV else bool(
             self.reev or self.entry.data.get("reev", False))
         self.hass.config_entries.async_update_entry(self.entry, data=data)
 
     def _note_reev(self) -> None:
-        """每帧复查"是不是增程"; 一旦判定为真 → 持久化 + 重载一次(补建燃油实体)。
-
-        为什么不再"只在 setup 时算一次"(原来在 sensor.async_setup_entry 里):
-        首发帧若是退化的(云端抽风/风控/车休眠), 真增程会被判成纯电 —— 那 4 个燃油实体
-        (`剩余燃油/燃油续航/油电总续航/油耗`)**永远建不出来**, 卡片上的燃油块、总续航、
-        「⚡纯电/⛽燃油」双胶囊全部消失, 只能靠手动重载集成恢复。
-        现在改为: 每帧用 `resolve_reev()` 复查(带记忆、只升不降), 判真了就持久化并重载一次。
-        判据只认"燃油在给里程做贡献"(见 api.is_reev)—— 单个假的油量百分比不会误升。
-
-        车主在选项里手动选了「纯电」时不复查: 那是明确的人工判定, 优先级高于自动。
-        """
+        """首次确认增程后持久化判定并重载实体。"""
         if self.reev:
             return
         if self.energy_pref() == ENERGY_BEV:
@@ -1852,11 +1664,10 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self.hass.config_entries.async_schedule_reload(self.entry.entry_id)
 
     def energy_pref(self) -> str:
-        """选项里的能源类型: auto(自动判定) / bev(纯电) / reev(增程)。"""
         return str(self.entry.options.get(CONF_ENERGY_TYPE) or DEFAULT_ENERGY_TYPE)
 
     def _energy_pref_is_reev(self) -> bool:
-        """初始化时按选项得出"要不要按增程处理": reev→是, bev→否, auto→沿用记忆。"""
+        """自动模式沿用持久化的增程判定，手动设置优先。"""
         pref = self.energy_pref()
         if pref == ENERGY_REEV:
             return True
@@ -1910,10 +1721,7 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return response
 
     async def _execute_command(self, method: str, **kwargs) -> dict:
-        """调用客户端上的某个指令方法(lock/unlock/find_car/ac_on/...)。
-
-        每个方法内部都会: 先校验操作密码 → 再带 oppwd 下发(state 内容随指令而异)。
-        """
+        """调用车辆指令并记录服务端回执。"""
         fn = getattr(self.client, method)
         request_revision = self._auth_revision
         try:
@@ -1923,9 +1731,7 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self.async_set_updated_data(self.data or {})
             raise
         if is_signature_error(resp):
-            # 车端 JWT 是**轮换**的: 别处(本集成的续期/官方 App)换过一份之后, 旧密钥
-            # 签出来的请求会被 302010205 直接拒收。换新 token 再原样发一次即可,
-            # 绝不能当成会话失效去弹"重新认证"(那样用户会被反复打扰)。
+            # 车端令牌轮换可导致签名被拒，先续期重试一次，避免误触发重新认证。
             log.warning("指令 %s 被签名校验拒收(%s), 换新 token 重试一次",
                         method, resp.get("code"))
             renewed = False
@@ -1939,7 +1745,6 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             except Exception as err:  # noqa: BLE001
                 log.warning("重试前换 token 异常: %s", type(err).__name__)
             if not renewed:
-                # 没换成新 token, 重试也只会被同样拒收 —— 如实报失败
                 log.warning("车端 token 未能更换, 不再重试")
                 self._remember(resp, method)
                 self._raise_unless_accepted(method, resp)
@@ -1958,11 +1763,7 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         return resp
 
     def _raise_unless_accepted(self, method: str, resp: dict) -> None:
-        """指令没被云端受理时抛出去 —— 让界面上**看得见失败**, 而不是静默"成功"。
-
-        实体侧拿到异常就不会再记乐观状态(否则界面会显示一个根本没发生的动作)。
-        `last_result`(最近指令回执)在抛之前已经记好, 诊断信息不丢。
-        """
+        """在保存回执后抛出指令拒绝异常，阻止实体显示未受理的状态。"""
         why = command_failed(resp)
         if why:
             raise HomeAssistantError(f"{method} 指令未受理: {why}；{self.last_result}")
@@ -1988,11 +1789,7 @@ class LeapmotorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.async_set_updated_data({**(self.data or {}), "last_result": self.last_result})
 
 
-# ⚠️ 轮询间隔的最小值: **6 秒**(与 `MIN_DRIVING_POLL_SECONDS` 对齐), 不是 60 秒。
-# 这里曾经写死 `max(60, seconds)` —— 那是"两档轮询"(行驶 60/停车 300)时代留下的下限;
-# 后来加了"行驶 6 秒"档, 决策函数算出了 6, 却在这个最后一步被悄悄钳成 60,
-# 结果**"行驶中提速"从未真正生效**(实测: 用户在开车时轮询仍是 60 秒一次,
-# 行程点间隔 60~136 秒、短途行程被整段漏掉而变成"补记")。
+# 下限须与 MIN_DRIVING_POLL_SECONDS 一致，否则会漏采短途行程。
 MIN_UPDATE_INTERVAL = 6
 
 

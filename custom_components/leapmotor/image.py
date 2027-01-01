@@ -1,4 +1,4 @@
-"""驻车/底盘照片。"""
+"""驻车照片与车辆外观图。"""
 
 from __future__ import annotations
 
@@ -70,8 +70,6 @@ class LeapmotorParkingImage(LeapmotorEntity, ImageEntity):
 
 
 class LeapmotorCarPictureImage(LeapmotorEntity, ImageEntity):
-    """按 VIN 从云端接口获取车辆外观图。"""
-
     _attr_name = "车辆外观图"
 
     def __init__(self, hass: HomeAssistant, coordinator: LeapmotorCoordinator) -> None:

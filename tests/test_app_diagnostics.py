@@ -85,7 +85,9 @@ def test_only_safe_backend_stages_and_results_cross_transport(tmp_path, problem)
         receipt = await lab.approve("enroll")
         request = lab.phone.request(receipt)
         if problem:
-            async def fail(*_):
+            async def fail(*_, before_send=None, recovery=None):
+                if before_send:
+                    await before_send()
                 raise AppError(problem)
             if problem == "bluetooth_address":
                 lab.provider.prepare = fail

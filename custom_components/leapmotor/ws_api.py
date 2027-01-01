@@ -1,38 +1,6 @@
-"""给前端卡片用的 WebSocket 命令: 行程列表 / 轨迹 / 删除 / 逐日里程能耗。
+"""供卡片按需查询车辆数据的 WebSocket 接口。
 
-**为什么走 WebSocket 而不是实体属性**: 轨迹点数组很大, 塞进实体属性会跟着状态一起写进
-HA 的 recorder 数据库(每次变化存一份), 得不偿失。所以:
-  * 实体上只放"最近一段、抽稀到 ≤100 点"的轨迹(给自带地图卡与自动化用);
-  * 完整的行程历史与任意一段的完整轨迹走这里的命令按需取 —— 我们的卡片本来就在用
-    `hass.callWS`(例如 `zone/list`), 这条路已经验证可行。
-
-命令:
-  * `leapmotor/trips/list`   → {trips: [摘要…], months: [{month, count, km}…],
-                                store: {tracks_mb, index_mb, limit_mb, months},
-                                stats: {...}, active: 摘要|null, vin}
-    可选窗口: `month="YYYY-MM"`(整月)或 `days=N` + `end`(滚动窗口, 默认锚在现在);
-    都不给 = 全部(兼容旧卡片)。`months` 供卡片的"时间范围 / 月份跳转"控件。
-  * `leapmotor/trips/track`  → {trip: 摘要, points: [[lat, lon, speed, ts], …]}(WGS-84)
-  * `leapmotor/trips/tracks` → {tracks: [{trip: 摘要, points: […]}, …]}(批量, 卡片"叠加"用;
-    `before` 锚点默认现在, 取截至该时刻最近 `limit`(≤50) 段有轨迹的行程, 点在服务端抽稀)
-  * `leapmotor/trips/delete` → {deleted: bool}(需要管理员; 摘要与它的轨迹一起删)
-  * `leapmotor/energy/daily` → {source, days: [{day, km, kwh, eff, kwh_src, drv, ac, oth}],
-                                summary, pending, vin}
-    耗电取**官方 getEC 逐日拆分**(任意窗口, 见 energy_daily.py; 不含驻停/待机),
-    官方缺的日子用本机自记兜底(标 kwh_src:"trip"); 里程优先自记、缺了用云端逐日。
-    pending = 还差几天官方数据(卡片会稍后自动续拉)。
-  * `leapmotor/energy/lastweek` → {week, breakdown: {driver, ac, other, total}, vin}
-    (上周能耗拆分; 按需取(缓存 1 小时), refresh=true 强制重取)
-  * `leapmotor/car3d/info`   → {ready, viewer, model, base_url, model_param, colors, options…}
-    3D 车模的现状(读磁盘, 不联网): 素材是否已装配、车型参数、该车型的车漆色表、
-    以及集成选项里的颜色/背景/自定义外观图。卡片进卡片时先问这个。
-  * `leapmotor/car3d/market-pictures` → {pictures: [{color, url}], actual_color, year, edition}
-    用户切换到 2D 时按指定商城车型配置读取颜色渲染图; 未指定时尝试本车配置。
-  * `leapmotor/car3d/market-catalog` / `market-variants`
-    按需读取商城车型目录及所选车型的年款、能源类型和版本。
-  * `leapmotor/car3d/ensure` → {state, started, info}
-    确保 3D 素材就绪: 没装过就起后台装配任务(最多 3 个只读 GET, 每个 VIN 一次),
-    立即返回; 卡片随后轮询 info 直到 state 变成 ready/error。
+完整轨迹经此接口读取，避免大数组随实体状态反复写入 HA recorder。
 """
 
 from __future__ import annotations
@@ -71,27 +39,14 @@ def async_register(hass: HomeAssistant) -> None:
     if _registered:
         return
     _registered = True
-    websocket_api.async_register_command(hass, ws_vehicles)
-    websocket_api.async_register_command(hass, ws_list)
-    websocket_api.async_register_command(hass, ws_track)
-    websocket_api.async_register_command(hass, ws_tracks)
-    websocket_api.async_register_command(hass, ws_delete)
-    websocket_api.async_register_command(hass, ws_end_trip)
-    websocket_api.async_register_command(hass, ws_energy_daily)
-    websocket_api.async_register_command(hass, ws_energy_lastweek)
-    websocket_api.async_register_command(hass, ws_car3d_info)
-    websocket_api.async_register_command(hass, ws_car3d_market_catalog)
-    websocket_api.async_register_command(hass, ws_car3d_market_variants)
-    websocket_api.async_register_command(hass, ws_car3d_market_pictures)
-    websocket_api.async_register_command(hass, ws_car3d_ensure)
-    websocket_api.async_register_command(hass, ws_charging_history)
-    websocket_api.async_register_command(hass, ws_charging_records_v1)
-    websocket_api.async_register_command(hass, ws_charging_tariff)
-    websocket_api.async_register_command(hass, ws_charging_price)
-    websocket_api.async_register_command(hass, ws_charging_official)
-    websocket_api.async_register_command(hass, ws_charging_official_refresh)
-    for command in (ws_sync_info, ws_sync_vehicles, ws_sync_bootstrap, ws_sync_pull,
-                    ws_sync_observations, ws_sync_records, ws_sync_membership):
+    for command in (
+        ws_vehicles, ws_list, ws_track, ws_tracks, ws_delete, ws_end_trip,
+        ws_energy_daily, ws_energy_lastweek, ws_car3d_info, ws_car3d_market_catalog,
+        ws_car3d_market_variants, ws_car3d_market_pictures, ws_car3d_ensure,
+        ws_charging_history, ws_charging_records_v1, ws_charging_tariff, ws_charging_price,
+        ws_charging_official, ws_charging_official_refresh, ws_sync_info, ws_sync_vehicles,
+        ws_sync_bootstrap, ws_sync_pull, ws_sync_observations, ws_sync_records, ws_sync_membership,
+    ):
         websocket_api.async_register_command(hass, command)
     from .vehicle_tools import register
     register(hass)
@@ -99,7 +54,6 @@ def async_register(hass: HomeAssistant) -> None:
 
 
 def _sync_archive(hass):
-    from .const import DOMAIN
     return hass.data.get(DOMAIN, {}).get("_sync_archive_v1")
 
 
@@ -164,25 +118,19 @@ def _resolve_daily_archive_identity(info: Any, vehicles: Any, requested_vin: str
             or not vin or not str(expected_vehicle_id or "").strip()
             or not isinstance(vehicles, list)):
         raise ValueError("vehicle_unavailable")
-    normalized: list[tuple[str, str, str]] = []
+    by_vin: dict[str, tuple[str, str]] = {}
     for row in vehicles:
         if not isinstance(row, dict):
             raise ValueError("vehicle_conflict")
         row_vin = str(row.get("vin") or "").strip().upper()
         vehicle_id = str(row.get("vehicle_id") or "").strip()
         entry_id = str(row.get("entry_id") or "").strip()
-        if not row_vin or not vehicle_id:
+        if not row_vin or not vehicle_id or row_vin in by_vin:
             raise ValueError("vehicle_conflict")
-        normalized.append((row_vin, vehicle_id, entry_id))
-    vin_counts: dict[str, int] = {}
-    for row_vin, _vehicle_id, _entry_id in normalized:
-        vin_counts[row_vin] = vin_counts.get(row_vin, 0) + 1
-    if len(vin_counts) != len(normalized):
+        by_vin[row_vin] = (vehicle_id, entry_id)
+    if vin not in by_vin:
         raise ValueError("vehicle_conflict")
-    matches = [row for row in normalized if row[0] == vin]
-    if len(matches) != 1 or vin_counts.get(vin) != 1:
-        raise ValueError("vehicle_conflict")
-    _row_vin, vehicle_id, entry_id = matches[0]
+    vehicle_id, entry_id = by_vin[vin]
     if vehicle_id != str(expected_vehicle_id).strip():
         raise ValueError("vehicle_conflict")
     if entry_id and entry_id != str(expected_entry_id or "").strip():
@@ -193,29 +141,18 @@ def _resolve_daily_archive_identity(info: Any, vehicles: Any, requested_vin: str
 
 async def _daily_archive_identity(hass: HomeAssistant, coordinator: Any,
                                   requested_vin: str) -> dict[str, str]:
-    archive = getattr(coordinator, "sync_archive", None)
-    available = getattr(coordinator, "daily_energy_v1_available", None)
-    actual_vin = str(getattr(coordinator, "vin", "") or "").strip().upper()
-    if (not callable(available) or not available() or archive is None
-            or str(requested_vin or "").strip().upper() != actual_vin):
-        raise ValueError("vehicle_conflict")
-    try:
-        info = await hass.async_add_executor_job(archive.run, "info")
-        vehicles = await hass.async_add_executor_job(
-            archive.run, "vehicles", _configured_sync_vehicles(hass))
-    except Exception as err:
-        raise RuntimeError("archive_unavailable") from err
-    return _resolve_daily_archive_identity(
-        info, vehicles, requested_vin,
-        str(getattr(coordinator, "sync_vehicle_id", "") or ""),
-        str(coordinator.entry.entry_id),
-    )
+    return await _archive_identity(hass, coordinator, requested_vin, "daily_energy_v1_available")
 
 
 async def _charging_archive_identity(hass: HomeAssistant, coordinator: Any,
                                      requested_vin: str) -> dict[str, str]:
+    return await _archive_identity(hass, coordinator, requested_vin, "charge_history_v1_available")
+
+
+async def _archive_identity(hass: HomeAssistant, coordinator: Any,
+                            requested_vin: str, capability: str) -> dict[str, str]:
     archive = getattr(coordinator, "sync_archive", None)
-    available = getattr(coordinator, "charge_history_v1_available", None)
+    available = getattr(coordinator, capability, None)
     actual_vin = str(getattr(coordinator, "vin", "") or "").strip().upper()
     if (not callable(available) or not available() or archive is None
             or str(requested_vin or "").strip().upper() != actual_vin):
@@ -240,7 +177,7 @@ async def _sync_call(hass, connection, msg, method, *args):
         return
     try:
         result = await hass.async_add_executor_job(archive.run, method, *args)
-        info = await hass.async_add_executor_job(archive.run, "info")
+        info = result if method == "info" else await hass.async_add_executor_job(archive.run, "info")
         response={"protocol_version": 2 if method=="membership_page" else 1,
                   "source_id": info["source_id"],"dataset_id": info["dataset_id"], **result}
         if method == "info":
@@ -331,36 +268,34 @@ async def ws_sync_membership(hass,connection,msg):
                      msg["record_id"],msg.get("membership_revision"),msg.get("page_token"),msg["limit"])
 
 
-def _recorder(hass: HomeAssistant, msg: dict):
-    try:
-        return getattr(resolve_coordinator(hass, msg), "trips", None)
-    except VehicleSelectionError:
-        return None
-
-
-def _coordinator(hass: HomeAssistant, msg: dict):
+def _coordinator(hass: HomeAssistant, connection, msg: dict):
     try:
         return resolve_coordinator(hass, msg)
-    except VehicleSelectionError:
+    except VehicleSelectionError as err:
+        _send_vehicle_error(connection, msg, err)
         return None
 
 
-def _coordinator_for_device(hass: HomeAssistant, msg: dict):
-    return _coordinator(hass, msg)
+def _recorder(hass: HomeAssistant, connection, msg: dict, name: str):
+    coord = _coordinator(hass, connection, msg)
+    rec = getattr(coord, name, None)
+    if coord is not None and rec is None:
+        labels = {"trips": "行程记录", "charges": "充电记录", "official_charges": "官方充电记录"}
+        connection.send_error(msg["id"], "not_found", f"{labels[name]}尚未就绪")
+    return coord, rec
 
 
 @websocket_api.websocket_command({vol.Required("type"): "leapmotor/vehicles/list"})
 @websocket_api.async_response
 async def ws_vehicles(hass: HomeAssistant, connection, msg: dict) -> None:
     loaded = coordinators(hass)
-    loaded_by_id = loaded
     devices = dr.async_get(hass)
     entities = er.async_get(hass)
     result = []
     for entry in hass.config_entries.async_entries(DOMAIN):
         data = entry.data
         vin = str(data.get("vin") or data.get("car_vin") or "")
-        coordinator = loaded_by_id.get(entry.entry_id)
+        coordinator = loaded.get(entry.entry_id)
         device = registered_device(devices, entry)
         tracker = ""
         if device is not None:
@@ -381,19 +316,14 @@ async def ws_vehicles(hass: HomeAssistant, connection, msg: dict) -> None:
     connection.send_result(msg["id"], {"vehicles": result})
 
 
-def _send_vehicle_error(hass: HomeAssistant, connection, msg: dict) -> None:
-    try:
-        resolve_coordinator(hass, msg)
-    except VehicleSelectionError as err:
-        key = str(err) if str(err) in ("vehicle_required", "vehicle_conflict") else "vehicle_unavailable"
-        messages = {
-            "vehicle_required": "配置了多辆车，请先为卡片选择车辆",
-            "vehicle_conflict": "请求中的车辆标识不一致",
-            "vehicle_unavailable": "所选车辆尚未加载或不可用",
-        }
-        connection.send_error(msg["id"], key, messages[key])
-    else:
-        connection.send_error(msg["id"], "vehicle_unavailable", "所选车辆尚未加载或不可用")
+def _send_vehicle_error(connection, msg: dict, err: VehicleSelectionError) -> None:
+    messages = {
+        "vehicle_required": "配置了多辆车，请先为卡片选择车辆",
+        "vehicle_conflict": "请求中的车辆标识不一致",
+        "vehicle_unavailable": "所选车辆尚未加载或不可用",
+    }
+    key = str(err) if str(err) in messages else "vehicle_unavailable"
+    connection.send_error(msg["id"], key, messages[key])
 
 
 @websocket_api.websocket_command({
@@ -403,13 +333,8 @@ def _send_vehicle_error(hass: HomeAssistant, connection, msg: dict) -> None:
 })
 @websocket_api.async_response
 async def ws_charging_history(hass: HomeAssistant, connection, msg: dict) -> None:
-    coord = _coordinator(hass, msg)
-    if coord is None:
-        _send_vehicle_error(hass, connection, msg)
-        return
-    rec = getattr(coord, "charges", None)
+    coord, rec = _recorder(hass, connection, msg, "charges")
     if rec is None:
-        connection.send_error(msg["id"], "not_found", "充电记录尚未就绪")
         return
     rec.expire(time.time())
     body = rec.view(int(msg["days"]))
@@ -448,9 +373,8 @@ async def ws_charging_history(hass: HomeAssistant, connection, msg: dict) -> Non
 @websocket_api.require_admin
 @websocket_api.async_response
 async def ws_charging_records_v1(hass: HomeAssistant, connection, msg: dict) -> None:
-    coord = _coordinator(hass, msg)
+    coord = _coordinator(hass, connection, msg)
     if coord is None:
-        _send_vehicle_error(hass, connection, msg)
         return
     index = getattr(coord, "charge_history_index", None)
     recorder = getattr(coord, "charges", None)
@@ -503,13 +427,8 @@ async def ws_charging_records_v1(hass: HomeAssistant, connection, msg: dict) -> 
 @websocket_api.require_admin
 @websocket_api.async_response
 async def ws_charging_tariff(hass: HomeAssistant, connection, msg: dict) -> None:
-    coord = _coordinator(hass, msg)
-    if coord is None:
-        _send_vehicle_error(hass, connection, msg)
-        return
-    rec = getattr(coord, "charges", None)
+    coord, rec = _recorder(hass, connection, msg, "charges")
     if rec is None:
-        connection.send_error(msg["id"], "not_found", "充电记录尚未就绪")
         return
     try:
         tariff = await rec.set_tariff(msg["tariff"])
@@ -532,13 +451,8 @@ async def ws_charging_tariff(hass: HomeAssistant, connection, msg: dict) -> None
 @websocket_api.require_admin
 @websocket_api.async_response
 async def ws_charging_price(hass: HomeAssistant, connection, msg: dict) -> None:
-    coord = _coordinator(hass, msg)
-    if coord is None:
-        _send_vehicle_error(hass, connection, msg)
-        return
-    rec = getattr(coord, "charges", None)
+    coord, rec = _recorder(hass, connection, msg, "charges")
     if rec is None:
-        connection.send_error(msg["id"],"not_found","充电记录尚未就绪")
         return
     try:await rec.set_session_price(msg["session_id"],msg["mode"],msg.get("value"))
     except ValueError as err:connection.send_error(msg["id"],"invalid_price",str(err));return
@@ -554,13 +468,8 @@ async def ws_charging_price(hass: HomeAssistant, connection, msg: dict) -> None:
 @websocket_api.async_response
 async def ws_charging_official(hass: HomeAssistant, connection, msg: dict) -> None:
     """官方充电记录缓存(逐笔明细 + 年度统计)只读视图。"""
-    coord = _coordinator(hass, msg)
-    if coord is None:
-        _send_vehicle_error(hass, connection, msg)
-        return
-    store = getattr(coord, "official_charges", None)
+    coord, store = _recorder(hass, connection, msg, "official_charges")
     if store is None:
-        connection.send_error(msg["id"], "not_found", "官方充电记录尚未就绪")
         return
     connection.send_result(msg["id"], {**store.view(), "vin": coord.vin,
                                         "entry_id": coord.entry.entry_id})
@@ -574,13 +483,8 @@ async def ws_charging_official(hass: HomeAssistant, connection, msg: dict) -> No
 @websocket_api.async_response
 async def ws_charging_official_refresh(hass: HomeAssistant, connection, msg: dict) -> None:
     """强制同步一次官方充电记录(调试/首次接入用)。"""
-    coord = _coordinator(hass, msg)
-    if coord is None:
-        _send_vehicle_error(hass, connection, msg)
-        return
-    store = getattr(coord, "official_charges", None)
+    coord, store = _recorder(hass, connection, msg, "official_charges")
     if store is None:
-        connection.send_error(msg["id"], "not_found", "官方充电记录尚未就绪")
         return
     try:
         result = await coord.async_sync_official_charges(force=True)
@@ -596,29 +500,23 @@ async def ws_charging_official_refresh(hass: HomeAssistant, connection, msg: dic
     vol.Required("type"): "leapmotor/trips/list",
     **VEHICLE_SELECTOR_SCHEMA,
     vol.Optional("limit", default=200): vol.All(int, vol.Range(min=1, max=2000)),
-    # 视图窗口二选一: month="YYYY-MM"(整月跳转) 或 days=N(+end 锚点, 默认现在) —— 滚动窗口。
-    # 都不给 = 全部(老卡片的兼容路径)。
+    # 按月或按天数和截止时间筛选，旧版卡片省略窗口时使用全部记录。
     vol.Optional("month"): vol.Match(r"^\d{4}-\d{2}$"),
     vol.Optional("days"): vol.All(int, vol.Range(min=1, max=3650)),
     vol.Optional("end"): vol.Coerce(float),
 })
 @websocket_api.async_response
 async def ws_list(hass: HomeAssistant, connection, msg: dict) -> None:
-    coord = _coordinator(hass, msg)
-    rec = getattr(coord, "trips", None)
+    coord, rec = _recorder(hass, connection, msg, "trips")
     if rec is None:
-        if coord is None:
-            _send_vehicle_error(hass, connection, msg)
-        else:
-            connection.send_error(msg["id"], "not_found", "行程记录尚未就绪")
         return
     connection.send_result(msg["id"], {
         "vin": rec.vin,
         "entry_id": coord.entry.entry_id,
         "trips": rec.list_trips(int(msg["limit"]), month=msg.get("month"),
                                 days=msg.get("days"), end=msg.get("end")),
-        "months": rec.months_index(),            # 有数据的月份(新→旧): 卡片月份跳转用
-        "store": await rec.async_store_usage(),  # 轨迹/摘要占用(带缓存): 卡片底部小字用
+        "months": rec.months_index(),
+        "store": await rec.async_store_usage(),
         "stats": rec.stats(),
         "active": rec.active.summary() if rec.active is not None else None,
         "can_end_trip": bool(getattr(getattr(connection, "user", None), "is_admin", False)
@@ -636,13 +534,8 @@ async def ws_list(hass: HomeAssistant, connection, msg: dict) -> None:
 })
 @websocket_api.async_response
 async def ws_track(hass: HomeAssistant, connection, msg: dict) -> None:
-    coord = _coordinator(hass, msg)
-    rec = getattr(coord, "trips", None)
+    coord, rec = _recorder(hass, connection, msg, "trips")
     if rec is None:
-        if coord is None:
-            _send_vehicle_error(hass, connection, msg)
-        else:
-            connection.send_error(msg["id"], "not_found", "行程记录尚未就绪")
         return
     trip = rec.get(msg["trip_id"])
     if trip is None:
@@ -665,19 +558,9 @@ async def ws_track(hass: HomeAssistant, connection, msg: dict) -> None:
 })
 @websocket_api.async_response
 async def ws_tracks(hass: HomeAssistant, connection, msg: dict) -> None:
-    """批量取轨迹(卡片"叠加最近 N 段"用)。
-
-    取**截至 `before`**(默认现在)的最近 N 段**有轨迹**的行程, 与列表当前显示哪个月无关 ——
-    月初看当月时叠加照样能取到上个月的轨迹。点已在服务端抽稀(默认 400 点/段),
-    比"逐段拉全量再由前端裁剪"省一个数量级的流量。
-    """
-    coord = _coordinator(hass, msg)
-    rec = getattr(coord, "trips", None)
+    """按截止时间取最近有轨迹的行程并抽稀，不受列表月份限制。"""
+    coord, rec = _recorder(hass, connection, msg, "trips")
     if rec is None:
-        if coord is None:
-            _send_vehicle_error(hass, connection, msg)
-        else:
-            connection.send_error(msg["id"], "not_found", "行程记录尚未就绪")
         return
     tracks = await rec.tracks_for(before=msg.get("before"), limit=int(msg["limit"]),
                                   max_points=int(msg["max_points"]))
@@ -692,16 +575,11 @@ async def ws_tracks(hass: HomeAssistant, connection, msg: dict) -> None:
 @websocket_api.require_admin
 @websocket_api.async_response
 async def ws_delete(hass: HomeAssistant, connection, msg: dict) -> None:
-    coord = _coordinator(hass, msg)
-    rec = getattr(coord, "trips", None)
+    coord, rec = _recorder(hass, connection, msg, "trips")
     if rec is None:
-        if coord is None:
-            _send_vehicle_error(hass, connection, msg)
-        else:
-            connection.send_error(msg["id"], "not_found", "行程记录尚未就绪")
         return
     if rec.vin != coord.vin:
-        _send_vehicle_error(hass, connection, msg)
+        _send_vehicle_error(connection, msg, VehicleSelectionError("vehicle_unavailable"))
         return
     try:
         deleted = await rec.delete(msg["trip_id"], archive=getattr(coord, "sync_archive", None),
@@ -724,9 +602,8 @@ async def ws_delete(hass: HomeAssistant, connection, msg: dict) -> None:
 @websocket_api.require_admin
 @websocket_api.async_response
 async def ws_end_trip(hass: HomeAssistant, connection, msg: dict) -> None:
-    coord = _coordinator(hass, msg)
+    coord = _coordinator(hass, connection, msg)
     if coord is None:
-        _send_vehicle_error(hass, connection, msg)
         return
     try:
         ended = await coord.async_end_trip(msg["trip_id"])
@@ -743,14 +620,9 @@ async def ws_end_trip(hass: HomeAssistant, connection, msg: dict) -> None:
 })
 @websocket_api.async_response
 async def ws_energy_lastweek(hass: HomeAssistant, connection, msg: dict) -> None:
-    """上周能耗拆分(驱动/空调/其它)。
-
-    按需取: 协调器里有 1 小时缓存, 窗口翻篇(周一)自动失效; `refresh=true` 强制重取
-    (卡片右上角刷新按钮)。拿不到时 `breakdown` 为 None —— 卡片显示"稍后重试"。
-    """
-    coord = _coordinator(hass, msg)
+    """上周能耗跨周自动失效，refresh 可强制更新。未获取到时 breakdown 为 None。"""
+    coord = _coordinator(hass, connection, msg)
     if coord is None:
-        _send_vehicle_error(hass, connection, msg)
         return
     if getattr(coord, "trips", None) is None:
         connection.send_error(msg["id"], "not_found", "没有可用的车辆会话")
@@ -771,7 +643,6 @@ async def ws_energy_lastweek(hass: HomeAssistant, connection, msg: dict) -> None
     connection.send_result(msg["id"], out)
 
 
-# 逐日里程/能耗: 取数全部在协调器(官方 getEC 缓存 + 自记兜底 + 补拉), 这里只做薄壳。
 @websocket_api.websocket_command({
     vol.Required("type"): "leapmotor/energy/daily",
     **VEHICLE_SELECTOR_SCHEMA,
@@ -779,15 +650,9 @@ async def ws_energy_lastweek(hass: HomeAssistant, connection, msg: dict) -> None
 })
 @websocket_api.async_response
 async def ws_energy_daily(hass: HomeAssistant, connection, msg: dict) -> None:
-    """逐日里程/能耗(绘图用)。
-
-    数据源: 官方 getEC 逐日拆分(驱动/空调/其它, **不含驻停**; 见 energy_daily.py 的说明)
-    为主; 官方缺的日子用本机自记行程兜底(标 kwh_src:"trip")。里程优先自记行程、缺了
-    退回云端逐日里程。`pending` 是还差几天官方数据 —— 卡片会稍后自动续拉(分批取数)。
-    """
-    coord = _coordinator(hass, msg)
+    """逐日里程与能耗。pending 表示仍需分批补取的官方数据天数。"""
+    coord = _coordinator(hass, connection, msg)
     if coord is None:
-        _send_vehicle_error(hass, connection, msg)
         return
     if getattr(coord, "trips", None) is None:
         connection.send_error(msg["id"], "not_found", "没有可用的车辆会话")
@@ -847,17 +712,15 @@ async def ws_energy_daily(hass: HomeAssistant, connection, msg: dict) -> None:
     connection.send_result(msg["id"], response)
 
 
-# 3D 车模: 现状(读磁盘) / 确保素材就绪(按需装配, 后台跑)。
 @websocket_api.websocket_command({
     vol.Required("type"): "leapmotor/car3d/info",
     **VEHICLE_SELECTOR_SCHEMA,
 })
 @websocket_api.async_response
 async def ws_car3d_info(hass: HomeAssistant, connection, msg: dict) -> None:
-    """3D 车模现状(不联网): 素材是否就绪、车型参数、车漆色表、集成选项。"""
-    coord = _coordinator(hass, msg)
+    """只读本地车模状态与选项，不发起网络请求。"""
+    coord = _coordinator(hass, connection, msg)
     if coord is None:
-        _send_vehicle_error(hass, connection, msg)
         return
     connection.send_result(msg["id"], await car3d.async_info(hass, coord))
 
@@ -931,18 +794,18 @@ async def ws_car3d_market_pictures(hass: HomeAssistant, connection, msg: dict) -
             })
         return
 
-    coord = _coordinator_for_device(hass, msg)
-    if coord is None:
+    try:
+        coord = resolve_coordinator(hass, msg)
+    except VehicleSelectionError as err:
         try:
-            _send_vehicle_error(hass, connection, msg)
+            _send_vehicle_error(connection, msg, err)
         except Exception:
             connection.send_result(msg["id"], {"pictures": [], "error": "没有匹配的车辆会话"})
         return
     try:
         info = await car3d.async_info(hass, coord)
         param = info.get("model_param") or {}
-        # 2D-only 车型可能没有本地 3D manifest。用户手动选择 2D 时只读一次车型参数,
-        # 不下载查看器或模型素材, 后续商城检索严格限定同年款和版本。
+        # 纯 2D 车型可能缺少本地清单，只查询年款和版本，不下载 3D 素材。
         if not param:
             params = car3d.asset_params(coord.client, coord.vin)
             response = await hass.async_add_executor_job(functools.partial(
@@ -994,10 +857,9 @@ async def ws_car3d_market_pictures(hass: HomeAssistant, connection, msg: dict) -
 })
 @websocket_api.async_response
 async def ws_car3d_ensure(hass: HomeAssistant, connection, msg: dict) -> None:
-    """确保 3D 素材就绪(只读 GET; 每个 VIN 只下一次)。卡片轮询 info 看进度。"""
-    coord = _coordinator(hass, msg)
+    """启动后台装配，卡片轮询 info 获取进度。"""
+    coord = _coordinator(hass, connection, msg)
     if coord is None:
-        _send_vehicle_error(hass, connection, msg)
         return
     res = await car3d.async_ensure(hass, coord, force=bool(msg.get("force")))
     connection.send_result(msg["id"], {**res, "info": await car3d.async_info(hass, coord)})

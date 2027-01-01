@@ -525,6 +525,7 @@ async def test_phone_completion_http_keeps_the_original_code_and_only_a_known_re
     token = (await pair(client, rt, ["state", "bluetooth", "control"], ref=ref))["token"]
     for code, field, status, expected in [
         ("delivery_unknown", "result", 502, {"code": "delivery_unknown", "reason": "bluetooth_signature"}),
+        ("bluetooth_not_sent", None, 503, {"code": "bluetooth_not_sent"}),
         ("delivery_unknown", "private-upstream-detail", 502, {"code": "delivery_unknown"}),
         ("conflict", "result", 409, {"code": "conflict"}),
     ]:

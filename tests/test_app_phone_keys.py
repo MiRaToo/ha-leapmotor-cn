@@ -73,7 +73,8 @@ class Provider:
             raise AppError(self.problem)
         return object()
 
-    async def enroll(self, host, vehicle, prepared):
+    async def enroll(self, host, vehicle, prepared, *, before_send, recovery):
+        await before_send()
         self.calls.append("synchronize")
         self.on_send()
         if self.problem:
@@ -263,7 +264,8 @@ def test_signature_indication_is_read_only_recoverable_after_restart(tmp_path):
     async def run():
         lab = Lab(tmp_path)
 
-        async def rejected(*_):
+        async def rejected(*_, before_send, recovery):
+            await before_send()
             lab.provider.calls.append("synchronize")
             cloud._success({"result": "39", "status": 200, "message": "sensitive"}, submitted=True)
 
@@ -373,7 +375,8 @@ def test_optional_vehicle_hints_only_in_sealed_activation(tmp_path):
         lab = Lab(tmp_path)
         profile = {"protocolMinor": 9, "calibration": "69;1.00;04;21"}
 
-        async def enroll(*args):
+        async def enroll(*args, before_send, recovery):
+            await before_send()
             return dict(profile, only_a_fixture="synthetic-data-not-a-key")
 
         lab.provider.enroll = enroll

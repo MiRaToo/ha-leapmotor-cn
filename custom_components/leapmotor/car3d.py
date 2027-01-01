@@ -1,15 +1,4 @@
-"""3D 车模: 素材懒装配 + 本地缓存 + 静态服务。
-
-素材 = **通用查看器包**(约 5 MB, 所有车型共用一份) + **本车模型包**(约 10 MB, 按车型+年份)。
-两者都由云端按 VIN 下发, 用户点击下载时装配一次, 落到
-`config/leapmotor-car3d/`, 之后完全本地复用(离线可用)。
-落盘目录同时挂到集成的静态路径 `/leapmotor-card/car3d/`, 卡片的 iframe 直接加载其中的
-包装页 `view.html`(逻辑见 `www/car3d/view.js`)负责初始化、取景、背景、车漆与车辆状态回显,
-云端素材保持原样。
-
-请求与风控: 正常装配 3 个只读 GET，空响应回退时最多 4 个，每车装配后本地复用;
-失败不自动重试(留冷却期, 由用户手动再试); 全程不涉及任何车控指令。
-"""
+"""按 VIN 缓存 3D 查看器与车型模型，只读下载，失败后进入冷却期。"""
 
 from __future__ import annotations
 
@@ -27,20 +16,12 @@ from pathlib import Path
 from threading import RLock
 from typing import TYPE_CHECKING, Any, Callable
 
-if TYPE_CHECKING:                     # 只为类型标注: 本模块的核心逻辑要能离线单测(见 tests/)
+if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
 
 
 class AssetError(RuntimeError):
-    """素材装配失败 —— 短中文说法给人看, `detail` 留给日志/诊断文件远程定位。
-
-    为什么分开: 卡片状态行只放得下一句话(会被截断), 而"云端到底回了什么"是我们
-    远程判断车主问题的唯一线索(有车主反馈过 3dkey 异常 / "file is not a zip")。
-
-    `unsupported=True` = **不是失败, 是这辆车云端就没有 3D 素材**(云端用 `modelType`
-    声明: 3=有 3D / 2=只有 2D 素材 / 1=没有车模素材 —— 取自 App 的分支, 见 MODEL_TYPE_*)。
-    这种情况不该反复重试, 也不该让车主以为是自己网络的问题。
-    """
+    """卡片显示简短消息，detail 保存诊断信息，unsupported 区分素材不可用和请求失败。"""
 
     def __init__(self, message: str, detail: str = "", unsupported: bool = False,
                  model_type: Any = None) -> None:
@@ -50,35 +31,19 @@ class AssetError(RuntimeError):
         self.model_type = model_type
 
 
-# 云端在 `3d/key` 的 data 里用 modelType 声明**这次给什么素材**(官方 App 就是照它分支的):
-#   3 = 下发 3D 车模 / 2 = 只给 2D(App 静默回退 2D, 不报错) / 1 = 没有车模素材
-# ⚠️ modelType=2 **不等于**"这辆车没有 3D": 车主已证实 C11 在官方 App 里是有 3D 的。
-#    它的成因**未验证/存疑**(可能是按客户端声明降级, 也可能与车型或素材包状态有关) ——
-#    所以只陈述"这次拿到了什么", 并把请求参数与响应形状一起记下来(见 asset_params())。
+# modelType 仅描述本次下发的素材，收到 2D 时仍可能支持 3D。
 MODEL_TYPE_3D = 3
 MODEL_TYPE_2D = 2
 MODEL_TYPE_NONE = 1
 MAX_ZIP_BYTES = 32 * 1024 * 1024        # 解开网关 gzip 后仍执行下载包上限
 MAX_EXTRACTED_BYTES = 128 * 1024 * 1024  # 每个包解压到磁盘的文件总大小
 
-# 素材接口的 `osVersion` 参数: 官方 App 每次请求都带, 填的是自己渲染内核的版本
-# (`WebView.getCurrentWebViewPackage().versionName`, 并与内置内核取较大者)。
-# ⚠️ **存疑(未验证)**: 云端是否拿它决定给不给 3D —— **不知道**。车主判断"与渲染内核无关",
-#    我们也没有任何证据能证实或证伪。所以带它**只因为"要与 App 的请求形状一致"**
-#    (App 每次都发, 少一项就不是官方请求形状), 不基于任何因果假设。
-#    最坏情况已兜住: `fetch_key3d` 在"什么都没拿到"时会退回只发 vin 的旧写法。
-# 值按现代内核版本上报(HA 前端本来跑在现代浏览器内核上, 不算虚报能力)。
+# osVersion 与 deviceID 用于匹配官方 App 请求形状；其是否影响云端响应尚未验证。
 APP_WEBVIEW_VERSION = "120.0.6099.230"
 
 
 def asset_params(client: Any, vin: str) -> dict[str, str]:
-    """3D 素材接口的请求参数 —— 与官方 App **逐字段一致**: `deviceID + vin + osVersion`。
-
-    App 里这三项是固定的(见 `CarViewModel` 的 `getModelKey` 一系调用), 我们此前只发 `vin`。
-    对齐的理由是"请求形状应当与官方客户端一致", **不是**"确定 osVersion 会影响结果"
-    —— 这一点存疑且未验证(见上方常量说明)。`deviceID` 从会话取; `fetch_key3d` 负责在
-    带全参数拿不到内容时退回只发 vin, 因此对齐不会让任何车型比改动前更差。
-    """
+    """按官方 App 的格式构造参数，设备标识来自当前会话。"""
     s = getattr(client, "session", None)
     params = {"vin": vin, "osVersion": APP_WEBVIEW_VERSION}
     device_id = str(getattr(s, "device_id", "") or "")
@@ -88,28 +53,27 @@ def asset_params(client: Any, vin: str) -> dict[str, str]:
 
 
 def _domain() -> str:
-    """集成 domain(延迟导入 —— 本模块的纯逻辑要能被 tests/ 直接 import, 不引 HA)."""
+    """延迟导入以支持脱离 HA 的离线诊断。"""
     from .const import DOMAIN
     return DOMAIN
 
+
 log = logging.getLogger(__name__)
 
-DIR_NAME = "leapmotor-car3d"          # config/ 下的落盘目录
+DIR_NAME = "leapmotor-car3d"
 URL_DIR = "car3d"                     # 静态路径后缀: /leapmotor-card/car3d/
 ASSET_VERSION = 14                    # 包装页版本: 变了只重铺包装页, 模型不重下
 WRAPPER_FILES = ("view.html", "view.js", "textures/skybox_night_starry.jpg")
 MODEL_PARAM_FIELDS = ("carType", "year", "carTypeCode", "colorCode", "roofColor",
                       "seat", "sdkVersion", "theme", "alias")
-VIEWER_MARK = "index.js"              # 查看器包落盘的标志文件
+VIEWER_MARK = "index.js"
 MANIFEST_NAME = "manifest.json"
 _MANIFEST_LOCK = RLock()
 THROTTLE_SECONDS = 3                  # 两个素材包之间的请求间隔
-COOLDOWN_SECONDS = 900                # 装配失败后的冷却时间(期间不再自动尝试)
+COOLDOWN_SECONDS = 900
 
 
-# ── 路径与状态(纯文件系统, 便于离线单测) ──────────────────────────
 def root(hass: HomeAssistant) -> Path:
-    """落盘目录(与 cards 一样: 集成自带的静态路径直接映射这个目录)。"""
     return Path(hass.config.path(DIR_NAME))
 
 
@@ -145,16 +109,12 @@ def _profile_root_sync(legacy: Path, fingerprint: str, single_entry: bool) -> Pa
 
 
 def wrapper_src() -> Path:
-    """包装页与星空贴纸的**源**目录(集成自带, 装配时复制进落盘目录)。"""
+    """返回集成自带的包装页和贴图目录。"""
     return Path(__file__).parent / "www" / "car3d"
 
 
 def model_prefix(car_type: str, year: Any, car_type_code: str = "") -> str:
-    """模型包的实际目录与前缀；保留接口车型名，由版型解析资源别名。
-
-    B05 包同时带 Lafa5 与 Lafa5Ultra，官方查看器按版型里的 Ultra 分支选择。
-    后端检查和色表读取必须使用同一规则，不能取包里的第一个模型目录。
-    """
+    """B05 包含 Lafa5 和 Lafa5Ultra，模型检查和色表读取须按同一版型规则选择目录。"""
     if car_type == "B05":
         car_type = "Lafa5Ultra" if "ultra" in str(car_type_code or "").lower() else "Lafa5"
     return f"{car_type}_{year}"
@@ -165,7 +125,6 @@ def viewer_ready(base: Path) -> bool:
 
 
 def model_ready(base: Path, car_type: str, year: Any, car_type_code: str = "") -> bool:
-    """模型包是否已落盘(只要目录里有 `*_car.fbx` 就算完整 —— 低模/整车模任一即可)。"""
     if not car_type:
         return False
     sub = base / model_prefix(car_type, year, car_type_code)
@@ -194,12 +153,7 @@ def write_manifest(base: Path, data: dict) -> None:
 
 
 def note_unsupported(base: Path, model_type: Any, reason: str) -> None:
-    """把"云端没有这辆车的 3D 素材"记进 manifest —— 卡片下次打开直接看到说明。
-
-    为什么值得落盘: 云端按 VIN 决定给不给 3D 素材(车型差异只体现在响应里, 见 envelope()),
-    这类车重试多少次都一样; 记下来就不会每次打开卡片都重试一遍、也不会让车主以为是自己的
-    网络问题。真要重试(比如云端后来补了素材)仍然可以手动点"下载"。
-    """
+    """在清单中记录云端明确无车模的结果，避免每次打开卡片都重新下载。"""
     man = read_manifest(base)
     man["unsupported"] = {"model_type": model_type, "reason": reason,
                           "checked_at": time.time()}
@@ -207,7 +161,7 @@ def note_unsupported(base: Path, model_type: Any, reason: str) -> None:
 
 
 def status(base: Path) -> dict:
-    """不联网的现状: 查看器/模型是否就绪 + 已落盘的车型 + 包装页版本。"""
+    """只读取本地状态，不访问云端。"""
     man = read_manifest(base)
     model = man.get("model") or {}
     car_type, year = model.get("car_type") or "", model.get("year")
@@ -239,19 +193,13 @@ def model_preloads(base: Path, car_type: str, year: Any, param: dict) -> list[st
 
 
 def ready(base: Path) -> bool:
-    """能不能用 3D: **只看查看器与模型在不在**(包装页是集成setup时铺的本地文件, 不算条件)。"""
+    """就绪状态仅取决于查看器和模型，包装页可独立升级。"""
     st = status(base)
     return bool(st["viewer"] and st["model"])
 
 
-# ── 车型车漆色表(模型包里自带 CarPaintConfig.csv) ────────────────────
 def parse_paint_colors(csv_text: str) -> list[dict]:
-    """解析 `CarPaintConfig.csv` → 可选车漆列表。
-
-    只取 `id_TSP` 非空的行: 那才是云端按 VIN 会下发的颜色码(`modelParam.colorCode`
-    用的就是这一列), 空行的颜色在 App 里也不可选。
-    列: `id,Desc,id_TSP,ColorValue,BlendColor,...`(见模型包)。
-    """
+    """只保留 id_TSP 非空的车漆，云端 colorCode 使用这一列。"""
     out: list[dict] = []
     lines = [ln for ln in str(csv_text or "").replace("\r\n", "\n").split("\n") if ln.strip()]
     if not lines:
@@ -277,7 +225,7 @@ def parse_paint_colors(csv_text: str) -> list[dict]:
 
 
 def colors_of(base: Path, car_type: str, year: Any, car_type_code: str = "") -> list[dict]:
-    """从模型包里读该车型的车漆色表(读不到就返回空表 —— 卡片此时只显示"自动")。"""
+    """色表不可用时返回空列表，卡片仅显示自动选色。"""
     if not car_type:
         return []
     sub = base / model_prefix(car_type, year, car_type_code)
@@ -289,7 +237,7 @@ def colors_of(base: Path, car_type: str, year: Any, car_type_code: str = "") -> 
     return []
 
 
-# ── 装配(阻塞; 调用方放进 executor) ────────────────────────────────
+# 阻塞式装配；调用方放进 executor。
 def safe_extract(zip_bytes: bytes, dest: Path) -> int:
     """解压到 dest, 拒绝越界条目(绝对路径 / `..`)与符号链接。返回文件数。"""
     dest.mkdir(parents=True, exist_ok=True)
@@ -358,13 +306,8 @@ def prepare_static_assets(base: Path) -> None:
 
 
 def install_wrapper(base: Path, src: Path, version: int | None = None) -> list[str]:
-    """把包装页与星空贴图铺进落盘目录(版本一致且文件在就跳过)。
-
-    铺完就地更新 manifest 里的 `asset_version` —— 这些是纯本地文件(几 KB),
-    升级它们**不该**让素材"变回未就绪"(那会让卡片退回下载按钮): 只要查看器与模型在,
-    就仍然是 ready, 包装页由集成在 setup 时顺手刷新。
-    """
-    version = ASSET_VERSION if version is None else version      # 取当前值(便于热改/单测)
+    """就地升级包装页和贴图，保留已下载的查看器和车型模型。"""
+    version = ASSET_VERSION if version is None else version
     base.mkdir(parents=True, exist_ok=True)
     prepare_static_assets(base)
     man = read_manifest(base)
@@ -388,10 +331,7 @@ def install_wrapper(base: Path, src: Path, version: int | None = None) -> list[s
 
 
 def _oss_dir(url: Any) -> str:
-    """素材直链的**目录段**(carModel3D / carModelPicture)—— 云端给的是 3D 还是 2D 素材。
-
-    只留目录名: 直链带 Expires/Signature, 不进日志/报告。
-    """
+    """仅提取素材目录名，避免将含签名的完整地址写入报告。"""
     s = str(url or "")
     if not s:
         return ""
@@ -403,7 +343,7 @@ def _oss_dir(url: Any) -> str:
 
 
 def _key_shape(value: Any) -> Any:
-    """素材 key 的"形状"(可以转发的诊断粒度): 长度 + 前 6 位, 不留完整 key。"""
+    """诊断中只保留密钥长度和前缀。"""
     s = str(value or "")
     if not s:
         return None
@@ -411,7 +351,6 @@ def _key_shape(value: Any) -> Any:
 
 
 def zip_summary(blob: bytes) -> dict:
-    """zip 的条目统计(探针用): 是不是有效 zip、有多少条目、前几十个名字。"""
     try:
         with zipfile.ZipFile(BytesIO(blob)) as zf:
             names = zf.namelist()
@@ -430,12 +369,7 @@ def _write_report(dest: Path, report: dict) -> Path:
 
 
 def _extract_package(client: Any, vin: str, base: Path, key: str, what: str) -> None:
-    """取一个素材包并解压; 失败时把 HTTP 响应形状一起挂进 detail(诊断用)。
-
-    响应形状来自 `client.last_asset_meta`(见 api_client._asset_meta): 状态码 / 内容类型 /
-    字节数 / 头部片段 —— 车主反馈的"下载失败"里, 靠这几项区分风控页 / 网关错误页 /
-    登录页 / 换了格式。
-    """
+    """下载并解压素材，失败时附带响应元数据。"""
     blob = client.fetch_asset_zip(vin, key)
     if hit := _package_risk(blob):
         raise AssetError(hit, detail=f"{what}: 风控响应, 已停止下载")
@@ -473,17 +407,12 @@ def probe_extra(*, integration_version: str = "", car_type: str = "", sub_versio
                 vin_fingerprint: str = "", ready: bool = False, status: dict | None = None,
                 state: dict | None = None, energy_pref: str = "", latched: bool = False,
                 signals: dict | None = None) -> dict:
-    """组装探针报告里"集成侧"的那部分(HA 层把值取好传进来 —— 这里保持无 HA 依赖)。
-
-    为什么要单独一个函数: 车主反馈的两类问题(3D 素材 / 增程判定)都**按车型而不同**,
-    报告要把"我们这边的状态与判据"和"云端回了什么"放在一起才能对照着看 ——
-    而这些取值逻辑(尤其增程判定链路)必须能离线单测, 不能只活在 service handler 里。
-    """
-    from .api import is_reev, reev_ranges          # 延迟相对导入(本模块要能离线单测)
+    """汇总本地车模状态和增程判定依据，供诊断报告与云端结果对照。"""
+    from .api import is_reev, reev_ranges
 
     sig = dict(signals or {})
     stat = dict(status or {})
-    for noisy in ("colors", "dir"):                # 色表很长/本机路径, 与故障无关
+    for noisy in ("colors", "dir"):
         stat.pop(noisy, None)
     return {
         "integration_version": str(integration_version or ""),
@@ -497,7 +426,6 @@ def probe_extra(*, integration_version: str = "", car_type: str = "", sub_versio
             "last_error": (state or {}).get("error") or "",
             "last_error_detail": (state or {}).get("detail") or "",
         },
-        # 增程判定链路: 选项 → 是否记住 → 当前帧判据 → 三组续航值(车型差异多发在这里)
         "reev": {
             "pref": str(energy_pref or ""),
             "latched": bool(latched),
@@ -510,19 +438,9 @@ def probe_extra(*, integration_version: str = "", car_type: str = "", sub_versio
 def probe_sync(client: Any, vin: str, dest: Path, *, extra: dict | None = None,
                deep: bool = False, variants: bool = True,
                sleeper: Callable[[float], None] = time.sleep) -> dict:
-    """深度检查"这辆车的 3D 素材链路", 并生成可转发的报告。
+    """只读检查 3D 和 2D 素材，命中风控立即停止。
 
-    为什么需要它: 3D 素材的两类失败("3dkey 响应异常" / "file is not a zip")只在**个别
-    车型**上出现, 本地无法复现(素材按 VIN 由服务端推导, 拿不到那辆车的帧)。与其猜,
-    不如把"云端到底回了什么"一次记清楚。
-
-    只读、带节流、命中风控即停(不重试):
-      ① `3d/key` → 完整响应形状 + 车型参数(素材 key 只留长度与前缀);
-      ② 每个素材包 → 状态码 / 内容类型 / 字节数 / 头部片段 + 是不是 zip;
-         `deep=True` 时整包下载并列出条目, **不是有效 zip 的包存下来**(便于直接看内容);
-      ③ `carpicture/key`(2D 外观图)→ 只看响应形状, 判断该车在云端有没有 2D 素材。
-
-    报告写到 dest 下的 `car3d_diag_<时间>.json`(**不写 VIN、不写完整 key**)。
+    深度检查会保存异常包。JSON 报告省略 VIN 和完整素材密钥。
     """
     dest.mkdir(parents=True, exist_ok=True)
     report: dict[str, Any] = {
@@ -533,7 +451,6 @@ def probe_sync(client: Any, vin: str, dest: Path, *, extra: dict | None = None,
         **(extra or {}),
     }
 
-    # ① 3D key(与官方 App 一致的参数集: deviceID + vin + osVersion)
     params = asset_params(client, vin)
     key3d = client.car_call("v3/api/carpicture/3d/key", params, method="GET")
     report["requests"] += 1
@@ -541,9 +458,7 @@ def probe_sync(client: Any, vin: str, dest: Path, *, extra: dict | None = None,
     report["key3d_envelope"] = envelope(key3d)
     report["key3d_risk"] = _risk_hit(key3d) or ""
     if variants and not report["key3d_risk"]:
-        # 对比"只发 vin"(旧写法)与"App 参数集"的响应 —— modelType 降级/车型差异就藏在这里;
-        # 这正是车主"App 里有 3D、集成拿不到"这类反馈的判定依据。
-        # ⚠️ 命中风控时**绝不再发**请求(下面会直接 return)。
+        # 比较完整参数与仅传 VIN 时下发的素材类型。
         try:
             sleeper(THROTTLE_SECONDS)
             bare = client.car_call("v3/api/carpicture/3d/key", {"vin": vin}, method="GET")
@@ -571,9 +486,6 @@ def probe_sync(client: Any, vin: str, dest: Path, *, extra: dict | None = None,
             report["key3d_variants"] = {"bare(vin) 请求失败": f"{type(err).__name__}: {err}"[:160]}
     data = _data(key3d)
     report["modelParam"] = _model_param(data)
-    # 车型差异**只体现在响应内容**上(端点与参数各车型一致, 已核对 App 代码):
-    # modelType 3=有 3D / 2=只有 2D(App 静默回退) / 1=无车模素材; 直链目录段同理
-    # (carModel3D / carModelPicture)。这两项是"这辆车为什么用不了 3D"的关键证据。
     report["model_type"] = data.get("modelType")
     report["model_version"] = data.get("modelVersion")
     report["data_keys"] = sorted(data.keys()) if isinstance(data, dict) else []
@@ -584,7 +496,6 @@ def probe_sync(client: Any, vin: str, dest: Path, *, extra: dict | None = None,
         _write_report(dest, report)
         return report
 
-    # ② 素材包(查看器 / 本车模型): 形状 + zip 校验; 异常包存下来
     packages: list[dict[str, Any]] = []
     for label, key_name in (("查看器包(h5Key)", "h5Key"), ("本车模型包(srcKey)", "srcKey")):
         key = str(data.get(key_name) or "")
@@ -620,7 +531,6 @@ def probe_sync(client: Any, vin: str, dest: Path, *, extra: dict | None = None,
                              "http": dict(getattr(client, "last_asset_meta", None) or {})})
     report["packages"] = packages
 
-    # ③ 2D 外观图: 只看响应形状(判断该车在云端有没有 2D 素材)
     sleeper(THROTTLE_SECONDS)
     try:
         pic = client.car_call("v3/api/carpicture/key", {"vin": vin}, method="GET")
@@ -648,17 +558,7 @@ def _risk_hit(resp: Any) -> str:
 
 
 def envelope(resp: Any, limit: int = 120) -> str:
-    """把一份接口响应压成"可上报、可检索"的一行特征 —— 不含敏感值。
-
-    3d/key 失败时我们看不到车主的网络环境, 只有这一行能说明是"云端拒绝(code!=0)"
-    还是"接受了但没内容(data 空)"。只取 code/result/message + data 的**形状**:
-    message 是云端给的原因(截断), data 可能是带签名的长串(所以只记类型/键名/长度)。
-
-    `modelType` / `modelVersion` 单独点名: 端点在 CN App 里**所有车型都一致**
-    (三条 carpicture 路径各只有一处调用点, 参数恒为 vin/osVersion/deviceID), 车型差异
-    只体现在**响应内容**上 —— 官方 App 就靠 `data.modelType` 分支(3=3D / 2=只有 2D /
-    1=无素材, 见 MODEL_TYPE_*), 所以这两项是"这辆车为什么用不了 3D"的关键证据。
-    """
+    """记录响应码与字段结构，区分云端拒绝和空载荷，省略敏感值。"""
     if not isinstance(resp, dict):
         return f"响应类型={type(resp).__name__}"
     parts = []
@@ -684,12 +584,7 @@ def envelope(resp: Any, limit: int = 120) -> str:
 
 
 def zip_bytes(blob: bytes, what: str) -> bytes:
-    """校验素材包字节, 把"不是 zip"转成可读的中文失败(带诊断细节)。
-
-    实测车主反馈: 云端有时会用一个 200 的 JSON/HTML 代替素材包(未开通 / 风控 /
-    网关拦截), 原样交给 zipfile 只会抛英文的 "File is not a zip file" ——
-    既看不懂也无从定位。这里顺带容错 gzip 包裹(zip 前面套一层 gzip 的情况)。
-    """
+    """网关可能以 HTTP 200 返回 JSON 或 HTML，解压前先验证包格式。"""
     if not blob:
         raise AssetError(f"{what}为空(云端返回 0 字节)", detail=f"{what}: 0 字节")
     if blob[:2] == b"\x1f\x8b":                     # gzip magics: 少数网关会套一层
@@ -712,7 +607,6 @@ def zip_bytes(blob: bytes, what: str) -> bytes:
 
 
 def _key3d_has_payload(resp: Any) -> bool:
-    """3d/key 的响应里到底有没有内容(决定"换参数再试一次"值不值得)。"""
     if not isinstance(resp, dict):
         return False
     data = resp.get("data")
@@ -724,21 +618,13 @@ def _key3d_has_payload(resp: Any) -> bool:
 
 def fetch_key3d(client: Any, vin: str, *,
                 sleeper: Callable[[float], None] = time.sleep) -> tuple[Any, str]:
-    """取 `3d/key`,返回 `(响应, 参数说明)`。
-
-    先按**官方 App 的参数**(`deviceID + vin + osVersion`,见 `asset_params`);只有在
-    **什么都没拿到**时,才退回旧写法(只发 `vin`)再试一次。这一步是保险而不是证据:
-    对齐参数只是为了让请求形状与官方客户端一致, **"osVersion 影响云端给不给 3D"这个推断
-    存疑且未验证**, 所以我们保证"最坏也不会比改之前更差"。正常路径永远只有 1 个请求;
-    命中风控则**绝不**再发第二个(退一步的响应本身是风控时, 照原样返回给上层)。
-    """
+    """优先使用 App 参数。若无有效内容且未触发风控，则只带 VIN 重试一次。"""
     app_resp = client.car_call("v3/api/carpicture/3d/key", asset_params(client, vin), method="GET")
     if _key3d_has_payload(app_resp) or _risk_hit(app_resp):
         return app_resp, "App 参数(deviceID+vin+osVersion)"
     sleeper(THROTTLE_SECONDS)
     bare = client.car_call("v3/api/carpicture/3d/key", {"vin": vin}, method="GET")
     if _key3d_has_payload(bare) or _risk_hit(bare):
-        # 风控响应也要照原样返回(上层据此报"风控命中"并停止), 不能因为"没内容"就丢掉
         return bare, "只发 vin(App 参数无内容时回退)"
     return app_resp, "App 参数/只发 vin 都无内容"
 
@@ -747,21 +633,16 @@ def assemble_sync(client: Any, vin: str, base: Path,
                   wrapper: Path | None = None, *,
                   sleeper: Callable[[float], None] = time.sleep,
                   force: bool = False) -> dict:
-    """把"查看器 + 本车模型 + 包装页"装配到 base(阻塞式)。
-
-    幂等: 需要的部分已经落盘就不再联网, 所以卡片每次打开都调它也不会产生请求。
-    只有 `force=True` 或设备/版本变化(见 needs_fetch)才会真的走网络。
-    """
+    """在执行器中装配查看器、模型与包装页，未强制刷新时复用已有素材。"""
     base.mkdir(parents=True, exist_ok=True)
-    man = read_manifest(base)
-    param = (man.get("model") or {}).get("param") or {}
-    installed = install_wrapper(base, wrapper or wrapper_src())   # 内部会同步 manifest 版本号
+    wrapper = wrapper or wrapper_src()
+    installed = install_wrapper(base, wrapper)
 
     st = status(base)
     if not force and st["viewer"] and st["model"]:
         st["changed"] = bool(installed)
         st["colors"] = st["colors"] or colors_of(
-            base, st["car_type"], st["year"], param.get("carTypeCode") or "")
+            base, st["car_type"], st["year"], st["model_param"].get("carTypeCode") or "")
         st["ready"] = True
         return st
 
@@ -772,15 +653,9 @@ def assemble_sync(client: Any, vin: str, base: Path,
     payload = _data(key3d)
     model_param = _model_param(payload)
     h5_key, src_key = str(payload.get("h5Key") or ""), str(payload.get("srcKey") or "")
-    # 参数说明进 detail: 车主反馈里"App 有 3D、集成拿不到"是不是参数导致的, 一眼可判
     detail = f"{envelope(key3d)}; 参数={param_note}"
     model_type = payload.get("modelType")
-    # 云端用 modelType 声明这辆车有什么素材 —— 官方 App 照它分支(见 MODEL_TYPE_*)。
-    # 2/1 都不是故障: 说清楚是什么, 并记到 manifest 里(卡片下次打开直接显示, 不用再试一次)。
     if model_type == MODEL_TYPE_2D:
-        # ⚠️ 不要写成"这辆车没有 3D 素材": 车主已证实 C11 在官方 App 里是有 3D 的 ——
-        # modelType=2 只说明**这次**没下发(可能是按客户端声明/能力降级)。所以这里只陈述
-        # "这次拿到了什么", 并把请求参数与响应形状一起交出去(探针报告可直接对比两种请求)。
         raise AssetError("云端这次没有下发 3D 素材(只返回了 2D 模式)",
                          detail=detail, unsupported=True, model_type=model_type)
     if model_type == MODEL_TYPE_NONE:
@@ -788,7 +663,7 @@ def assemble_sync(client: Any, vin: str, base: Path,
                          detail=detail, unsupported=True, model_type=model_type)
     if not model_param.get("carType"):
         log.warning("3d/key 响应里没有车型参数: %s", detail)
-        # 空响应不能证明车型不支持；保留报文形状，等车主的诊断样本判断。
+        # 空响应不能证明车型不支持；保留响应形状供诊断。
         raise AssetError("云端没有返回这辆车的 3D 车型参数，请导出诊断以确认原因",
                          detail=f"3d/key: {detail}")
     car_type, year = model_param.get("carType"), model_param.get("year")
@@ -809,8 +684,9 @@ def assemble_sync(client: Any, vin: str, base: Path,
         _extract_package(client, vin, base, src_key, "车型模型包")
         fetched += 1
 
-    install_wrapper(base, wrapper or wrapper_src())
-    if not viewer_ready(base) or not model_ready(base, car_type, year, car_type_code):
+    install_wrapper(base, wrapper)
+    files = {"viewer": viewer_ready(base), "model": model_ready(base, car_type, year, car_type_code)}
+    if not all(files.values()):
         raise AssetError("素材包内缺少查看器或对应车型模型，请运行深度诊断",
                          detail=f"期望 index.js 与 {model_prefix(car_type, year, car_type_code)}/*_car.fbx")
     colors = colors_of(base, car_type, year, car_type_code)
@@ -822,19 +698,17 @@ def assemble_sync(client: Any, vin: str, base: Path,
         "model": {"car_type": car_type, "year": year,
                   "param": model_param},
         "colors": colors,
-        "files": {"viewer": viewer_ready(base),
-                  "model": model_ready(base, car_type, year, car_type_code)},
+        "files": files,
     })
     st = status(base)
     st["changed"] = True
     st["fetched"] = fetched
-    st["ready"] = ready(base)
+    st["ready"] = bool(st["viewer"] and st["model"])
     st["colors"] = colors or st["colors"]
     log.info("3D 车模素材已装配: %s %s (下载 %d 个包)", car_type, year, fetched)
     return st
 
 
-# ── HA 层: 状态机 + 后台任务(卡片轮询 info, 需要时点一下 ensure) ──────
 STATE_KEY = "_car3d"
 PROFILES_KEY = "_car3d_profiles"
 _EMPTY_STATE: dict = {"state": "idle", "error": "", "detail": "", "last_try": 0.0, "task": None}
@@ -850,7 +724,7 @@ def _state(hass: HomeAssistant, coord: Any = None) -> dict:
 
 
 async def async_info(hass: HomeAssistant, coord: Any = None) -> dict:
-    """给卡片的现状(不联网): 素材是否就绪 + 车型参数 + 车型色表 + 用户选项。"""
+    """读取本地车模状态、色表和选项。"""
     base = await async_profile_root(hass, coord)
     st = await hass.async_add_executor_job(status, base)
     if st["model"] and not st["colors"]:
@@ -867,8 +741,7 @@ async def async_info(hass: HomeAssistant, coord: Any = None) -> dict:
     st["state"] = state["state"]
     st["error"] = state["error"]
     st["detail"] = state.get("detail") or ""
-    # 运行期没在报错时, 把 manifest 里记着的"云端没有 3D 素材"拿出来显示 ——
-    # 这条结论不会因为重启/换浏览器而消失, 也不必让车主再点一次下载去发现它。
+    # 优先显示运行时错误，否则使用清单中持久化的素材状态。
     if st["state"] in ("idle", "") and not st["ready"] and not st["error"]:
         uns = st.get("unsupported") or {}
         if uns:
@@ -878,7 +751,7 @@ async def async_info(hass: HomeAssistant, coord: Any = None) -> dict:
 
 
 async def async_ensure(hass: HomeAssistant, coord: Any, *, force: bool = False) -> dict:
-    """确保素材就绪: 需要就起一个后台装配任务, 立刻返回当前状态(卡片再轮询 info)。"""
+    """按需启动后台装配，立即返回状态供卡片轮询。"""
     state = _state(hass, coord)
     if state["state"] == "downloading":
         return {"state": "downloading", "started": False}
@@ -898,7 +771,6 @@ async def async_ensure(hass: HomeAssistant, coord: Any, *, force: bool = False) 
 
     async def _run() -> None:
         try:
-            # async_add_executor_job 不支持关键字参数 → 用 partial 绑好 sleeper/force
             job = functools.partial(assemble_sync, coord.client, coord.vin, base,
                                     None, sleeper=time.sleep, force=force)
             await hass.async_add_executor_job(job)
@@ -907,13 +779,10 @@ async def async_ensure(hass: HomeAssistant, coord: Any, *, force: bool = False) 
             unsupported = bool(getattr(err, "unsupported", False))
             state["state"] = "unsupported" if unsupported else "error"
             state["error"] = str(err)[:200]
-            # detail 是给"车主上报问题"用的(进诊断文件): 云端响应的形状 / 字节特征,
-            # 不含 VIN 与签名 —— 没有它就只能收到一句"下载失败", 无从定位。
+            # 诊断详情不得包含 VIN 或签名。
             state["detail"] = str(getattr(err, "detail", "") or "")[:600]
             if unsupported:
-                # 只有 modelType=1(云端确实没有这辆车的车模素材)才落盘粘住;
-                # =2 只是"这次没下发"(可能是按客户端声明降级), 不写成永久结论 ——
-                # 换个参数或云端调整后可能就好了, 车主也不该看到一条过期的断言。
+                # 仅持久化云端明确无素材的结论，允许后续重试临时的 2D 降级。
                 if getattr(err, "model_type", None) == MODEL_TYPE_NONE:
                     await hass.async_add_executor_job(
                         note_unsupported, base, MODEL_TYPE_NONE, state["error"])
@@ -927,11 +796,3 @@ async def async_ensure(hass: HomeAssistant, coord: Any, *, force: bool = False) 
 
     state["task"] = hass.async_create_task(_run())
     return {"state": "downloading", "started": True}
-
-
-async def async_reset(hass: HomeAssistant) -> None:
-    """清掉装配状态(配置条目重载时调用, 让"失败冷却"不会跨重载粘住)。"""
-    data = hass.data.get(_domain())
-    if isinstance(data, dict):
-        data.pop(STATE_KEY, None)
-        data.pop(PROFILES_KEY, None)

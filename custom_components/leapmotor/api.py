@@ -22,8 +22,6 @@ from typing import Any
 from urllib.parse import urlencode, urlsplit
 
 log = logging.getLogger(__name__)
-
-# ── 协议常量(全部实证) ──────────────────────────────────────────────
 BASE_URL = "https://appgateway.leapmotor.com"        # 车控服务
 API_PREFIX = "/carownerservice/"
 
@@ -43,8 +41,6 @@ APP_SUBVERSION = "3.21.3-2"      # 实测自 App 内存
 X_API_SIGNATURE_VERSION = "2.0"
 DEFAULT_LANGUAGE = "zh-CN"
 DEFAULT_REGION = "CN"
-
-# ── 端点 ────────────────────────────────────────────────────────────
 # 车控服务 appgateway.leapmotor.com/carownerservice/
 EP_REMOTE_CTL = "v3/api/appremotectl"                    # POST form 指令下发
 EP_REMOTE_CTL_QUERY = "v3/api/appremotectl/query"        # GET  指令结果查询(需 msgID)
@@ -105,9 +101,6 @@ _ACCOUNT_HEADERS = {
     "C-VERSIONS": "APP",
     "Content-Type": "application/json;charset=UTF-8",
 }
-
-
-# ── 基础工具 ────────────────────────────────────────────────────────
 def b64url_decode(text: str) -> bytes:
     """base64url 解码(容忍缺失的 padding)。"""
     text = text.replace("-", "+").replace("_", "/")
@@ -116,21 +109,7 @@ def b64url_decode(text: str) -> bytes:
 
 
 def derive_hkdf_key(car_token: str, sign_param: dict[str, Any]) -> str:
-    """★ 签名密钥派生 —— 纯 Python 实现, 不需要 App / 模拟器 / root ★
-
-    实证: 通过动态调试调用 App 内的 native 派生函数
-    `LoginInfoManager.OooO00o(carJWT, r2, r3)` 做差分分析, 得到:
-
-        HKDFKey = b64d(r2) XOR b64d(r3) XOR b64d(carJWT 的第三段)
-
-    两轮独立会话(捕获会话 / 当时活动会话)分别逐字节吻合。
-    差分特征也一致:交换 r2/r3 结果不变(异或交换律)、r2==r3 时只剩 JWT 段、
-    截断输入则输出等长截断 —— 均符合异或语义。
-
-    :param car_token:  交换响应里的 accessToken(形如 aaa.bbb.ccc 的 JWT)
-    :param sign_param: 交换响应里的 signParam {"r2": "...", "r3": "..."}
-    :return: 32 字节密钥的 hex 字符串
-    """
+    '从车端 JWT 与交换响应的 r2/r3 派生签名密钥。'
     parts = car_token.split(".")
     if len(parts) != 3:
         raise ValueError("car_token 不是合法 JWT(需要 3 段)")
@@ -143,28 +122,17 @@ def derive_hkdf_key(car_token: str, sign_param: dict[str, Any]) -> str:
 
 
 def sort_and_concat(values: dict[str, Any]) -> str:
-    """按 key 字典序排序后拼接各 value —— 与 App 的 ParamHeaderExt 一致。
-
-    实证:用本函数复现 App 的签名, 与 App 实际发出的签名
-    实际输入串逐字节一致(见 docs/PROTOCOL.md §3)。
-    """
+    '按 key 字典序排列并拼接 value，与 App 签名输入一致。'
     return "".join(str(values[k]) for k in sorted(values))
 
 
 def md5_mid16(text: str) -> str:
-    """App 的 ParamHeaderExt.getEncryptString —— MD5 十六进制串的第 8~24 位。
-
-    实测验证:'a' → c0f1b6a831c399e2;'abc' → 3cd24fb0d6963f7d(均为 MD5 中段)。
-    """
+    '取 MD5 十六进制串的中间 16 个字符。'
     return hashlib.md5(text.encode("utf-8")).hexdigest()[8:24]
 
 
 def derive_operpwd_key_iv(token: str | None) -> tuple[str, str]:
-    """由 token 派生操作密码的 AES-128 key/iv(与 EU SDK 一致)。
-
-    token 至少 64 字符时: key = md5(token[:32])[8:24], iv = md5(token[32:64])[8:24];
-    否则回落到内置默认值 —— 注意 **CN 的账号 token 只有 32 字符**, 所以很可能走默认值。
-    """
+    '从令牌派生操作密码的密钥和初始向量，短令牌回退到 SDK 默认值。'
     if not token or len(token) < 64:
         return DEFAULT_OPERPWD_AES_KEY, DEFAULT_OPERPWD_AES_IV
     return (hashlib.md5(token[:32].encode("utf-8")).hexdigest()[8:24],
@@ -177,8 +145,6 @@ def encrypt_operate_pwd(pin: str, token: str | None = None) -> str:
     与 EU 版 SDK 的 `encrypt_operate_password(pin, token)` 完全一致 ——
     **这才是服务端期望的形态**(明文 / MD5 都会被判"操作密码错误")。
     """
-    import base64 as _b64
-
     from cryptography.hazmat.primitives import padding as _pad
     from cryptography.hazmat.primitives.ciphers import Cipher as _Cipher
     from cryptography.hazmat.primitives.ciphers import algorithms as _alg
@@ -188,15 +154,11 @@ def encrypt_operate_pwd(pin: str, token: str | None = None) -> str:
     padder = _pad.PKCS7(128).padder()
     data = padder.update(pin.encode("utf-8")) + padder.finalize()
     enc = _Cipher(_alg.AES(key.encode("utf-8")), _modes.CBC(iv.encode("utf-8"))).encryptor()
-    return _b64.b64encode(enc.update(data) + enc.finalize()).decode("ascii")
+    return base64.b64encode(enc.update(data) + enc.finalize()).decode("ascii")
 
 
 def encode_operate_pwd(pwd: str, mode: str = "aes", token: str | None = None) -> str:
-    """把操作密码按指定方式编码后放进 `oppwd` 字段。
-
-    实测:服务端会校验该值(错误会累计, 3 次锁 5 分钟), 因此编码方式必须与 App 一致。
-    哪种方式正确取决于车型/固件, 所以做成可切换; 默认 plain。
-    """
+    '编码方式取决于车型和固件。连续三次错误会锁定五分钟。'
     mode = (mode or "aes").lower()
     if mode in ("aes", "aes_default"):          # 默认 key/iv 或由账号 token 派生
         return encrypt_operate_pwd(pwd, token)
@@ -217,25 +179,17 @@ def rsa_encrypt_b64url(text: str) -> str:
     对应 App 的 `RSAUtils.defaultPublicEncrypt(...)`。
     实测验证:密文 128 字节 / 171 字符, 服务端能正确解出手机号。
     """
-    import base64 as _b64
-
     from cryptography.hazmat.primitives import serialization as _ser
     from cryptography.hazmat.primitives.asymmetric import padding as _pad
 
-    pub = _ser.load_der_public_key(_b64.b64decode(RSA_PUBLIC_KEY))
+    pub = _ser.load_der_public_key(base64.b64decode(RSA_PUBLIC_KEY))
     ct = pub.encrypt(text.encode("utf-8"), _pad.PKCS1v15())
-    return _b64.urlsafe_b64encode(ct).decode("ascii").rstrip("=")
+    return base64.urlsafe_b64encode(ct).decode("ascii").rstrip("=")
 
 
 def new_device_id() -> str:
-    """生成 32 位 hex 设备标识(App 的 deviceId / APPImei 同源)。
-
-    实测:deviceId 由客户端自选(服务端不校验其来源), 但**必须参与签名**。
-    """
+    '生成登录设备标识，同一会话需保持一致。'
     return uuid.uuid4().hex
-
-
-# ── 会话 ────────────────────────────────────────────────────────────
 @dataclass
 class Vehicle:
     """车辆条目(来自 /v1/vehicle/list)。"""
@@ -264,9 +218,6 @@ class Vehicle:
         """该车 + 该账号是否被授权执行某指令。"""
         rl = self.right_list
         return not rl or str(cmd_id) in rl
-
-
-# ── 坐标系换算(GCJ-02 ↔ WGS-84) ─────────────────────────────────────
 # 车端上报的经纬度是 **GCJ-02**(火星坐标,与官方 App / 高德地图一致),
 # 而 Home Assistant 的地图、zone(区域)、手机定位都用 **WGS-84** ——
 # 同一地点两者在国内相差约 300~500 米(温州实测约 370 米)。
@@ -296,14 +247,7 @@ def _transform_lat(x: float, y: float) -> float:
 
 
 def _transform_lon(x: float, y: float) -> float:
-    """经度偏移多项式。
-
-    ⚠️ GCJ-02 算法有**两个**不同多项式: 纬度用 `_transform_lat`、经度用本函数。
-    ⚠️ 坑(已修): 经度方向原来也调的是 `_transform_lat`(纬度多项式) —— 后果是
-    对外发布的 WGS-84 偏东 300~800 米(南北向只差米级); 自家卡片因为正反都用同一套
-    错误公式、误差往返相消, 界面上反而"看着准", 直到把坐标交给第三方(ha_gaode
-    的标准转换)才暴露。修复后: 与公开实现/eviltransform 的参考向量逐位吻合(有单测钉住)。
-    """
+    '经度和纬度使用不同的偏移多项式。旧坐标的兼容迁移见 trips.py。'
     ret = 300.0 + x + 2.0 * y + 0.1 * x * x + 0.1 * x * y + 0.1 * math.sqrt(abs(x))
     ret += (20.0 * math.sin(6.0 * x * math.pi) + 20.0 * math.sin(2.0 * x * math.pi)) * 2.0 / 3.0
     ret += (20.0 * math.sin(x * math.pi) + 40.0 * math.sin(x / 3.0 * math.pi)) * 2.0 / 3.0
@@ -343,9 +287,6 @@ def gcj02_to_wgs84(lat: float, lon: float) -> tuple[float, float]:
     # 迭代一次: 用换算结果再算一次偏移, 收敛到 <1 m
     d_lat2, d_lon2 = _delta(w_lat, w_lon)
     return lat - d_lat2, lon - d_lon2
-
-
-# ── 命令后的"乐观状态"覆盖 ──────────────────────────────────────────
 # 车端状态上报有延迟(通常几十秒~几分钟, 车休眠时更久)。如果命令发出后立刻
 # 回读车端信号, 会读到**旧值** —— 表现就是"空调能开不能关""开关点完自己弹回去",
 # HomeKit/Siri 也会因为读回的状态没变而认为命令失败。
@@ -481,21 +422,16 @@ def previous_week_window_seconds(now=None) -> tuple[int, int]:
     —— 它**不是**任意区间接口(实测见 docs/PROTOCOL.md §6.3)。
     用 `datetime.now()`(宿主本地时区), 与集成其它日界(stats/daily_series)同一口径。
     """
-    import datetime as _dt
-    now = now or _dt.datetime.now()
-    this_monday = (now - _dt.timedelta(days=now.weekday())).replace(
+    now = now or datetime.now()
+    this_monday = (now - timedelta(days=now.weekday())).replace(
         hour=0, minute=0, second=0, microsecond=0)
-    start = this_monday - _dt.timedelta(days=7)
-    end = this_monday - _dt.timedelta(seconds=1)
+    start = this_monday - timedelta(days=7)
+    end = this_monday - timedelta(seconds=1)
     return int(start.timestamp()), int(end.timestamp())
 
 
 def parse_lastweek_ec(data: Any) -> dict[str, float | None]:
-    """把 `getLastweekEC` 的 data 归一成 `{"driver":…, "ac":…, "other":…}`(kWh, float)。
-
-    服务端给的是字符串(实测 `{"driverEC":"86.9","acEC":"8.6","otherEC":"6.2"}`);
-    缺字段给 None —— 与 0.0 区分(None = 没这个字段/拿不到, 0.0 = 真的一点都没用)。
-    """
+    '将上周能耗分项转为 kWh，缺失值保留 None 以区别于零。'
     def _f(v):
         try:
             return float(v)
@@ -506,9 +442,6 @@ def parse_lastweek_ec(data: Any) -> dict[str, float | None]:
     return {"driver": _f(d.get("driverEC")),
             "ac": _f(d.get("acEC")),
             "other": _f(d.get("otherEC"))}
-
-
-# ── 轮询策略 ────────────────────────────────────────────────────────
 MIN_POLL_SECONDS = 60          # (旧的两档函数用)全局下限
 # 停车档的下限(可调): 官方 App 静止档是 60s, 但用户可按自己需要调低到 20s;
 # 再低没有意义 —— 车端在停车时本来就很少上报新帧。
@@ -516,17 +449,7 @@ MIN_PARKED_POLL_SECONDS = 20
 
 
 def order_addresses_by_family(infos: list, prefer_ipv4: bool = True) -> list:
-    """把 `socket.getaddrinfo` 的结果重排: **优先 IPv4**, 同族内保持原顺序。
-
-    为什么需要: 云端域名的 DNS 会返回 **两条 AAAA(IPv6) 且排在 IPv4 之前**;
-    当本机/路由的 IPv6 出口变成"黑洞"(SYN 无响应)时, 标准库会顺着地址表**逐个串行**尝试,
-    每个都等满客户端超时 —— 2 条 AAAA × 20 秒 = **每轮白等 40 秒**。
-    证据: HA 里 351 个慢样本全部落在 40.2 秒的整数倍(×1/×2/×3/×5/×6), 2~40 秒之间一个都没有;
-    同一时刻从外部发起同一个请求只要 0.2 秒。
-
-    这里**不是禁用 IPv6**, 只是把它排到 IPv4 之后: v6 正常时依然会被用上(第一组就是 v6),
-    真遇到黑洞也最多多等一次"连接超时"。
-    """
+    '按地址族重排，默认优先 IPv4；同族顺序不变。IPv6 仍可使用。'
     four, six, other = [], [], []
     for info in infos or []:
         fam = info[0] if isinstance(info, (tuple, list)) and info else None
@@ -593,13 +516,7 @@ def _range_for_mode(signals: dict, kind: str, mode: str) -> tuple[float | None, 
 
 
 def reev_ranges(signals: dict) -> dict:
-    """增程车的"燃油续航 / 纯电续航 / 油电总续航" —— 按工况选定(纯函数, 可单测)。
-
-    工况来自信号 `3262`(0=CLTC, 1=WLTC; 缺失时按 WLTC —— 与官方 App 的分支默认一致)。
-    三组各有 CLTC/WLTC 两套, 车端只报一套的情况也存在, 所以缺失时**互相回退**。
-    验证过的算术关系(EU mate): 总续航 = 燃油续航 + 纯电续航。
-    纯电车没有这些信号 → 全部返回 None。
-    """
+    '按当前工况读取增程车续航，缺失的分项可回退到另一工况。'
     if not signals:
         return {"fuel_km": None, "ev_km": None, "total_km": None, "mode": None}
     mode = _range_mode(signals)
@@ -612,18 +529,7 @@ def reev_ranges(signals: dict) -> dict:
 
 
 def seat_rows(signals: dict, abilities=()) -> dict:
-    """这辆车有没有二排/三排座椅, 以及各有什么功能(纯函数, 可单测)。
-
-    ★ 门控为什么用**能力位**而不是"信号有没有值" ★
-    实测(纯电 C10): 它**照样上报** `1879/1880/3727/3728 = 0` —— 值 0 既可能是
-    "座椅关着", 也可能是"没这套硬件", 从值上分不出来; 三排的 `12276/12277` 则干脆缺席,
-    可以用"是否存在"兜底。而能力位里 22=二排、67=二排通风、85/93=三排左/右加热(见 CN App
-    `LpCarTempActivity` 的显隐条件), 实测那辆 C10 的 abilities **不含** 22/67/85/93 → 不会误显示。
-
-    ⚠️ 能力位不是处处可靠(那辆 C10 的 abilities 里也有 "20", 而研究里它在 App 里是"增程"
-    判据) —— 所以在二排这种"信号会假阳性"的地方用能力位;增程判定则用"燃油给不给里程
-    做贡献"的算术证据(`is_reev`), 单看油量百分比也被实测证明会假阳性。
-    """
+    '根据车辆能力位和信号判断二排、三排座椅功能。'
     ab = {str(x) for x in (abilities or ())}
     sig = signals or {}
     return {
@@ -632,9 +538,6 @@ def seat_rows(signals: dict, abilities=()) -> dict:
         "third_heat_left": "85" in ab or sig.get("seat_heat_third_left") is not None,
         "third_heat_right": "93" in ab or sig.get("seat_heat_third_right") is not None,
     }
-
-
-# ── 增程(REEV)判定 ──────────────────────────────────────────────────
 # 判据只取"燃油在给里程做贡献"的硬证据:
 #   ① 燃油续航 > 0(`3256` CLTC / `3259` WLTC, 按工况 3262 选);
 #   ② 油电总续航 > 纯电续航(`3258/3261` > `3257/3260`)。
@@ -668,34 +571,17 @@ def is_reev(signals: dict) -> bool:
 
 
 def resolve_reev(signals: dict, known: bool = False) -> bool:
-    """综合"**这辆车**是不是增程"的判定(带记忆, 只升不降)。
-
-    "是不是增程"对某个 VIN 来说是**永久的硬件属性**, 不会中途改变 —— 所以一旦见过
-    燃油顶出里程的帧就记住(调用方持久化), 之后即使油箱见底也不再判错:
-    见过一次的车永久为真; 从未见过的车永远升不上来。
-    """
+    '结合已知车辆类型判断增程；一旦确认，后续保持为真。'
     return bool(known) or is_reev(signals)
 
 
 def pick_poll_seconds(poll_seconds: int, driving_seconds: int, driving: bool,
                       floor: int = MIN_POLL_SECONDS) -> int:
-    """该用哪个轮询间隔: **行驶中快、停车慢**。
-
-    参考 EU 版的双档轮询(它按"已锁 + 已驻车 + 未充电"判定安静后放慢);这里按
-    "是否在开"切档: 位置/速度只有开车时才有意义, 停车时没必要高频拉。
-
-    * 行驶间隔**不会超过**停车间隔(用户把停车调得比行驶还短时, 取更短的那个)
-    * 有下限(默认 60 秒), 避免把请求打得过密
-
-    停车时**不能停轮询** —— 车端休眠时本来就不上报, 停轮询只会让"车又动了"发现不了。
-    """
+    '旧版双档轮询，行驶间隔不超过停车间隔。'
     poll_seconds = max(int(floor), int(poll_seconds))
     if not driving:
         return poll_seconds
     return max(int(floor), min(int(driving_seconds), poll_seconds))
-
-
-# ── 车况信号 ────────────────────────────────────────────────────────
 # 服务端把全车信号压成一个 `signalMap`: {信号号: 值}。信号号→含义的对照表
 # 不是我们猜的, 而是与 EU 版 HA 集成(kerniger/leapmotor-ha)交叉核对过的 ——
 # 那份表标注"已用 APK 字段名 + C10/B10 实车校验", 且与国内 App 的
@@ -711,7 +597,6 @@ SIGNAL_IDS: dict[str, str] = {
     "100003": "soc_precise",                 # 电量 %(带小数, 如 36.9)
     "1204": "soc",                           # 电量 %(整数)
     "2188": "range_live",                    # 表显剩余续航 km(纯电车主页那个数)
-    # ── 增程(REEV)的续航: CLTC / WLTC 两套, 用信号 3262 选(0=CLTC, 1=WLTC) ──
     #    取自 CN App 的字段名(权威): cltcGasolineRemainMileage / wltcGasolineRemainMileage …
     "3256": "range_fuel_cltc",               # CLTC 燃油续航 km
     "3259": "range_fuel_wltc",               # WLTC 燃油续航 km
@@ -931,7 +816,6 @@ def _asset_meta(resp: Any, blob: bytes) -> dict:
     host, path = "", ""
     if url:
         try:
-            from urllib.parse import urlsplit
             parts = urlsplit(url)
             host, path = parts.netloc, parts.path        # 刻意丢掉 query
         except Exception:  # noqa: BLE001
@@ -968,8 +852,6 @@ class CarState:
     # 所以调用方要拿这个码去判断"是限流/风控还是普通失败"(见 is_rate_limited)。
     resp_code: int | None = None
     waf_blocked: bool = False
-
-    # ── 便捷读取 ──
     def get(self, name: str) -> float | None:
         return self.signals.get(name)
 
@@ -990,11 +872,7 @@ class CarState:
 
     @property
     def latitude_wgs(self) -> float | None:
-        """纬度, **WGS-84**(HA 地图 / zone / 手机口径)。
-
-        车端给的是 GCJ-02, 这里换算成国际标准坐标 —— 用户才能直接在地图上
-        拖一个圆当围栏; 原始值见 `latitude`。
-        """
+        '将车端坐标转换为 HA 地图和区域使用的 WGS-84。'
         lat, lon = self.latitude, self.longitude
         if lat is None or lon is None:
             return None
@@ -1120,30 +998,7 @@ class CarState:
 
     @property
     def charging(self) -> bool | None:
-        """是否正在充电。
-
-        ★ 判据以官方 App 为准(已修正): **只有 `1149 == 1` 才算充电中**。
-        App 里就是这么写的 —— `LPCarOwnerFragment` 用 `chargeState != 1` 来隐藏"充电中"提示,
-        `OooOo00` 把 **0 和 5 并列**当作"未插枪"。
-
-        之前的写法是"电流绝对值 > 1" —— **错的**: 行驶/能量回收时电池电流本来就不为零,
-        于是出现过"车在开却显示充电中"。历史数据证实那时的 1149 是 **5**,
-        而被我们当成了"插着枪"。
-
-        已知取值(1149, 官方 App 与实测):
-          0 = 未插枪 / 未充电
-          1 = 充电中
-          2 = 已插枪待机(实测出现过一次)
-          3 / 4 = 已插枪(预约充电等待等; 见 EU 版同名项目的实测注释)
-          5 = **非连接**(真机: 没插枪时与 0 交替出现, 详见 `charge_plugged`)
-        除 1 以外都不算充电中 —— 即便插着枪, 只要车端没报"充电中"就不误报。
-
-        ★ 行驶护栏(修 C16 反馈的"行驶中充电中"): 物理上行驶中不可能充电, 但**某些车型
-        在行驶中踩电门(能量回收/驱动电流变化)时, 车端会把 `charge_connection` 瞬时报成 1**
-        (疑似该信号在部分车型上混入了"能量流动"语义)。因此判据再加一条硬约束:
-        **只要车辆正在行驶(D/R 挡或车速 > 0)一律返回 False**, 无论 1149 报什么。
-        这样即便车端偶发脏帧, 也不会在行驶中凭空多出一颗"充电中"。
-        """
+        '停车时仅 1149 为 1 表示充电。行驶中驱动和能量回收可能造成电流和连接信号误报。'
         if self.vehicle_state == "driving":
             return False
         conn = self.signals.get("charge_connection")
@@ -1157,21 +1012,7 @@ class CarState:
 
     @property
     def charge_plugged(self) -> bool | None:
-        """充电枪是否插着(1149 **白名单** {1,2,3,4}; None = 车端没上报)。
-
-        ⚠️ 判据是"白名单"而不是"非 0 即插枪" —— **`5` 不是插枪**(已修正):
-          * 当晚实测: 车没插枪, 1149 在 **0 与 5 之间每 6~12 秒交替**, 同期 1197(直流枪)=0,
-            传感器跟着在"已插枪/未插枪"之间跳 —— 用户看到"没插枪却显示已插枪未充电"。
-          * 官方 App(`OooOo00`): 对 S01/T03 这类小车, `chargeState == 0 || == 5` **并列**
-            当作"未插枪"; 对 C10 等车干脆不用 1149 判插枪(用 1197/47 枪信号)。
-          * EU 版同名项目注释: "state 5 is observed while driving and is not a connection",
-            其插枪集合正是 {1,2,3,4}。
-        取值语义(白名单): 1=充电中(必然插着) / 2=已插枪待机(实测出现过) /
-        3、4=已插枪(预约充电等待等, 见 EU 实测) / 0=未插枪 / 5=非连接(见上)。
-        未知值一律**不算插枪**: 误报会凭空多出一颗"已插枪"胶囊, 漏报只是不显示 —— 宁可漏。
-        ★ 行驶护栏: 行驶中物理上不可能插着枪, 但个别车型在行驶中会瞬时把 1149 报成 1/2,
-        与 `charging` 同样加"行驶中一律 False"的硬约束, 免得行驶中冒出"已插枪未充电"胶囊。
-        """
+        '信号 1149 的 1 至 4 表示插枪，0 和 5 均为未连接。忽略行驶中的瞬时误报。'
         if self.vehicle_state == "driving":
             return False
         conn = self.signals.get("charge_connection")
@@ -1198,18 +1039,7 @@ class CarState:
 
     @property
     def ac_preset(self) -> str | None:
-        """空调快捷预设的**当前状态** —— 只认"专属状态位", 推断不出来就返回 None。
-
-        ⚠️ 踩坑记录(真机): **不能拿 `3713` climateMode 当预设**。它是**普通空调模式**
-        (1=制冷 / 3=制热 / 4=换气): 用户点"制热"时 3713=3, 被误读成"极速升温"(界面显示 HI);
-        空调空闲时残留的 4 也会被读成"快速除味"。`2669/2681`(rapidCooling/rapidHeating)
-        同样只是在特定功能期间才置位, 不能当"当前预设"。
-
-        目前**唯一**能确认与 App 同步的预设状态位是:
-          * `1945` windshieldDefrost → 风挡除霜
-        其余三项(极速降温 / 极速升温 / 快速除味)车端**不给状态**, 由集成侧本地记忆点亮
-        (见 climate.py 的 `_preset_memo`; 空调关闭或车端报出预设即作废)。
-        """
+        '仅识别除霜和换气预设。3713 的 1 和 3 也用于普通制冷和制热，无法确认极速模式。'
         if self.flag("climate_on") is not True:      # 空调没开 → 谈不上预设
             return None
         if self.flag("windshield_defrost"):
@@ -1431,7 +1261,6 @@ class Session:
     token: str = ""                 # 账号 token(64 位 hex, 短信登录取到, 约 6 小时)
     refresh_token: str = ""         # 账号 refresh token(64 位 hex, 用于免短信续期)
     phone: str = ""                 # 登录手机号(refresh_account_token 需要 RSA(手机号))
-    # ── 车端(第二步交换后得到) ──
     car_token: str = ""             # 车端 JWT(车辆/车控接口的 token 头)
     car_refresh_token: str = ""
     sign_param: dict = field(default_factory=dict)      # {"r2":..,"r3":..}
@@ -1552,10 +1381,6 @@ def _pin_reply(response: Any) -> dict:
     if denied and failed.get("code") == -1:
         return {**failed, "data": False}
     return failed
-
-
-# ── 客户端 ──────────────────────────────────────────────────────────
-# ── HTTP 拨号策略: IPv4 优先 + 短连接超时(只重写 connect, 其余交给 http.client) ──
 import http.client   # noqa: E402  (放在这里是为了 keep 文件上方"纯协议/纯函数"的整洁)
 import socket        # noqa: E402
 
@@ -1570,8 +1395,6 @@ class _IPv4FirstMixin:
     """
 
     def _open_socket(self):
-        import socket
-
         infos = []
         try:
             infos = socket.getaddrinfo(self.host, self.port, type=socket.SOCK_STREAM)
@@ -1596,8 +1419,6 @@ class _IPv4FirstMixin:
 
     def connect(self):
         """建连成功后, 把 socket 超时换回调用方的值(读响应可能比建连慢)。"""
-        import socket
-
         sock = self._open_socket()
         self.sock = sock
         if getattr(self, "_tunnel_host", None):
@@ -1610,8 +1431,6 @@ class _IPv4FirstHTTPSConnection(_IPv4FirstMixin, http.client.HTTPSConnection):
     """HTTPS 版: 建连(TCP)走上面的策略, TLS 包装仍用 http.client 自己的实现。"""
 
     def connect(self):
-        import socket
-
         sock = self._open_socket()
         if getattr(self, "_tunnel_host", None):
             self.sock = sock
@@ -1678,8 +1497,6 @@ class LeapmotorClient:
         self._t03_primary_ok: set[str] = set()
         self._t03_probe_after: dict[str, float] = {}
         self.last_state_meta: dict[str, Any] = {}
-
-    # ---- HTTP 底层 ----
     def _http(self, method: str, url: str, headers: dict[str, str],
               body: Any = None, form: bool = False) -> dict:
         import ssl
@@ -1721,8 +1538,6 @@ class LeapmotorClient:
             # Keep the HTTP failure for consumers that require affirmative acceptance.
             return {**(result if isinstance(result, dict) else {}), "_status": error_status}
         return result
-
-    # ---- 请求头 + 签名 ----
     def _signed_headers(self) -> dict[str, str]:
         """构造参与签名的 7 个头(其余头不参与)。"""
         s = self.session
@@ -1777,8 +1592,6 @@ class LeapmotorClient:
     def _require_session(self) -> None:
         if not self.session.hkdf_key_hex:
             raise RuntimeError("缺少签名密钥: 先调用 car_login() 或 session.seal_key()")
-
-    # ---- 车控服务(appgateway /carownerservice/) ----
     def car_call(self, path: str, params: dict[str, Any] | None = None,
                  method: str = "GET", form: bool = False) -> dict:
         """调用车控接口。params 为查询串(GET)或表单字段(POST), **均参与签名**。"""
@@ -1822,8 +1635,6 @@ class LeapmotorClient:
             log.warning("素材包响应不是 zip: %d 字节, Content-Type=%r, 头部=%r",
                         len(blob), ctype, self.last_asset_meta.get("head") or "")
         return blob
-
-    # ---- 全局服务(app-gw-global-master /app/app-global-service/) ----
     def global_call(self, path: str, params: dict[str, Any] | None = None) -> dict:
         self._require_session()
         params = dict(params or {})
@@ -1831,21 +1642,13 @@ class LeapmotorClient:
         if params:
             url += ("&" if "?" in url else "?") + urlencode(params)
         return self._http("GET", url, self.build_headers(params, account_scope=True))
-
-    # ---- 账号 / 登录 ----
     def _account_headers(self) -> dict[str, str]:
         h = dict(_ACCOUNT_HEADERS)
         h["APPImei"] = self.session.device_id
         return h
 
     def request_sms_code(self, phone: str) -> dict:
-        """发送短信验证码。
-
-        实测:`GET /app-user/applogin/compliance/sendmessagecode?phoneNo=<RSA>`
-        - 手机号必须 RSA 加密(base64url 去 padding), 否则报 1019
-        - `smDeviceId`(数美反欺诈设备指纹)**可以省略** —— 省略时服务端直接放行
-        - 同一号码 60s 内重复请求报错码 36(发送频繁)
-        """
+        '发送短信验证码，错误码 1023 表示应停止重试并等待冷却。'
         url = f"{ACCOUNT_BASE}/{EP_SMS_CODE}?phoneNo={rsa_encrypt_b64url(phone)}"
         return self._http("GET", url, self._account_headers())
 
@@ -1990,11 +1793,7 @@ class LeapmotorClient:
 
     def _exchange_once(self, body: dict, *, with_sign: bool = True, upper: bool = True,
                        path: str = EP_CAR_LOGIN, host: str = GLOBAL_BASE) -> dict:
-        """按指定变体发一次交换请求(见 car_login 的说明)。
-
-        `path`/`host` 可换 —— 刷新接口(`/base/base-user/token/v1/refresh`)与交换
-        同族、同签名方式, 只是路径不同。
-        """
+        '车端登录与刷新共用交换请求格式，均省略车端 token 头。'
         url = f"{host.rstrip('/')}/{path.lstrip('/')}"
         ts = str(int(time.time() * 1000))
         # 与抓包逐字段一致:6 个基础头 + nonce;不送 deviceId/cartype/carvin/token
@@ -2134,8 +1933,6 @@ class LeapmotorClient:
         resp = self._exchange_once(body, with_sign=True, upper=True,
                                    path=EP_CAR_REFRESH, host=GLOBAL_BASE)
         return self._accept_car_exchange(resp)
-
-    # ---- 车辆 ----
     def get_vehicle_list(self) -> list[Vehicle]:
         """车辆列表(GET 全局服务 /v1/vehicle/list)。
 
@@ -2157,10 +1954,7 @@ class LeapmotorClient:
         return items
 
     def get_car_config(self, vin: str = "") -> dict:
-        """车辆配置/能力(GET /v3/api/vehicleinfo/commonConfig?vin=...)。
-
-        实测:返回 data.config —— 含充电日程(percent/cycles/endTime)等配置项。
-        """
+        '读取车辆配置，充电计划位于 config.3。'
         vin = vin or self.session.car_vin
         old = self.session.car_vin
         self.session.car_vin = vin
@@ -2245,10 +2039,7 @@ class LeapmotorClient:
                                         method="POST", form=True))
 
     def query_command(self, msg_id: str, vin: str = "") -> dict:
-        """指令结果查询(GET /v3/api/appremotectl/query?msgID=...)。
-
-        实测:缺少 msgID 会报 `Required String parameter 'msgID' is not present`。
-        """
+        '按下发回执中的 msgID 查询执行结果。'
         old = self.session.car_vin
         if vin:
             self.session.car_vin = vin
@@ -2270,8 +2061,6 @@ class LeapmotorClient:
                 return last
             time.sleep(interval)
         return last
-
-    # ---- 常用指令封装(state 内容全部来自 EU SDK 的实测映射 + CN App bean) ----
     def lock(self, vin: str = "") -> dict:
         """锁车(cmdId 110, state={"value":"lock"})。"""
         return self.remote_control(vin, CMD_DOOR, {"value": "lock"})
@@ -2360,16 +2149,7 @@ class LeapmotorClient:
     def ac_off(self, vin: str = "", temperature: float = 26.0,
                windlevel: int = 4, mode: str = "nohotcold",
                circle: str = "out") -> dict:
-        """关空调(cmdId 170)。
-
-        ★★ 值必须是 `operate:"off"` —— **不是 `"close"`** ★★
-        真车对比(读车端信号 1938):
-          `{"operate":"close"}`         → 云端 code=0「请求成功」, 但车端**毫无反应**
-          `{"operate":"off", 完整字段}` → 18 秒内 1938 由 1 变 0, 空调确实关闭 ✓
-        报文形状照抄 App 的 `AirController.OooO00o(false)`: operate=off 加上
-        温度/风量/模式/circle, 再显式 setPosition("all") / setWshld("1")。
-        (`"close"` 在 CN 版 App 里**一次都没被调用过**, 属于早期从 EU 文档抄错的取值。)
-        """
+        '关闭空调。operate 必须为 `off`；`close` 会被服务端受理但不会关空调。'
         content = {
             "circle": circle,
             "mode": mode,
@@ -2380,8 +2160,6 @@ class LeapmotorClient:
             "wshld": "1",
         }
         return self.remote_control(vin, CMD_AC, content)
-
-    # ---- 空调 ----
     AC_QUICK: dict[str, dict[str, Any]] = {
         # 与 App 上的四个快捷选项对应(EU 版实测表)
         "boost_cool": {"circle": "in",  "mode": "cold",      "operate": "manual",
@@ -2399,55 +2177,20 @@ class LeapmotorClient:
         deodorize(快速除味) / defrost(风挡除霜)。"""
         content = dict(self.AC_QUICK.get(mode) or self.AC_QUICK["boost_cool"])
         return self.remote_control(vin, CMD_AC, content)
-
-    # ---- 座椅 / 方向盘 / 后视镜 ----
     def set_seat(self, vin: str = "", position: str = "driver", level: int = 0,
                  heat: bool = True) -> dict:
-        """座椅加热/通风。position: driver/copilot;level: 0(关)~3。
-
-        实测(EU 版在 B10/C10 上验证过的形态): {"position":"driver","level":"2"}
-        —— 不是库里旧的 {"value":"位置,档位"}。
-        """
+        '座椅加热和通风分别指定位置与字符串档位，0 表示关闭。'
         cmd = CMD_SEAT_HEAT if heat else CMD_SEAT_VENT
         return self.remote_control(vin, cmd, {"position": position, "level": str(int(level))})
 
     def steering_heat(self, vin: str = "", on: bool = True) -> dict:
-        """方向盘加热。
-
-        ⚠️ 上游 EU 版实测(B10)用的是 **`{"level":"2"}` 开 / `{"level":"1"}` 关**,
-        不是 SDK 里那个 `{"value":"on"/"off"}` —— 后者云端会受理但车不执行。
-        """
+        '方向盘加热使用 level，发送 on/off 可能被受理却未执行。'
         return self.remote_control(vin, CMD_STEERING_HEAT, {"level": "2" if on else "1"})
 
     def mirror_heat(self, vin: str = "", on: bool = True) -> dict:
         return self.remote_control(vin, CMD_MIRROR_HEAT, {"value": "2" if on else "1"})
-
-    # ---- 哨兵 / 健康充电 ----
     def sentry(self, vin: str = "", on: bool = True) -> dict:
-        """哨兵模式 —— **cmdId 400, 值用 "on"/"off"**。
-
-        ★ 怎么找到的(别再改回 220)★
-        从 CN 版 App 的 dex 里挖出点击「哨兵模式」开关的真实链路:
-
-            // LPCarOwnerFragment 的开关回调 → Lo0000O0/OooOo;->OooO00o(Z…)
-            MqttUtils.sendRemoteControl(getString2(1080), isChecked ? getString2(14399)
-                                                                   : getString2(10124));
-            // 1080="400", 14399="on", 10124="off"
-            // sendRemoteControl(cmdId, value) → OooOOO0.OooO00o().OooO00o(400, value,
-            //                                                 "normal_type") → appremotectl
-
-        三条独立印证:
-          * 该方法第一句就是 `can(400)`(`const/16 v1, 400` → 权限判断), 说明 400 是哨兵码;
-          * `{"value":"off"}` / `{"value":"on"}` 与 App 的取值完全一致;
-          * 车端侧: 官方 App 开哨兵后车况信号 `3636` 立刻由 0 变 1(实测稳定), 说明
-            这条状态位是可信的 —— 之前用 220 时它永远不动, 是因为 220 根本不是哨兵指令
-            (EU 版项目当年也只验到 "220 accepted but never actuates", 同样栽在这个码上)。
-
-        ⚠️ **权限**: 哨兵的权限码就是 400 —— 子账号的 `rightList` 里通常没有它,
-        云端会回 `code=40 无此权限`, 与报文无关。**而且零跑的主账号侧无法把哨兵
-        授权给子账号**, 所以本集成(HOME ASSISTANT)里**不再暴露哨兵开关** ——
-        方法保留只为把协议知识写清楚, 用主账号的脚本仍可调用。
-        """
+        '哨兵模式需要权限 400，状态信号为 3636。子账号通常返回无权限错误 40。'
         return self.remote_control(vin, CMD_SENTRY, {"value": "on" if on else "off"})
 
     def healthy_charging(self, vin: str = "", on: bool = True, *, before_send=None) -> dict:
@@ -2474,14 +2217,8 @@ class LeapmotorClient:
         if self.session.operate_pwd:
             body["oppwd"] = self._encrypted_pwd()
         return self.car_call(EP_HEALTHY_CHARGE, body, method="POST", form=True)
-
-    # ---- 充电计划(充电上限 + 预约充电) ----
     def get_charge_plan(self, vin: str = "") -> dict:
-        """读取当前充电计划 —— 直接复用 commonConfig 的 config.3 段。
-
-        实测该段字段: {"cycles","endTime","percent","isEnable","recharge","beginTime",
-        "circulation","updateTime"} —— 正好对应下发的字段(percent=充电上限)。
-        """
+        '从 commonConfig 的 config.3 读取充电计划。'
         r = self.get_car_config(vin)
         cfg = ((r.get("data") or {}) if isinstance(r, dict) else {}).get("config") or {}
         return cfg.get("3") or {}
@@ -2596,19 +2333,8 @@ class LeapmotorClient:
         chunks.extend([(f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="panorama.{"jpg" if mime=="image/jpeg" else "png"}"\r\nContent-Type: {mime}\r\n\r\n').encode(),image,f'\r\n--{boundary}--\r\n'.encode()])
         headers=self.build_headers(fields);headers["Content-Type"]="multipart/form-data; boundary="+boundary
         return self._legacy_response(self._http("POST",f"{base}{API_PREFIX}v3/api/wallpaper/upload",headers,b"".join(chunks)))
-
-    # ---- 里程 / 能耗(实测可用) ----
     def get_mileage_range(self, vin: str = "", days: int = 7) -> dict:
-        """近 N 天的逐日里程/能耗(绘图用)。
-
-        实测 `GET .../mileage/energy/detail?vin=&begintime=&endtime=`(毫秒时间戳):
-            {"totalAccumulatedMileage":604,   # 区间累计里程 km
-             "totalEnergy":1935,              # 区间累计能耗 kWh
-             "totalmileage":9598, "deliveryDays":436,
-             "detail":[{"day":"2026-09-20","currentMileage":9015,
-                        "accumulatedMileage":22,"accumulatedEnergyConsume":0}, …]}
-        不带时间范围时只返回总里程(见 get_mileage_detail)。
-        """
+        '按毫秒时间窗口获取逐日里程，能耗字段可能缺报。'
         vin = vin or self.session.car_vin
         end = int(time.time() * 1000)
         begin = end - int(days) * 86400 * 1000
@@ -2616,48 +2342,20 @@ class LeapmotorClient:
                              {"vin": vin, "begintime": begin, "endtime": end}, method="GET")
 
     def get_mileage_detail(self, vin: str = "") -> dict:
-        """总里程与交付天数。
-
-        实测 `GET v3/api/drivingrecord/mileage/energy/detail?vin=<VIN>`
-        → {"totalmileage": 9598, "deliveryDays": 436}
-        注意这个接口的字段名是 **vin**(不是 carvin)。
-        """
+        '省略时间窗口时仅返回总里程和交付天数。'
         return self.car_call(EP_MILEAGE_DETAIL, {"vin": vin or self.session.car_vin})
 
     def get_energy_rank(self, vin: str = "") -> dict:
-        """最近百公里能耗 + 排名 + 每周能耗明细。
-
-        实测 GET v3/api/drivingrecord/getLastNweeks100kmECAndRank?carvin=<VIN>
-        → {"rankResult":{"rank":"1%","hundredKmEC":21.2},
-           "weeklyEC":[{"weekStart":"2026-08-10","hundredKmEC":19.8,"weekEnd":"..."},…]}
-        """
+        '返回百公里能耗排名和每周明细。'
         return self.car_call(EP_ENERGY_RANK, {"carvin": vin or self.session.car_vin})
 
     def get_plug_energy(self, vin: str = "") -> dict:
         """电耗/油耗(百公里): GET getPlugInLastNweeks100kmEC → ec100km / oc100km。"""
         return self.car_call(EP_PLUG_ENERGY, {"carvin": vin or self.session.car_vin})
-
-    # ---- 官方充电记录(App 1.23.05 新增) ----
     def get_charge_records(self, vin: str = "", *, start_time: str, end_time: str,
                            timezone: str = "UTC+8", page_size: int = 100,
                            max_pages: int = 10) -> dict:
-        """充电逐笔明细(官方「充入电量」数据源)。
-
-        实测 `POST /carownerservice/charge/daily/detail/page`(JSON body, 参与签名):
-            {"vin": ..., "timeZone": "UTC+8", "startTime": "2026-09-01",
-             "endTime": "2026-11-21", "pageNum": 1, "pageSize": 100}
-        → {"code":0,"result":0,"data":{"pageNum":1,"pageSize":100,"total":11,
-           "list":[{"chargeGunStartTs":1793541608000,"chargeGunEndTs":1793573963000,
-                    "chargeEarliestTs":...,"chargeLatestTs":...,
-                    "chargeType":"SLOW"|"QUICK","chargeInEnergy":56.11,
-                    "chargeStartLongitude":"...","chargeStartLatitude":"...",
-                    "zone":"UTC+8"}, …]}}
-        - 服务端只保留近三个月左右; 更早的区间会返回空列表。
-        - CN 侧 `chargeType` 是 **"SLOW"/"QUICK" 字符串**(海外旧版是 "1"/"2"),
-          映射为本地 `ac`/`dc`; `chargeInEnergy` 单位 kWh(即 App 显示的「度」)。
-        - `totalPage` 实测恒为 0, 分页用 `total` 与返回条数判断。
-        返回原始响应(dict); 解析/归一化见 official_charge.py。
-        """
+        '读取近三个月的逐笔充电明细，充入电量单位为 kWh。totalPage 可能恒为零，按 total 与已收条数分页。'
         vin = vin or self.session.car_vin
         params = {
             "vin": vin, "timeZone": timezone,
@@ -2697,19 +2395,7 @@ class LeapmotorClient:
 
     def get_charge_year_stat(self, vin: str = "", year: int | None = None,
                              timezone: str = "UTC+8") -> dict:
-        """年度充电统计(累计充入电量/次数/快充占比 + 逐月电量)。
-
-        实测 `POST /carownerservice/charge/statistic/year`(JSON body):
-            {"vin": ..., "year": 2026}   # timeZone 可选, 服务端会忽略
-        → {"code":0,"result":0,"data":{
-             "totalChargeCounts":35,"totalChargeInEnergy":1612.0,
-             "fastChargePercent":82.9,
-             "chargeStatisList":[{"vin":"...","statisDay":"2026-11-01 00:00:00",
-                                  "accountId":"...","chargeInEnergy":67.07},…]}}
-        - `year` 必填; 无数据年份返回 0/0/0 且 `chargeStatisList` 为 null。
-        - `chargeStatisList` 是按月聚合(`statisDay` 为该月 1 日), 只有月电量。
-        - 该接口只能看到「车主账号」的充电记录; 子账号实测返回空(见 PRIVATE 文档)。
-        """
+        '年度充电统计，含累计电量、次数、快充占比与逐月电量。'
         if year is None:
             year = int(datetime.now().year)
         return self.car_call(EP_CHARGE_YEAR_STAT,
@@ -2718,46 +2404,23 @@ class LeapmotorClient:
 
     def get_lastweek_ec(self, vin: str = "", begintime: int | None = None,
                         endtime: int | None = None) -> dict:
-        """上周能耗拆分: 驱动 / 空调 / 其它(单位 kWh)。
-
-        实测(真车只读): `GET .../getLastweekEC?carvin=&begintime=&endtime=`
-        传**整周窗口**(上周一 00:00:00 ~ 上周日 23:59:59, 秒)返回:
-            {"driverEC": "86.9", "acEC": "8.6", "otherEC": "6.2"}
-        值都是字符串(见 parse_lastweek_ec); 小窗口会回 `code=100 未找到数据!`,
-        所以窗口由 `previous_week_window_seconds()` 统一算, 不要传任意区间。
-        """
+        '按秒级时间窗口查询驱动、空调及其他能耗（kWh），未指定时取上一个完整自然周。'
         vin = vin or self.session.car_vin
         if begintime is None or endtime is None:
             begintime, endtime = previous_week_window_seconds()
         return self.car_call(EP_LASTWEEK_EC,
                              {"carvin": vin, "begintime": int(begintime),
                               "endtime": int(endtime)}, method="GET")
-
-    # ---- 车辆图片 ----
     def get_car_picture(self, vin: str = "") -> dict:
         """车辆外观图(GET /v3/api/carpicture/key)。返回整图/分部件图的 OSS 地址与 key。"""
         return self.car_call(EP_CAR_PICTURE, {"vin": vin or self.session.car_vin})
 
     def get_chassis_picture(self, vin: str = "") -> dict:
-        """底盘/驻车照片(GET /v3/api/chassis/query)。
-
-        实测返回 data.fileUrl —— OSS 上的 ChassisPicture 图片地址(带签名, 可直接 GET)。
-        """
+        '查询驻车照片的临时签名地址。'
         return self.car_call(EP_CHASSIS_QUERY, {"vin": vin or self.session.car_vin})
 
     def chassis_info(self, vin: str = "") -> dict:
-        """驻车照片的**地址与上传时间**(给"照片更新了没有"用)。
-
-        实测:
-            {"data": {"fileUrl": "http://lp-carnet.oss-.../ChassisPicture/prod/<VIN>?Expires=…",
-                      "uploadTime": 1790590434026}}
-
-        ★ 为什么需要它 ★
-        驻车照片只在**泊车那一刻**拍一次, 之后异步上传到 OSS; 请求同一个接口只会拿回同一张。
-        图片 URL 里的签名是固定的、对图片发 HEAD 会 403(取不到 ETag / Last-Modified),
-        所以**唯一可用于判断"有新照片"的字段是 `uploadTime`**(车端上传时刻, 毫秒)。
-        调用方应: 记住上次 uploadTime, 只有它变大时才认为照片更新了。
-        """
+        '地址可能复用，用毫秒级上传时间辨别新照片。'
         r = self.car_call(EP_CHASSIS_QUERY, {"vin": vin or self.session.car_vin})
         data = (r.get("data") or {}) if isinstance(r, dict) else {}
         if not isinstance(data, dict):
@@ -2767,8 +2430,6 @@ class LeapmotorClient:
         except (TypeError, ValueError):
             upload = 0
         return {"url": str(data.get("fileUrl") or ""), "upload_time_ms": upload, "raw": r}
-
-    # ---- 车况(全量信号) ----
     def get_car_state(self, vin: str = "") -> CarState:
         """拉一帧完整车况(GPS / 电量 / 续航 / 四轮胎压 / 门窗 / 充电 / 空调...)。
 
@@ -2882,9 +2543,6 @@ class LeapmotorClient:
             if state.resp_code not in (0, 100):
                 return state
         return state
-
-
-# ── 指令码(cmdId) ───────────────────────────────────────────────────
 # 权威来源:App 资源 `assets/allcarper.json` 的权限码表(peimissCode → 名称)。
 # 车辆列表里的 rightList 就是这些码的授权子集;车辆列表的 abilities 是能力位。
 CMD_POWER = 100        # 点熄火
@@ -2912,9 +2570,6 @@ CMD_HEALTHY_CHARGE = 480      # 健康充电(1=开, 0=关)
 CMD_CHARGE_PLAN = 190         # 充电计划(充电上限 + 预约充电)
 CMD_CLIMATE_BOOK = 171        # 空调预约
 CMD_PREHEAT_BOOK = 161        # 电池预热预约
-
-
-# ── 会话失效的判定 ──────────────────────────────────────────────────
 # 这些是服务端"你的登录/token 不认了"的错误码 —— 与签名错(302002002)、
 # 参数错(1)、业务错(其它)区分开, 因为只有它们需要用户重新登录。
 AUTH_ERROR_CODES = {
@@ -2944,15 +2599,7 @@ OK_CODES = (0, 200, None)
 
 
 def command_failed(resp: Any) -> str | None:
-    """指令是否**没被受理**: 失败时返回原因文本, 受理成功时返回 None。
-
-    注意 `code=0` 只代表"请求合法", **不代表车执行了**(见 docs/PROTOCOL.md §6.2),
-    所以这里只判"云端是否受理", 不代表车端动作已经发生。
-
-    ★ 为什么需要它 ★ 之前实体在 `async_call` 之后**无条件**记下乐观状态,
-    于是像 `code=40 无此权限`(实测: 子账号调空调快捷模式)这种被拒的指令,
-    HA 界面也会显示"已开启" —— 对用户是撒谎。现在失败会抛给 HA 弹提示。
-    """
+    '返回云端拒绝原因；成功返回 None。受理成功不代表车端已执行。'
     if not isinstance(resp, dict):
         return None
     code = resp.get("code")

@@ -1,19 +1,4 @@
-"""**素材采集与诊断服务**(只读) —— 供车主协助核查车型素材。
-
-为什么需要它:云端的车型素材(3D 模型包 / 2D 分层图包 / 外观图)都挂在
-`carpicture/*/key?vin=...` 这类**只认 VIN** 的接口上, 车型由服务端按 VIN 推导,
-**无法枚举其它车型** —— 所以"每个车型的素材"只能由**拥有一辆该车型的人**去取。
-本服务让车主在 HA 里点一下就把自己那辆车的素材落到本地磁盘, 不必重新登录
-(直接复用集成已有的会话)。
-
-安全 / 边界:
-  * **只读**:不调用任何车控指令, 只做 GET 与文件落盘;
-  * 只写 `config/leapmotor-assets/`, 不碰其它目录;
-  * 云端有风控(见 `code=1023`):请求之间节流, 命中即**停止且不重试**;
-  * manifest 里**不写 VIN**(只留指纹), 素材本身也不含位置信息。
-
-服务只读取素材相关接口, 并将报告或素材保存在 HA 本机。
-"""
+"""只读采集 VIN 专属素材，在 HA 本机保存文件和清单。命中云端风控即停止请求。"""
 from __future__ import annotations
 
 import json
@@ -43,9 +28,7 @@ from .vehicle_selector import VehicleSelectionError, resolve_coordinator
 log = logging.getLogger(__name__)
 
 ASSETS_DIRNAME = "leapmotor-assets"
-# 云端风控关键字(命中即停, 不重试)
 RISK_KEYWORDS = ("1023", "频繁", "风控")
-# 请求之间的最小间隔(秒): 探针实测 3 秒足够稳, 且不会触发风控
 THROTTLE_S = 3.0
 _FINALIZE_LOCK = Lock()
 
@@ -73,7 +56,6 @@ def _fetch_zip(client: Any, vin: str, key: str) -> bytes:
 
 
 def _save_zip_meta(raw: bytes) -> dict:
-    """zip 的条目清单(不落盘就能看出里面有什么)。"""
     try:
         z = zipfile.ZipFile(BytesIO(raw))
         names = z.namelist()
@@ -87,7 +69,6 @@ def _collect_sync(client: Any, vin: str, dest: Path, want_h5: bool) -> dict:
     out: dict[str, Any] = {"files": [], "keys": {}}
     steps: list[tuple[str, str]] = []   # (标签, key)
 
-    # ① 3D key:给车型参数 + h5Key + srcKey
     key3d = client.car_call("v3/api/carpicture/3d/key", car3d.asset_params(client, vin),
                             method="GET")
     if _risk_hit(key3d):
@@ -105,7 +86,6 @@ def _collect_sync(client: Any, vin: str, dest: Path, want_h5: bool) -> dict:
 
     time.sleep(THROTTLE_S)
 
-    # ② 2D 外观图 + 2D 分层包 key
     pic = client.car_call("v3/api/carpicture/key", {"vin": vin}, method="GET")
     if _risk_hit(pic):
         raise HomeAssistantError(f"云端风控命中(carpicture/key): {json.dumps(pic, ensure_ascii=False)[:200]}")
@@ -116,7 +96,6 @@ def _collect_sync(client: Any, vin: str, dest: Path, want_h5: bool) -> dict:
     if pic_key:
         steps.append(("package2d", pic_key))
 
-    # ③ 逐个下载(带节流)
     for label, key in steps:
         time.sleep(THROTTLE_S)
         raw = _fetch_zip(client, vin, key)
@@ -125,7 +104,7 @@ def _collect_sync(client: Any, vin: str, dest: Path, want_h5: bool) -> dict:
         (dest / fn).write_bytes(raw)
         out["files"].append({"name": fn, "bytes": len(raw), **meta})
 
-    # ④ 2D 整图(签名 OSS 直链, 不走签名头)
+    # 2D 整图使用签名 OSS 直链。
     if pic_url:
         time.sleep(THROTTLE_S)
         try:
@@ -194,13 +173,7 @@ def _collect_assets_sync(
 
 
 async def _handle_car3d_probe(hass: HomeAssistant, call: ServiceCall) -> dict:
-    """3D 素材**深度探针**(只读)。
-
-    3D 素材的两类失败只在个别车型上出现("3dkey 响应异常" / "file is not a zip"),
-    本地无法复现 —— 这个服务把该车链路上的**云端响应形状**一次记清:
-    3d/key 的完整响应、两个素材包的状态码/内容类型/字节数/头部、以及 2D 外观图接口。
-    报告落到 `config/leapmotor-assets/car3d-diag/`(不写 VIN、不写完整 key), 可直接转发。
-    """
+    """按车型检查 3D 素材响应与包格式，诊断报告省略 VIN 和完整素材密钥。"""
     coord = _coordinator(hass, dict(call.data))
     vin = str(getattr(coord, "vin", "") or "")
     if not vin:

@@ -81,6 +81,37 @@ def entry(entry_id, vin):
     return SimpleNamespace(entry_id=entry_id, data={"vin": vin})
 
 
+def test_websocket_resolves_once_and_reports_the_specific_selection_error():
+    from test_charge_history_ws import Connection, extract, run
+
+    hass, _ = setup([entry("a", "VIN-A"), entry("b", "VIN-B")], loaded_ids=["a"])
+    calls = []
+
+    def resolve(hass, msg):
+        calls.append(msg)
+        return mod.resolve_coordinator(hass, msg)
+
+    handlers = extract(
+        {"ws_list", "ws_charging_history", "ws_charging_official", "_recorder",
+         "_coordinator", "_send_vehicle_error"},
+        {"resolve_coordinator": resolve, "VehicleSelectionError": mod.VehicleSelectionError},
+    )
+    for handler, selector, code in (
+        ("ws_list", {}, "vehicle_required"),
+        ("ws_charging_history", {"entry_id": "a", "vin": "VIN-B"}, "vehicle_conflict"),
+        ("ws_charging_official", {"vin": "VIN-B"}, "vehicle_unavailable"),
+        ("ws_list", {"vin": "VIN-A"}, "not_found"),
+    ):
+        calls.clear()
+        connection = Connection()
+        msg = {"id": 42, **selector}
+        run(handlers[handler](hass, connection, msg))
+        assert calls == [msg]
+        assert not connection.results
+        error, = connection.errors
+        assert error[:2] == (42, code)
+
+
 def test_implicit_selection_keeps_single_vehicle_compatibility():
     only = entry("a", "VIN-A")
     hass, coordinators = setup([only])

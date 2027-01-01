@@ -1,12 +1,8 @@
 #!/usr/bin/env python3
-"""把 `poller/api_client.py` 同步到集成里(`custom_components/leapmotor/api.py`)。
+"""将 poller/api_client.py 同步为 HA 集成自带的 api.py 副本。
 
-为什么要同步而不是直接 import:HA 的自定义集成必须自带依赖,不能 import 仓库外的
-模块 —— 所以集成里放一份内容相同的副本,`poller/api_client.py` 始终是**唯一真源**。
-生成的文件顶部会加一段"勿手改"横幅(内容与源文件逐行相同,只是多了抬头)。
-
-    python tools/sync_api.py          # 同步(有变化才写)
-    python tools/sync_api.py --check  # 只检查是否同步(CI 可用, 不同步则退出码 1)
+    python tools/sync_api.py          # 仅在内容变化时写入
+    python tools/sync_api.py --check  # 不同步时退出码为 1
 """
 
 from __future__ import annotations
@@ -26,7 +22,7 @@ BANNER = '''"""零跑汽车 API 客户端 —— **本文件由 tools/sync_api.p
 
 
 def render(src_text: str) -> str:
-    """生成集成里那份文件的内容: 横幅 + 源文件正文(去掉源文件自己的 docstring 抬头)。"""
+    """用生成文件提示替换源模块的文档字符串。"""
     body = src_text
     if body.startswith('"""'):
         end = body.find('"""', 3)

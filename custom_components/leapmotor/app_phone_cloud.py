@@ -8,14 +8,15 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from collections import OrderedDict
 from copy import copy
 from dataclasses import dataclass
 from hashlib import sha256
-import http.client
 import json
 import re
 import secrets
 import ssl
+import time
 from urllib.parse import urlencode, urlsplit
 
 from . import api
@@ -169,25 +170,35 @@ def _prepare(client, vin, phone_key, discovery=False):
     return Prepared(address, origin, _identity(client), recipient, minor, calibration)
 
 
-def _synchronize(client, prepared):
-    """One authenticated request to the assigned service, without redirects or retries."""
+def _connect(host):
+    conn = api._IPv4FirstHTTPSConnection(host, timeout=9, context=ssl.create_default_context())
+    try:
+        conn.connect()
+        conn.auto_open = 0
+        return conn
+    except BaseException:
+        conn.close()
+        raise
+
+
+def _request(client, prepared, gateway):
     require(_identity(client) == prepared.identity, "upstream_auth")
+    require(re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", client.session.account_id), "upstream_auth")
     vin = client.session.car_vin
     form = client._legacy_params({"vin": vin}, enrollment_public_key=prepared.phone_public_key)
     require(form["deviceID"] == prepared.installation, "forbidden")
     headers = {**client._account_headers(), "Content-Type": "application/x-www-form-urlencoded",
                "XFX-CDN-VRS": "v4", "XFX-CDN-CROSS-NODE": client.session.token}
-    # The assigned center can itself be the public vehicle gateway. Include
-    # its normal vehicle authentication on that one POST, never on another
-    # origin, and keep the paired installation as the sole recipient.
-    if urlsplit(prepared.origin).hostname == urlsplit(api.BASE_URL).hostname:
+    if gateway:
         headers.update(client.build_headers(form))
         headers.update(nonce=str(1_000_000 + secrets.randbelow(9_000_000)), digest="")
+    return urlencode(form).encode(), headers
+
+
+def _synchronize(conn, body, headers):
     path = api.API_PREFIX + "v3/api/bluetoothkey/combine/syncBluetoothKeys"
-    conn = http.client.HTTPSConnection(urlsplit(prepared.origin).hostname, timeout=9,
-                                       context=ssl.create_default_context())
     try:
-        conn.request("POST", path, body=urlencode(form).encode(), headers=headers)
+        conn.request("POST", path, body=body, headers=headers)
         response = conn.getresponse()
         require(200 <= response.status < 300 or response.status in (401, 403, 429), "delivery_unknown")
         if response.status in (401, 403, 429):
@@ -226,7 +237,6 @@ def _activation(reply, prepared):
     require(type(kind) in (str, int) and str(kind) in ("0", "1"), "delivery_unknown")
     # These two non-secret identifiers are consumed by the original native
     # protocol. They are only present in the sealed reply to that phone.
-    require(re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", account), "delivery_unknown")
     hint = {"address": prepared.address} if prepared.address else {"discovery": "corebluetooth-v1"}
     minor, calibration = _profile(reply, data, grant, version=grant.get("protocolVersion"), prepared=prepared)
     if minor is not None:
@@ -239,6 +249,10 @@ def _activation(reply, prepared):
 
 class CloudPhoneProvider:
     corebluetooth = True
+
+    def __init__(self):
+        # A hint for one explicitly approved recovery, never an automatic retry.
+        self._gateway_hints = OrderedDict()
 
     @staticmethod
     def ready(c):
@@ -256,12 +270,40 @@ class CloudPhoneProvider:
         except Exception:
             raise AppError("unavailable") from None
 
-    async def enroll(self, c, vehicle, prepared):
+    async def enroll(self, c, vehicle, prepared, *, before_send, recovery):
+        center = urlsplit(prepared.origin).hostname
+        gateway = urlsplit(api.BASE_URL).hostname
+        use_gateway = center == gateway or self._gateway_hints.get(recovery, 0) > time.monotonic()
+        opening = asyncio.create_task(asyncio.to_thread(_connect, gateway if use_gateway else center))
         try:
-            client = _client(c, vehicle)
-            reply = await asyncio.to_thread(_synchronize, client, prepared)
+            conn = await asyncio.shield(opening)
+        except asyncio.CancelledError:
+            def close_late(task):
+                if not task.cancelled() and task.exception() is None:
+                    task.result().close()
+            opening.add_done_callback(close_late)
+            raise
+        except Exception:
+            raise AppError("bluetooth_not_sent") from None
+        try:
+            # Refresh the session snapshot and timestamp after DNS/TLS, before journaling.
+            body, headers = _request(_client(c, vehicle), prepared, use_gateway)
+            revision = await before_send("gateway" if use_gateway else "center")
+        except BaseException:
+            conn.close()
+            raise
+        self._gateway_hints.pop(recovery, None)
+        reply = None
+        try:
+            reply = await asyncio.to_thread(_synchronize, conn, body, headers)
             return _activation(reply, prepared)
-        except AppError:
+        except AppError as exc:
+            if (exc.signature_field and not use_gateway and isinstance(reply, dict)
+                    and set(reply) <= {"code", "status", "result", "message", "description", "msg", "data", "success"}
+                    and reply.get("data") in (None, {}, "") and reply.get("success", False) is False):
+                self._gateway_hints[revision] = time.monotonic() + 900
+                if len(self._gateway_hints) > 128:
+                    self._gateway_hints.popitem(last=False)
             raise
         except Exception:
             raise AppError("delivery_unknown") from None

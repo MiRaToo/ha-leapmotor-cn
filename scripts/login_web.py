@@ -1,19 +1,10 @@
 #!/usr/bin/env python3
-"""零跑 CN 网页版登录 —— 在浏览器里输入手机号 + 验证码, 不需要命令行。
+"""在浏览器中完成短信登录并生成会话文件。
 
-给 Home Assistant 用户准备的最简入口: 在跑 HA 的那台机器上执行本脚本,
-然后用浏览器打开提示的地址即可完成登录 + 生成 session.json。
-**只用 Python 标准库**, 不依赖 FastAPI/paho, 也不会碰到现有 web/ 服务。
-
-用法:
-    python scripts/login_web.py                     # 监听 127.0.0.1:8765
-    python scripts/login_web.py --host 0.0.0.0       # 允许局域网访问(见下方安全提示)
     python scripts/login_web.py -o /config/session.json
 
-安全提示:
-    * 默认只监听 127.0.0.1 —— 只有本机能访问。若要让手机/别的电脑打开,
-      用 --host 0.0.0.0, 但请确认处在可信内网; 页面本身没有鉴权。
-    * 登录成功后页面会把会话写到磁盘(含签名密钥), 等价于账号凭据。
+默认监听 127.0.0.1:8765。页面没有鉴权，仅在可信内网使用 --host 0.0.0.0。
+会话文件含签名密钥，应按账号凭据保管。
 """
 
 from __future__ import annotations
@@ -37,7 +28,6 @@ from poller.api_client import (  # noqa: E402
 )
 
 STATE: dict = {"phone": "", "client": None, "message": "", "done": False, "log": []}
-# 登录成功后给用户的下一步提示(自定义集成, 不需要 MQTT 桥)
 ADDON_MODE = False
 LOCK = threading.Lock()
 
@@ -105,7 +95,6 @@ HINT_CLI = ('<p class="muted">可以关闭本页。之后把 custom_components/l
             'config/custom_components/ 并重启, 再在 设置 → 设备与服务 里添加「零跑」集成。</p>')
 
 
-# 服务端错误码 → 给用户看的话(原始 JSON 仍会附在下面, 便于排查)
 FRIENDLY = {
     100115: "验证码不正确 —— 请检查后重填,或点下面「重新发送验证码」",
     100116: "验证码已过期 —— 请点下面「重新发送验证码」",
@@ -130,8 +119,8 @@ def render(body: str) -> bytes:
     return PAGE.format(body=body).encode("utf-8")
 
 
-def _hint(out) -> str:
-    return HINT_ADDON if ADDON_MODE else HINT_CLI.format(out=out)
+def _hint() -> str:
+    return HINT_ADDON if ADDON_MODE else HINT_CLI
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -145,12 +134,11 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    def log_message(self, fmt, *args):   # 静默,避免刷屏
+    def log_message(self, fmt, *args):
         pass
 
-    # ---- 路由 ----
     def _route(self) -> str:
-        """取路径最后一段 —— 独立运行时是 /send,走 HA Ingress 时是 /api/hassio_ingress/<token>/send。"""
+        """只取路径末段，兼容 HA Ingress 的动态前缀。"""
         seg = (self.path or "/").split("?")[0].rstrip("/").rsplit("/", 1)[-1]
         return seg or "index"
 
@@ -177,7 +165,6 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self._send(FORM_PHONE.format(phone="", msg="", log=""))
 
-    # ---- 业务 ----
     def _do_send(self, phone: str):
         if not phone:
             self._send(FORM_PHONE.format(phone="", msg='<div class="msg err">请填手机号</div>', log=""))
@@ -227,23 +214,23 @@ class Handler(BaseHTTPRequestHandler):
                 return
             client = LeapmotorClient(sess)
             lines = [f"复用已保存的账号 token(userId={sess.user_id})"]
-            STATE["log"] = lines          # 让重试页的日志区能看到
+            STATE["log"] = lines
             try:
-                r2 = client.car_login()
-                lines.append(f"[2/3] 车端交换 → code={r2.get('code')} msg={r2.get('message')}")
-                if not client.session.car_token or not client.session.sign_param:
-                    self._send(RESULT_RETRY.format(
-                        message="车端登录失败(仍失败)",
-                        detail=html.escape(json.dumps(r2, ensure_ascii=False, indent=2)[:800]),
-                        log=_log_html()))
-                    return
-                self._finish(client, lines)
+                self._exchange(client, lines, "车端登录失败(仍失败)")
             except Exception as e:  # noqa: BLE001
                 self._send(RESULT_RETRY.format(message="车端交换异常",
                                                detail=html.escape(str(e)), log=_log_html()))
 
-    def _finish(self, client, lines: list[str]):
-        """交换成功后的收尾: 派生密钥 → 验证车辆列表 → 落盘 → 出结果页。"""
+    def _exchange(self, client, lines: list[str], failure_message: str):
+        r2 = client.car_login()
+        lines.append(f"[2/3] 车端交换 → code={r2.get('code')} msg={r2.get('message')}")
+        if not client.session.car_token or not client.session.sign_param:
+            self._send(RESULT_RETRY.format(
+                message=failure_message,
+                detail=html.escape(json.dumps(r2, ensure_ascii=False, indent=2)[:800]),
+                log=_log_html()))
+            return
+
         key = client.session.seal_key()
         lines.append(f"[3/3] 本地派生签名密钥 → {key}")
         try:
@@ -258,7 +245,7 @@ class Handler(BaseHTTPRequestHandler):
         cls = "ok" if vs else "err"
         msg = "✅ 登录成功" + ("" if vs else "(未取到车辆,请确认子账号已被共享车辆)")
         self._send(RESULT.format(cls=cls, message=msg,
-                                 detail=html.escape("\n".join(lines)), hint=_hint(OUT)))
+                                 detail=html.escape("\n".join(lines)), hint=_hint()))
 
     def _do_login(self, phone: str, code: str):
         client = STATE.get("client")
@@ -280,20 +267,15 @@ class Handler(BaseHTTPRequestHandler):
                     # 立刻落盘: 即使下一步(车端交换)失败, 也不用重新收短信
                     client.session.save(OUT)
                     lines.append("账号 token 已保存 —— 后续步骤失败也能单独重试")
-                if r.get("code") != 200 or not client.session.token:
+                else:
                     detail = json.dumps(r, ensure_ascii=False, indent=2)[:800]
                     bad = r.get("code")
                     tip = _friendly(bad)
                     # 风控是"终止态":别让用户反复点, 直接给结果页
-                    if bad == 1023:
+                    if bad in (1023, 1019):
                         self._send(RESULT.format(cls="err", message=f"✗ {tip}", detail=detail,
-                                                 hint=_hint(OUT)))
+                                                 hint=_hint()))
                         return
-                    if bad == 1019:
-                        self._send(RESULT.format(cls="err", message=f"✗ {tip}", detail=detail,
-                                                 hint=_hint(OUT)))
-                        return
-                    # 验证码类错误:留在验证码页, 让他改一个或重发
                     self._send(FORM_CODE.format(
                         phone=html.escape(phone),
                         msg='<div class="msg err">✗ %s</div><pre>%s</pre>'
@@ -301,34 +283,10 @@ class Handler(BaseHTTPRequestHandler):
                         log=_log_html()))
                     return
 
-                r2 = client.car_login()
-                lines.append(f"[2/3] 车端交换 → code={r2.get('code')} msg={r2.get('message')}")
-                if not client.session.car_token or not client.session.sign_param:
-                    detail = json.dumps(r2, ensure_ascii=False, indent=2)[:800]
-                    self._send(RESULT_RETRY.format(message="车端登录失败", detail=html.escape(detail),
-                                                   log=_log_html()))
-                    return
-
-                key = client.session.seal_key()
-                lines.append(f"[3/3] 本地派生签名密钥 → {key}")
-
-                try:
-                    vs = client.get_vehicle_list()
-                except Exception as e:  # noqa: BLE001
-                    vs = []
-                    lines.append(f"车辆列表异常: {e}")
-                for v in vs:
-                    lines.append(f"车辆: {v.vin}  {v.car_type}  {v.year} 款  ({len(v.right_list)} 条指令授权)")
-
-                client.session.save(OUT)
-                lines.append(f"会话已写入 {OUT}")
-                cls = "ok" if vs else "err"
-                msg = "✅ 登录成功" + ("" if vs else "(未取到车辆,请确认子账号已被共享车辆)")
-                self._send(RESULT.format(cls=cls, message=msg,
-                                         detail=html.escape("\n".join(lines)), hint=_hint(OUT)))
+                self._exchange(client, lines, "车端登录失败")
             except Exception as e:  # noqa: BLE001
                 self._send(RESULT.format(cls="err", message="✗ 登录异常",
-                                         detail=html.escape(f"{e}"), hint=_hint(OUT)))
+                                         detail=html.escape(f"{e}"), hint=_hint()))
 
 
 def load_session(path: Path) -> Session:
@@ -350,7 +308,7 @@ OUT = Path("session.json")
 
 def serve(host: str = "127.0.0.1", port: int = 8765,
           out: str | Path = "session.json") -> ThreadingHTTPServer:
-    """建好(但还没 serve_forever)的登录页服务器 —— 供 add-on 在后台线程里跑。"""
+    """创建尚未启动的服务器，供 add-on 在后台线程运行。"""
     global OUT
     OUT = Path(out)
     return ThreadingHTTPServer((host, port), Handler)

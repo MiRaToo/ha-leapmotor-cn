@@ -42,6 +42,20 @@ _LEGACY_FIELDS = {"legacy_latitude_wgs84":{"name":"latitude", "unit":"degrees"},
 def _json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
 
+def _byte_limited_page(items):
+    page = []
+    size = 2  # _json 使用紧凑数组格式，方括号占两字节。
+    for item in items:
+        item_size = len(_json(item).encode("utf-8"))
+        size += item_size + (1 if page else 0)
+        if page and size > 500 * 1024:
+            break
+        if not page and item_size > 500 * 1024:
+            raise ValueError("invalid_format")
+        page.append(item)
+    return page
+
+
 def _has_reliable_timestamp(values):
     for value in (values or {}).values():
         if isinstance(value,bool) or value is None: continue
@@ -343,8 +357,8 @@ class SyncArchive:
         c=self._c(); now=int(time.time()*1000)
         with c:
             for row in c.execute("SELECT vehicle_id FROM vehicles").fetchall():
-                vid=row[0]; eid=str(uuid.uuid4()); ev={"event":"archive_recovered","occurred_at_ms":now,"origin":"leapmotor_cloud","request_result":"archive reopened after storage error"}
-                c.execute("INSERT INTO capture_events VALUES(?,?,?)",(eid,vid,_json(ev))); self._event(vid,"capture_event.append",eid,ev)
+                vid=row[0]; ev={"event":"archive_recovered","occurred_at_ms":now,"origin":"leapmotor_cloud","request_result":"archive reopened after storage error"}
+                self._append_capture(c, vid, ev)
 
     def shutdown(self) -> None:
         """Call after close has run on the worker, from the owning event-loop thread."""
@@ -404,15 +418,25 @@ class SyncArchive:
                     self._require_vehicle(vid)
                 verified.add(vid)
             for vid in verified:
-                eid=str(uuid.uuid4()); ev={"event":"collector_stopped","occurred_at_ms":now,"origin":"leapmotor_cloud","request_result":"HA stopping; exact last sample boundary may be unknown"}
-                c.execute("INSERT INTO capture_events VALUES(?,?,?)",(eid,vid,_json(ev))); self._event(vid,"capture_event.append",eid,ev)
+                ev={"event":"collector_stopped","occurred_at_ms":now,"origin":"leapmotor_cloud","request_result":"HA stopping; exact last sample boundary may be unknown"}
+                self._append_capture(c, vid, ev)
 
     def vehicles(self, configured=()):
-        c=self._c(); rows=[]
-        for r in c.execute("SELECT * FROM vehicles ORDER BY vin"):
-            cfg=next((x for x in configured if str(x.get("vin","")).strip().upper()==r["vin"]),{})
-            migration=c.execute("SELECT status FROM migration_status WHERE vehicle_id=?",(r["vehicle_id"],)).fetchone()
-            rows.append({"vehicle_id":r["vehicle_id"],"vin":r["vin"],"name":cfg.get("name") or r["display_name"],"entry_id":cfg.get("entry_id") or None,"device_id":cfg.get("device_id") or None,"loaded":bool(cfg.get("loaded")),"archive_ready":self.ready,"migration_status":migration[0] if migration else "pending"})
+        by_vin = {}
+        for item in configured:
+            by_vin.setdefault(str(item.get("vin", "")).strip().upper(), item)
+        rows = []
+        for r in self._c().execute("""
+            SELECT v.vehicle_id, v.vin, v.display_name, m.status
+            FROM vehicles v LEFT JOIN migration_status m ON m.vehicle_id=v.vehicle_id
+            ORDER BY v.vin
+        """):
+            cfg = by_vin.get(r["vin"], {})
+            rows.append({"vehicle_id": r["vehicle_id"], "vin": r["vin"],
+                         "name": cfg.get("name") or r["display_name"],
+                         "entry_id": cfg.get("entry_id") or None, "device_id": cfg.get("device_id") or None,
+                         "loaded": bool(cfg.get("loaded")), "archive_ready": self.ready,
+                         "migration_status": r["status"] if r["status"] is not None else "pending"})
         return rows
 
     def app_scope(self, vid, vin):
@@ -470,14 +494,17 @@ class SyncArchive:
         ids=list(dict.fromkeys(observation_ids))
         if coverage=="unavailable" and ids:
             raise ValueError("invalid_format")
-        for observation_id in ids:
-            if not c.execute("SELECT 1 FROM observations WHERE vehicle_id=? AND observation_id=? AND deleted=0",
-                             (vid,observation_id)).fetchone():
+        for start in range(0, len(ids), 500):
+            batch = ids[start:start + 500]
+            marks = ",".join("?" for _ in batch)
+            count = c.execute(f"""SELECT COUNT(*) FROM observations
+                                  WHERE vehicle_id=? AND deleted=0 AND observation_id IN ({marks})""",
+                              (vid, *batch)).fetchone()[0]
+            if count != len(batch):
                 raise ValueError("not_found")
         snapshot_id=self._membership_header(c, vid, kind, record_id, revision, coverage, len(ids))
-        for ordinal,observation_id in enumerate(ids):
-            c.execute(f"INSERT INTO {self._baseline_table} VALUES(?,?,?,?,?,?)",
-                      (vid,kind,record_id,revision,ordinal,observation_id))
+        c.executemany(f"INSERT INTO {self._baseline_table} VALUES(?,?,?,?,?,?)",
+                      ((vid, kind, record_id, revision, i, oid) for i, oid in enumerate(ids)))
         return snapshot_id
 
     @staticmethod
@@ -651,9 +678,10 @@ class SyncArchive:
         if not c.execute("SELECT 1 FROM records WHERE vehicle_id=? AND kind=? AND record_id=? AND deleted=0",
                          (vid,kind,record_id)).fetchone():
             raise ValueError("not_found")
-        if self._current_membership(c,vid,kind,record_id) is None:
-            with c: self._backfill_memberships(c)
         current=self._current_membership(c,vid,kind,record_id)
+        if current is None:
+            with c: self._backfill_memberships(c)
+            current=self._current_membership(c,vid,kind,record_id)
         token_data=None
         if page_token:
             token_data=self._untoken(page_token)
@@ -662,9 +690,11 @@ class SyncArchive:
         if membership_revision is None: membership_revision=int(current["membership_revision"])
         if type(membership_revision) is not int or membership_revision<1:
             raise ValueError("invalid_format")
-        membership=c.execute("""SELECT * FROM record_memberships
-                                WHERE vehicle_id=? AND kind=? AND record_id=? AND membership_revision=?""",
-                             (vid,kind,record_id,membership_revision)).fetchone()
+        membership = current
+        if membership_revision != current["membership_revision"]:
+            membership = c.execute("""SELECT * FROM record_memberships
+                                      WHERE vehicle_id=? AND kind=? AND record_id=? AND membership_revision=?""",
+                                   (vid, kind, record_id, membership_revision)).fetchone()
         if not membership: raise ValueError("not_found")
         offset=0
         scope=hashlib.sha256(_json([vid,kind,record_id,membership_revision,membership["snapshot_id"]]).encode()).hexdigest()
@@ -842,10 +872,14 @@ class SyncArchive:
         if observation not in (None, "") and (not isinstance(observation, str) or not self._c().execute(
                 "SELECT 1 FROM observations WHERE vehicle_id=? AND observation_id=?", (vid, observation)).fetchone()):
             raise ValueError("vehicle_unavailable")
-        eid=str(uuid.uuid4()); c=self._c(); data={k:event[k] for k in ("event","occurred_at_ms","origin","request_result","sampling_interval_seconds","observation_id","status","business_code") if k in event}
+        c=self._c(); data={k:event[k] for k in ("event","occurred_at_ms","origin","request_result","sampling_interval_seconds","observation_id","status","business_code") if k in event}
         with c:
-            c.execute("INSERT INTO capture_events VALUES(?,?,?)",(eid,vid,_json(data)))
-            self._event(vid,"capture_event.append",eid,data)
+            return self._append_capture(c, vid, data)
+
+    def _append_capture(self, c, vid, data):
+        eid = str(uuid.uuid4())
+        c.execute("INSERT INTO capture_events VALUES(?,?,?)", (eid, vid, _json(data)))
+        self._event(vid, "capture_event.append", eid, data)
         return eid
 
     def ingest(self, vid, layout, native, timestamps, received, coordinate="unknown", sampling_interval=None,
@@ -854,21 +888,19 @@ class SyncArchive:
         c=self._c(); allowed={str(k):v for k,v in (native or {}).items() if str(k) in _FIELDS}
         key=None
         if _has_reliable_timestamp(timestamps): key=hashlib.sha256(_json([timestamps,layout,coordinate,allowed]).encode()).hexdigest()
-        else: key=None
         with c:
             if key:
                 old=c.execute("SELECT observation_id FROM observations WHERE vehicle_id=? AND source_key=?",(vid,key)).fetchone()
             else: old=None
             oid=old[0] if old else str(uuid.uuid4())
-            payload={"observation_id":oid,"vehicle_id":vid,"origin":"leapmotor_cloud","fidelity":"native_raw","field_schema":FIELD_SCHEMA,"layout":layout,"coordinate_system":coordinate,"received_at_ms":int(received),"source_timestamps":timestamps or {},"signals_raw":allowed,"legacy_record":None}
             if not old:
+                payload={"observation_id":oid,"vehicle_id":vid,"origin":"leapmotor_cloud","fidelity":"native_raw","field_schema":FIELD_SCHEMA,"layout":layout,"coordinate_system":coordinate,"received_at_ms":int(received),"source_timestamps":timestamps or {},"signals_raw":allowed,"legacy_record":None}
                 c.execute("INSERT INTO observations VALUES(?,?,?,?,?,?,?,?,?,?,?, ?,0)",(oid,vid,"leapmotor_cloud","native_raw",FIELD_SCHEMA,layout,coordinate,int(received),_json(timestamps or {}),_json(allowed),None,key))
                 self._event(vid,"observation.upsert",oid,payload)
             ev={"event":"poll_success","occurred_at_ms":int(received),"origin":"leapmotor_cloud","observation_id":oid,"request_result":"success"}
             if sampling_interval is not None:
                 ev["sampling_interval_seconds"] = sampling_interval
-            eid=str(uuid.uuid4()); c.execute("INSERT INTO capture_events VALUES(?,?,?)",(eid,vid,_json(ev)))
-            self._event(vid,"capture_event.append",eid,ev)
+            self._append_capture(c, vid, ev)
         return oid
 
     def _token(self, body):
@@ -889,7 +921,6 @@ class SyncArchive:
     def pull(self, vid, cursor=None, limit=100):
         c=self._c(); self._require_vehicle(vid); head=c.execute("SELECT COALESCE(MAX(seq),0) FROM changes WHERE vehicle_id=?",(vid,)).fetchone()[0]
         if not cursor: raise ValueError("invalid_cursor")
-        seq=0
         t=self._untoken(cursor)
         if (t.get("view") != "pull" or type(t.get("seq")) is not int
                 or t["seq"] < 0 or not isinstance(t.get("commit_id"), str)):
@@ -899,14 +930,10 @@ class SyncArchive:
         seq=int(t["seq"]); committed=c.execute("SELECT commit_id FROM changes WHERE vehicle_id=? AND seq=?",(vid,seq)).fetchone()
         if seq and (not committed or committed[0]!=t.get("commit_id")): raise ValueError("reset_required")
         rows=c.execute("SELECT * FROM changes WHERE vehicle_id=? AND seq>? ORDER BY seq LIMIT ?",(vid,seq,min(max(int(limit),1),200)))
-        changes=[]; size=2
-        for r in rows:
-            item={"seq":r["seq"],"op":r["op"],"entity_id":r["entity_id"],"data":json.loads(r["data"])}
-            item_size=len(_json(item).encode("utf-8"))
-            if changes and size+item_size+1>500*1024: break
-            if not changes and item_size>500*1024: raise ValueError("invalid_format")
-            size += item_size + (1 if changes else 0)
-            changes.append(item)
+        changes = _byte_limited_page(
+            {"seq": r["seq"], "op": r["op"], "entity_id": r["entity_id"], "data": json.loads(r["data"])}
+            for r in rows
+        )
         end=changes[-1]["seq"] if changes else seq; commit=(c.execute("SELECT commit_id FROM changes WHERE vehicle_id=? AND seq=?",(vid,end)).fetchone() or [""])[0]
         token=self._token({"source_id":self._meta("source_id"),"dataset_id":self._meta("dataset_id"),"vehicle_id":vid,"view":"pull","seq":end,"commit_id":commit})
         return {"changes":changes,"next_cursor":token,"has_more":end<head}
@@ -1046,15 +1073,22 @@ class SyncArchive:
                     break
         return samples
 
+    def _page_offset(self, after, vid, view, scope):
+        if not after:
+            return 0
+        t = self._untoken(after)
+        if t.get("vehicle_id") != vid or t.get("view") != view:
+            raise ValueError("invalid_cursor")
+        if t.get("source_id") != self._meta("source_id") or t.get("dataset_id") != self._meta("dataset_id"):
+            raise ValueError("reset_required")
+        if t.get("scope") != scope:
+            raise ValueError("invalid_cursor")
+        return int(t["offset"])
+
     def observations(self, vid, after=None, limit=100, record_id=None, kind=None):
-        self._require_vehicle(vid); offset=0
+        self._require_vehicle(vid)
         scope=hashlib.sha256(_json([record_id,kind]).encode()).hexdigest()
-        if after:
-            t=self._untoken(after)
-            if t.get("vehicle_id")!=vid or t.get("view")!="observations": raise ValueError("invalid_cursor")
-            if t.get("source_id")!=self._meta("source_id") or t.get("dataset_id")!=self._meta("dataset_id"): raise ValueError("reset_required")
-            if t.get("scope")!=scope: raise ValueError("invalid_cursor")
-            offset=int(t["offset"])
+        offset = self._page_offset(after, vid, "observations", scope)
         c=self._c(); args=[vid]; where="o.vehicle_id=? AND o.deleted=0"
         join=""
         if record_id:
@@ -1062,31 +1096,24 @@ class SyncArchive:
             if not c.execute("SELECT 1 FROM records WHERE vehicle_id=? AND kind=? AND record_id=? AND deleted=0",(vid,kind,record_id)).fetchone(): raise ValueError("not_found")
             join=" JOIN record_observations ro ON ro.vehicle_id=o.vehicle_id AND ro.observation_id=o.observation_id"
             where+=" AND ro.record_id=? AND ro.kind=?"; args.extend([record_id,kind])
-        rows=c.execute(f"SELECT o.* FROM observations o{join} WHERE {where} ORDER BY o.received_at_ms,o.observation_id LIMIT ? OFFSET ?",(*args,min(max(int(limit),1),200)+1,offset)).fetchall()
-        lim=min(max(int(limit),1),200); more=len(rows)>lim; rows=rows[:lim]
-        points=[{"observation_id":r["observation_id"],"vehicle_id":vid,"origin":r["origin"],"fidelity":r["fidelity"],"field_schema":r["field_schema"],"layout":r["layout"],"coordinate_system":r["coordinate_system"],"received_at_ms":r["received_at_ms"],"source_timestamps":json.loads(r["source_timestamps"]),"signals_raw":json.loads(r["signals_raw"]),"legacy_record":json.loads(r["legacy_record"]) if r["legacy_record"] else None} for r in rows]
-        points_page, size = [], 2
-        for point in points:
-            item_size = len(_json(point).encode("utf-8"))
-            if points_page and size + 1 + item_size > 500 * 1024:
-                break
-            if not points_page and item_size > 500 * 1024:
-                raise ValueError("invalid_format")
-            size += item_size + bool(points_page)
-            points_page.append(point)
-        more=more or len(points_page)<len(points)
+        lim = min(max(int(limit), 1), 200)
+        rows=c.execute(f"SELECT o.* FROM observations o{join} WHERE {where} ORDER BY o.received_at_ms,o.observation_id LIMIT ? OFFSET ?",(*args,lim+1,offset)).fetchall()
+        points_page = _byte_limited_page(
+            {"observation_id": r["observation_id"], "vehicle_id": vid, "origin": r["origin"],
+             "fidelity": r["fidelity"], "field_schema": r["field_schema"], "layout": r["layout"],
+             "coordinate_system": r["coordinate_system"], "received_at_ms": r["received_at_ms"],
+             "source_timestamps": json.loads(r["source_timestamps"]), "signals_raw": json.loads(r["signals_raw"]),
+             "legacy_record": json.loads(r["legacy_record"]) if r["legacy_record"] else None}
+            for r in rows[:lim]
+        )
+        more = len(points_page) < len(rows)
         nxt=self._token({"source_id":self._meta("source_id"),"dataset_id":self._meta("dataset_id"),"vehicle_id":vid,"view":"observations","scope":scope,"offset":offset+len(points_page)}) if more else None
         return {"points":points_page,"next_page_token":nxt,"has_more":more}
 
     def records_page(self, vid, after=None, limit=100, kind=None):
-        self._require_vehicle(vid); offset=0
+        self._require_vehicle(vid)
         scope=hashlib.sha256(_json(kind).encode()).hexdigest()
-        if after:
-            t=self._untoken(after)
-            if t.get("vehicle_id")!=vid or t.get("view")!="records": raise ValueError("invalid_cursor")
-            if t.get("source_id")!=self._meta("source_id") or t.get("dataset_id")!=self._meta("dataset_id"): raise ValueError("reset_required")
-            if t.get("scope")!=scope: raise ValueError("invalid_cursor")
-            offset=int(t["offset"])
+        offset = self._page_offset(after, vid, "records", scope)
         c=self._c(); args=[vid]; where="vehicle_id=? AND deleted=0"
         if kind:
             if kind not in ("trip","charge"): raise ValueError("invalid_format")

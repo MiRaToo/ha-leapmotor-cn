@@ -1,8 +1,7 @@
-"""开关类: 后备箱 / 遮阳帘 / 健康充电 / 方向盘加热 / 后视镜加热 / 预约充电。"""
+"""车辆设备与充电开关。"""
 
 from __future__ import annotations
 
-import logging
 import time
 from typing import Any
 
@@ -15,25 +14,18 @@ from .const import DOMAIN
 from .coordinator import LeapmotorCoordinator
 from .entity import LeapmotorEntity
 
-log = logging.getLogger(__name__)
-
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry,
                             add: AddEntitiesCallback) -> None:
     c = hass.data[DOMAIN][entry.entry_id]
     add([
-        # 后备箱 / 遮阳帘: 原来是"开/关"两个按钮, 现在各一个开关 —— 车端有真实状态位
-        # (1281 / 1724), 所以不会出现"点了又弹回去"。
-        # ⚠️ 哨兵模式**不在这里**: 指令码是 cmdId 400(取证见 api_client.sentry), 但权限码
-        # 同为 400, 而零跑主账号侧**无法**把哨兵授权给子账号, 云端只会回 `code=40 无此权限`
-        # —— 本集成强制子账号, 所以这个开关对本项目没有意义, 已移除(协议知识仍留在文档里)。
+        # 子账号无法获得哨兵模式权限，故不注册该开关。
         LeapmotorSimpleSwitch(c, "trunk", "后备箱", method="trunk",
                               signals=("trunk_open",), icon="mdi:car-door"),
         LeapmotorSimpleSwitch(c, "sunshade", "遮阳帘", method="sunshade",
                               signals=("sunshade_percent",), icon="mdi:window-shutter"),
         LeapmotorSimpleSwitch(c, "steering_heat", "方向盘加热", method="steering_heat",
-                              # ⚠️ 用 1816(开关位), **不能**用 1624 —— 后者实测常驻 15,
-                              # 会让实体永远显示"开"(App 里从未开过)
+                              # 1816 是开关位，剩余时间 1624 在关闭时也可能为 15。
                               signals=("steering_wheel_heating",), icon="mdi:steering"),
         LeapmotorSimpleSwitch(c, "mirror_heat", "后视镜加热", method="mirror_heat",
                               signals=("mirror_heat_left", "mirror_heat_right"),
@@ -45,16 +37,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry,
 
 
 class LeapmotorSimpleSwitch(LeapmotorEntity, SwitchEntity):
-    """开关 → 客户端上的一个方法(on=True / off=False)。
-
-    `signals` 是车况里能反映这个开关的信号名(见 api.SIGNAL_IDS):
-    有实时值就用实时值, 没有才退回"假定状态"。后视镜加热左右任一开即视为开。
-
-    ⚠️ 选信号时别用"剩余时间/档位"那类字段当开关 —— 方向盘加热踩过:
-    原先用 `1624`(剩余分钟)判断, 而该信号在真车上常驻 15, 导致实体永远显示
-    "开"(App 里其实从未开过), 关掉后下一轮又被拉回"开"。正确的是开关位 `1816`。
-    
-    """
+    """车端信号缺失时回退到假定状态，任一侧后视镜加热即视为开启。"""
 
     def __init__(self, coordinator: LeapmotorCoordinator, key: str, name: str,
                  method: str, signals: tuple[str, ...] = (), icon: str = "",
@@ -65,7 +48,6 @@ class LeapmotorSimpleSwitch(LeapmotorEntity, SwitchEntity):
         self._signals = signals
         if icon:
             self._attr_icon = icon
-        # 已知"云端受理但车端不执行"的指令默认隐藏, 免得变成"点了又弹回去"的坑
         self._attr_entity_registry_enabled_default = enabled_default
 
     @property

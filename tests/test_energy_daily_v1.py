@@ -371,8 +371,7 @@ def test_ws_v1_failure_is_explicit_and_never_falls_back_to_legacy_or_cloud_path(
 
     coordinator = Coordinator()
     namespace = _extract(path, {"ws_energy_daily"}, {
-        "_coordinator": lambda hass, msg: coordinator,
-        "_send_vehicle_error": lambda hass, connection, msg: None,
+        "_coordinator": lambda hass, connection, msg: coordinator,
         "_daily_archive_identity": archive_identity,
         "time": types.SimpleNamespace(time=lambda: 1.0),
     })
@@ -441,8 +440,7 @@ def test_ws_v1_success_has_explicit_identity_and_preserves_legacy_body_fields():
 
     coordinator = Coordinator()
     namespace = _extract(path, {"ws_energy_daily"}, {
-        "_coordinator": lambda hass, msg: coordinator,
-        "_send_vehicle_error": lambda hass, connection, msg: None,
+        "_coordinator": lambda hass, connection, msg: coordinator,
         "_daily_archive_identity": archive_identity,
         "time": types.SimpleNamespace(time=lambda: 1.0),
     })
@@ -495,8 +493,7 @@ def test_ws_legacy_success_does_not_claim_v1_identity_or_version():
 
     coordinator = Coordinator()
     namespace = _extract(path, {"ws_energy_daily"}, {
-        "_coordinator": lambda hass, msg: coordinator,
-        "_send_vehicle_error": lambda hass, connection, msg: None,
+        "_coordinator": lambda hass, connection, msg: coordinator,
         "_daily_archive_identity": lambda hass, coordinator, vin: None,
         "time": types.SimpleNamespace(time=lambda: 9.0),
     })
@@ -663,3 +660,17 @@ def test_ws_daily_v1_error_path_never_calls_legacy_daily(monkeypatch=None):
     assert inspect.iscoroutinefunction(
         _extract(ROOT / "custom_components" / "leapmotor" / "ws_api.py",
                  {"ws_energy_daily"})["ws_energy_daily"])
+
+
+def test_trip_bucketing_filters_partial_days_but_keeps_earliest_coverage():
+    zone = ZoneInfo("Asia/Hong_Kong")
+    noon = int(datetime(2026, 6, 10, 12, tzinfo=zone).timestamp())
+    windows = day_windows_v1(3, zone, noon)
+    windows[-1] = ("2026-06-10", noon - 7200, noon)
+    stamps = [noon - 4 * 86400, noon - 10800, noon - 3600, noon + 3600, 10**16]
+    trips = [SimpleNamespace(ended_at=t, distance_km=3, energy_kwh=1) for t in stamps]
+    assert trip_rows_by_windows_v1(trips, windows, zone) == {
+        "2026-06-08": {"km": 0.0, "kwh": 0.0},
+        "2026-06-09": {"km": 0.0, "kwh": 0.0},
+        "2026-06-10": {"km": 3.0, "kwh": 1.0},
+    }

@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import copy
 import hashlib
-import logging
 import re
 import time
 from dataclasses import asdict, dataclass, field
@@ -15,7 +14,6 @@ from weakref import WeakSet
 
 from .const import DOMAIN
 
-log = logging.getLogger(__name__)
 STORE_KEY = f"{DOMAIN}_accounts"
 
 # 这些字段属于登录/车端交换会话。PIN、车型、VIN 和其他车辆元数据不在其中。
@@ -78,12 +76,12 @@ def _entry_generation(entry: Any) -> int:
 def _replace_session(coordinator: Any, snapshot: dict[str, Any]) -> None:
     """Atomically install one complete auth generation while preserving car fields."""
     current = coordinator.session
-    try:
-        values = asdict(current)
-    except TypeError:
-        values = vars(copy.copy(current))
-    values.update(snapshot)
     if hasattr(current, "__dataclass_fields__"):
+        try:
+            values = asdict(current)
+        except TypeError:
+            values = vars(copy.copy(current))
+        values.update(snapshot)
         values = {name: values[name] for name in current.__dataclass_fields__ if name in values}
         session = type(current)(**values)
     else:
@@ -154,9 +152,7 @@ def attach(coordinator: Any) -> AuthContext:
                 _replace_session(peer, context.snapshot)
                 peer._auth_revision = context.revision
     elif context.revision:
-        # A sibling entry may be set up after another one already renewed the
-        # shared session. Seed it from that complete generation before its first
-        # poll; otherwise it could overwrite the newer credentials with stale data.
+        # 先让后加载的车辆使用已续期的共享会话，防止首次轮询写回旧凭据。
         _replace_session(coordinator, context.snapshot)
         coordinator._last_renew = context.last_renew
     coordinator._auth_context = context
@@ -214,8 +210,7 @@ def _persist_context(context: AuthContext) -> None:
         coordinator.hass.config_entries.async_update_entry(
             coordinator.entry, data=data)
         persisted.add(coordinator.entry.entry_id)
-    # Also refresh entries which are disabled or currently unloaded. Their own VIN,
-    # options and other per-car fields remain untouched.
+    # 停用或未加载的车辆条目也需要同步凭据。
     for entry in owner.hass.config_entries.async_entries(DOMAIN):
         if entry.entry_id in persisted or context_key(entry.data, entry.entry_id) != context.key:
             continue
@@ -223,39 +218,31 @@ def _persist_context(context: AuthContext) -> None:
         data.update(context.snapshot)
         data[AUTH_GENERATION_FIELD] = context.revision
         data["vin"] = entry.data.get("vin") or data.get("car_vin", "")
-        data["car_vin"] = entry.data.get("vin") or data.get("car_vin", "")
+        data["car_vin"] = data["vin"]
         owner.hass.config_entries.async_update_entry(entry, data=data)
 
 
 async def async_renew(coordinator: Any, *, force: bool = False,
                       observed_revision: int | None = None) -> bool:
     """互斥地执行一次续期；成功后把完整的新代次传播到同会话的车辆。"""
-    context = getattr(coordinator, "_auth_context", None) or attach(coordinator)
-    async with context.lock:
-        if observed_revision is not None and context.revision > observed_revision:
-            _apply_snapshot(coordinator, context)
-            return True
-        _apply_snapshot(coordinator, context)
-        result = await coordinator.hass.async_add_executor_job(
-            partial(_run_auth_operation, coordinator, "_renew_if_needed", force=force))
-        changed = _adopt_auth_operation(coordinator, result)
-        if changed:
-            _publish_snapshot(context, coordinator)
-            _persist_context(context)
-        return bool(changed)
+    return await _async_refresh(coordinator, "_renew_if_needed", force, observed_revision)
 
 
 async def async_refresh_account(coordinator: Any, *, force: bool = False,
                                 observed_revision: int | None = None) -> bool:
     """共用账号 token 续期，防止多辆车并发发送相同的刷新请求。"""
+    return await _async_refresh(coordinator, "_account_refresh_if_needed", force, observed_revision)
+
+
+async def _async_refresh(coordinator: Any, method_name: str, force: bool,
+                         observed_revision: int | None) -> bool:
     context = getattr(coordinator, "_auth_context", None) or attach(coordinator)
     async with context.lock:
-        if observed_revision is not None and context.revision > observed_revision:
-            _apply_snapshot(coordinator, context)
-            return True
         _apply_snapshot(coordinator, context)
+        if observed_revision is not None and context.revision > observed_revision:
+            return True
         result = await coordinator.hass.async_add_executor_job(
-            partial(_run_auth_operation, coordinator, "_account_refresh_if_needed", force=force))
+            partial(_run_auth_operation, coordinator, method_name, force=force))
         changed = _adopt_auth_operation(coordinator, result)
         if changed:
             _publish_snapshot(context, coordinator)
@@ -288,10 +275,8 @@ def sync_new_auth(hass: Any, data: dict[str, Any], *, excluded_entry_id: str = "
         generation = context.revision
     else:
         generation = max((_entry_generation(entry) for entry in peers), default=0) + 1
-    for entry in entries:
+    for entry in peers:
         if entry.entry_id == excluded_entry_id:
-            continue
-        if context_key(entry.data, entry.entry_id) != key:
             continue
         updated = dict(entry.data)
         updated.update(snapshot)

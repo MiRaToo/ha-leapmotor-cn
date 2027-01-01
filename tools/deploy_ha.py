@@ -1,12 +1,8 @@
-"""把 `custom_components/leapmotor/` 部署到一台 HA 主机(通过 SSH)。
+"""通过 SSH 部署 HA 自定义集成，默认目录为 /config。凭据从环境变量读取。
 
-凭据**不进仓库** —— 从环境变量读:
+    HA_HOST=<主机> HA_USER=hassio HA_PASSWORD=... python tools/deploy_ha.py
 
-    HA_HOST=<你的 HA 地址> HA_USER=hassio HA_PASSWORD=... python tools/deploy_ha.py
-    ... --restart        # 上传后重启 HA core
-    ... --check          # 上传后打印 leapmotor 域的实体数量
-
-默认只上传自定义集成(不碰附加组件)。HA 的 config 目录默认 /config。
+--verify 仅读取远端文件，--restart 和 --check 分别用于上传后重启和检查实体。
 """
 from __future__ import annotations
 
@@ -23,40 +19,30 @@ FILES = [
     "config_flow.py", "lock.py", "climate.py", "switch.py", "number.py",
     "time.py", "button.py", "sensor.py", "binary_sensor.py", "device_tracker.py", "image.py", "text.py",
     "trips.py", "energy_daily.py", "charging.py", "charge_plan.py", "fuel_daily.py", "capabilities.py", "market_picture.py", "vehicle_tools.py", "cardfiles.py", "ws_api.py",
-    # 3D 车模: 素材懒装配(查看器 + 本车模型, 落到 config/leapmotor-car3d/)
     "car3d.py", "amap.py",
-    # 诊断导出 + 脱敏(diag_redact 不引 HA, 便于离线单测)
     "diagnostics.py", "diag_redact.py",
-    # 多账号 / 多车辆: 账号共享运行时与车辆选择解析
     "account_runtime.py", "vehicle_selector.py", "sync_archive.py",
-    # 素材采集与 3D 探针服务
     "asset_services.py",
     "manifest.json", "strings.json",
-    # 服务声明(「开发者工具 → 服务」的名字/说明/字段都读它; 缺少声明时
-    # 没有参数输入框, 只能手写 YAML)
+    # HA 依赖服务声明生成参数输入框。
     "services.yaml",
-    # HA 2025.2+ 的本地品牌图(集成页显示项目图标)
     "brand/icon.png", "brand/logo.png",
-    # 自带的前端卡片(注册为全局 Lovelace 模块, 用户不用手动放 www/)
     "www/leapmotor-map.js",
     "www/leapmotor-trips.js",
     "www/leapmotor-control.js",
     "www/leapmotor-energy.js",
     "www/leapmotor-lastweek.js",
     "www/leapmotor-metrics.js",
-    # 车模图(按车型的官方外观图; 控制卡按设备 model 引用 /leapmotor-card/carimg/<车型>.png)
     "www/carimg/b10.png",
     "www/carimg/c01.png",
     "www/carimg/c10.png",
     "www/carimg/c11.png",
     "www/carimg/c16.png",
     "www/carimg/t.png",
-    # 座舱俯视底图(5座/7座 × 浅/深; 座椅与加热卡用)
     "www/carimg/cabin5_light.jpg",
     "www/carimg/cabin5_dark.jpg",
     "www/carimg/cabin7_light.jpg",
     "www/carimg/cabin7_dark.jpg",
-    # 3D 车模的包装页 + 星空贴图(装配时由 car3d.py 铺进 config/leapmotor-car3d/)
     "www/car3d/view.html",
     "www/car3d/view.js",
     "www/car3d/textures/skybox_night_starry.jpg",
@@ -79,7 +65,7 @@ def main() -> int:
         print("需要 HA_HOST / HA_PASSWORD(或 --host/--password)", file=sys.stderr)
         return 2
 
-    import paramiko  # 延迟导入: 只有部署时才需要
+    import paramiko
 
     c = paramiko.SSHClient()
     c.set_missing_host_key_policy(paramiko.AutoAddPolicy())
@@ -98,8 +84,7 @@ def main() -> int:
     dst = posixpath.join(args.config_dir, "custom_components", "leapmotor")
 
     if args.verify:
-        # 只读核验: 确认产物落到 HA 上、版本号对得上、界面风格代码在里面。
-        # 放在上传之前 —— 它不该改动任何东西。
+        # 只读核验必须在任何上传前返回。
         checks = [
             ("HA core 状态", "bash -lc 'ha core info 2>/dev/null | head -5'"),
             ("卡片产物字节数(应与刚构建的一致)",

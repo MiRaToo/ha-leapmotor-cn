@@ -263,12 +263,7 @@ class ChargeRecorder:
         return changed
 
     def apply_official(self, matches: dict[str, dict]) -> int:
-        """把官方逐笔充电记录绑定到本地已结束会话(官方充入电量优先)。
-
-        `matches` = {session_id: official_record}(见 official_charge.match_official_to_sessions)。
-        只更新匹配到的会话, 不删除历史绑定(明细窗口滚走后官方值仍然有效);
-        返回发生变化的会话数。
-        """
+        """绑定匹配的官方充电明细并返回变更数；不删除已超出查询窗口的历史绑定。"""
         changed = 0
         for session in self.sessions:
             sid = session.get("id")
@@ -302,7 +297,8 @@ class ChargeRecorder:
         self._store.async_delay_save(self._dump, 5)
 
     def attach_history(self, index, *, official_available: bool) -> None:
-        rows = [self.session_record(session) for session in self.sessions]
+        configured = self._has_configured_prices()
+        rows = [self.session_record(session, _configured=configured) for session in self.sessions]
         index.reconcile_sessions(rows)
         index.restrict_official(self.account_scope, official_available, {row["id"] for row in rows})
         self.history_index = index
@@ -313,10 +309,11 @@ class ChargeRecorder:
         if index is None:
             return
         observed_at_ms = int((time.time() if now is None else now) * 1000)
+        configured = self._has_configured_prices()
         for session in sessions if sessions is not None else [
                 *self.sessions, *([self.active] if self.active else [])]:
             index.upsert_session(
-                self.session_record(session, now=now),
+                self.session_record(session, now=now, _configured=configured),
                 observed_at_ms=observed_at_ms,
             )
 
@@ -416,8 +413,7 @@ class ChargeRecorder:
         kinds=self.active.setdefault("charge_types", [])
         if kind not in kinds: kinds.append(kind)
         samples=self.active.setdefault("power_samples", [])
-        # Keep SOC values aligned by index with power_samples to avoid storing a second timestamp
-        # for every telemetry frame. Pad old stored sessions with nulls if upgrading mid-session.
+        # SOC 与功率样本共用时间轴；升级时为旧会话补齐空值。
         soc_samples=self.active.get("soc_samples")
         if not isinstance(soc_samples,list):
             soc_samples=[]
@@ -471,10 +467,19 @@ class ChargeRecorder:
             session.get("price_override") for session in self.sessions
         )
 
-    def session_record(self, session: dict, *, now: float | None = None) -> dict:
+    def _session_pricing(self, session: dict, intervals: list) -> tuple[dict, dict, float]:
+        tariff = session_tariff(session, self.tariff)
+        override = session.get("price_override") or {}
+        total_grid = sum(p[2] for p in intervals) / tariff["efficiency"]
+        if override.get("mode") == "total" and total_grid > 0:
+            tariff.update(peak_price=override["value"] / total_grid,
+                          valley_price=override["value"] / total_grid, periods=None)
+        return tariff, override, total_grid
+
+    def session_record(self, session: dict, *, now: float | None = None,
+                       _configured: bool | None = None) -> dict:
         """Serialize one session without claiming physical meter evidence."""
         now = time.time() if now is None else now
-        configured = self._has_configured_prices()
         total = grid = cost = peak = valley = 0.0
         sources: set[str] = set()
         official = session.get("official") if isinstance(session.get("official"), dict) else None
@@ -486,13 +491,8 @@ class ChargeRecorder:
             intervals, scaled_kwh = scale_intervals(intervals, official_kwh)
             if scaled_kwh is None:
                 official = None  # 没有可分配的本地采样时不声称官方口径
-        tariff = session_tariff(session, self.tariff)
-        override = session.get("price_override") or {}
-        total_grid = sum(p[2] for p in intervals) / tariff["efficiency"]
-        if override.get("mode") == "total" and total_grid > 0:
-            tariff.update(peak_price=override["value"] / total_grid,
-                          valley_price=override["value"] / total_grid, periods=None)
-        priced = configured
+        tariff, override, _ = self._session_pricing(session, intervals)
+        priced = self._has_configured_prices() if _configured is None else _configured
         for interval in intervals:
             a, b, kwh, source = interval
             total += kwh
@@ -540,9 +540,6 @@ class ChargeRecorder:
             result["kwh"] = round(official_kwh if official_kwh is not None else total, 3)
             result["grid_kwh"] = round((official_kwh if official_kwh is not None else total)
                                        / tariff["efficiency"], 3)
-        if override.get("mode") == "total" and total_grid <= 0:
-            # The amount belongs to the record even when no energy can be allocated.
-            result["cost"] = override["value"]
         return result
 
     def view(self, days: int = 30, *, now: float | None = None) -> dict:
@@ -564,11 +561,7 @@ class ChargeRecorder:
             official = session.get("official") if isinstance(session.get("official"), dict) else None
             if official is not None:
                 session_intervals, _ = scale_intervals(session_intervals, number(official.get("energy_kwh")))
-            tariff=session_tariff(session,self.tariff)
-            override=session.get("price_override") or {}
-            total_grid=sum(p[2] for p in session_intervals)/tariff["efficiency"]
-            if override.get("mode")=="total" and total_grid>0:
-                tariff.update(peak_price=override["value"]/total_grid,valley_price=override["value"]/total_grid,periods=None)
+            tariff, override, total_grid = self._session_pricing(session, session_intervals)
             for interval in session_intervals:
                 a, b, kwh, source = interval
                 left, right = max(a, begin), min(b, end)
@@ -588,7 +581,7 @@ class ChargeRecorder:
                 # 实付已知但没有可分配的能量，归入结束日，不由费用倒算电量。
                 day=datetime.fromtimestamp(float(session.get("ended_at") or session["last_at"]),self.timezone).date().isoformat()
                 if day in daily:daily[day]["cost"]+=override["value"]
-            records.append(self.session_record(session, now=now))
+            records.append(self.session_record(session, now=now, _configured=configured))
         for d in daily.values():
             for key in ("kwh", "grid_kwh", "peak_kwh", "valley_kwh", "cost"):
                 d[key] = round(d[key], 3)

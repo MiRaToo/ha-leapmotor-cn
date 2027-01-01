@@ -1,4 +1,4 @@
-"""原始指令(排查/收敛参数用): 填 `cmdid [state] k=v ...` 或 `cmdid state={...}`。"""
+"""原始指令格式为 cmdId 和可选的 JSON 对象，例如 180 {}。"""
 
 from __future__ import annotations
 
@@ -27,7 +27,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry,
 class LeapmotorRawCommand(LeapmotorEntity, TextEntity):
     _attr_name = "原始指令(cmdId)"
     _attr_entity_category = EntityCategory.DIAGNOSTIC
-    # 用法: `110 {"value":"lock"}` / `170 {"operate":"off"}` / `180 {}`
     _attr_mode = TextMode.TEXT
     _attr_native_max = 200
 
@@ -47,7 +46,7 @@ class LeapmotorRawCommand(LeapmotorEntity, TextEntity):
             cmd_id = int(bits[0])
             state: dict[str, Any] = {}
             if len(bits) > 1 and bits[1].strip():
-                state = json.loads(bits[1])          # 例如: 110 {"value":"lock"}
+                state = json.loads(bits[1])
                 if not isinstance(state, dict):
                     raise ValueError("state 必须是 JSON 对象")
             await self.coordinator.async_call("remote_control", cmd_id=cmd_id, state=state)

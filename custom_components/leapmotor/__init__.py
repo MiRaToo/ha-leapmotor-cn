@@ -1,24 +1,10 @@
-"""零跑汽车集成 —— 在 HA 里登录并控制车辆。
-
-架构: 纯 HTTP(不需要 MQTT、不需要附加组件)。
-  config_flow 里: 手机号 + 短信验证码 → 车端交换 → 本地派生签名密钥
-  coordinator: 轮询车辆信息, 车端 token 快过期时用账号 token 自动续期
-  www/: 自带六张卡片 —— 「零跑车辆地图」(高德底图)、「零跑·行程浏览」(行程+轨迹)、
-        「零跑·车辆控制」(App 风格主界面)、「零跑·里程耗电」(逐日折线)与
-        「零跑·上周能耗」(能耗拆分)及「零跑·自定义数据」(车辆指标组合), 见 docs/dashboard.md
-"""
+"""零跑汽车 Home Assistant 集成，负责车辆条目、平台和卡片的生命周期。"""
 
 from __future__ import annotations
 
 import asyncio
 import logging
-# ⚠️ 必须用别名: 本包有 time.py(HA 的 time 平台)。首次 forward setup 导入平台模块后,
-# Python 会把子模块挂到**包对象**上 —— 那正是 __init__.py 的全局命名空间, 于是原先
-# `import time` 绑定的标准库 time 会被 `custom_components.leapmotor.time` 顶掉; 之后
-# 本文件里任何 `time.time()` 都抛 `AttributeError: module
-# 'custom_components.leapmotor.time' has no attribute 'time'`。真机复现(issue #8):
-# 重载时 setup 在 `_sync_associate_live_record(..., time.time())` 处失败, 卸载时日志
-# 出现「同步采集卸载事实写入失败: AttributeError」。
+# 用别名避免集成子模块 time.py 覆盖标准库模块绑定。
 import time as _time
 from pathlib import Path
 
@@ -35,8 +21,6 @@ from .coordinator import LeapmotorCoordinator
 
 log = logging.getLogger(__name__)
 
-# 本集成只通过「配置条目」接入(手机号验证码登录), 不支持 YAML 配置。
-# `async_setup` 仅用于注册自带卡片, 因此声明 config-entry-only 的 schema。
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
 # 前端模块: 把 www/ 下的六张卡片注册成全局卡片(用户无需手动放 www/ 或配资源)。
@@ -100,7 +84,7 @@ async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
 
 async def async_setup(hass: HomeAssistant, config: dict) -> bool:
-    """注册自带的前端卡片(幂等: 重复 setup 不会重复注册静态路径/资源)。失败不影响集成本体。"""
+    """幂等注册卡片与只读素材服务，失败不影响车辆集成。"""
     data = hass.data.setdefault(DOMAIN, {})
     try:
         from .app_ha import async_register as register_app
@@ -118,14 +102,13 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
 
     if data.get(_FRONTEND_KEY):
         return True
-    # 先置位再注册: 静态路径重复注册在有些 HA 版本会直接抛错, 宁可失败后等下个版本修
+    # 先置位，避免部分 HA 版本重复注册静态路径时报错。
     data[_FRONTEND_KEY] = True
 
     from homeassistant.components.http import StaticPathConfig
 
     base = Path(__file__).parent / "www"
     try:
-        # 先注册卡片路由，再将对应 URL 提供给首页和仪表盘。
         await hass.http.async_register_static_paths(
             [StaticPathConfig(CARD_URL_STATIC + name, str(base / name), cache_headers=False)
              for name, _ver in _CARDS]
@@ -188,7 +171,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if zone is None:
         raise ConfigEntryNotReady("无法加载 Home Assistant 配置的时区")
     coordinator = LeapmotorCoordinator(hass, entry, zone)
-    # Shared independent archive; its own single worker serializes every SQLite operation.
     data = hass.data.setdefault(DOMAIN, {})
     vin_lock_key = str(coordinator.vin or "").strip().upper()
     coordinator._daily_energy_v1_lock = (
@@ -238,12 +220,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 {"event":"collector_started","occurred_at_ms":int(_time.time()*1000),"origin":"leapmotor_cloud","request_result":"collector ready","sampling_interval_seconds":int(coordinator.update_interval.total_seconds()) if coordinator.update_interval else DEFAULT_POLL_SECONDS},
                 coordinator.vin or "")
         except Exception as err: log.warning("同步采集启动事实写入失败: %s: %s", type(err).__name__, err)
-    # 先亮出上次的里程/能耗/配置/照片地址快照: HA 重启后这些"变化慢"的传感器不该有一段时间
-    # 是 unknown(首轮是轻量刷新, 重数据要到下一轮才拉; 见 light_first_refresh)。
+    # 首轮只拉车况，先恢复快照，避免重启后里程等传感器暂时缺值。
     await coordinator.async_load_heavy()
-    # 首轮只拉车况帧: 里程/能耗/配置/照片留到下一个轮询周期。
-    # 实测教训: 网络慢时首轮那 10 来个请求(车况 + 换 token 重试 + 4 个重数据 + 照片)
-    # 每个都可能等满 20 秒超时, 把 HA 启动拖了 4 分钟; 而启动其实只需要"车况能用"。
     coordinator.light_first_refresh = True
     try:
         await coordinator.async_config_entry_first_refresh()
@@ -254,9 +232,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     finally:
         coordinator.light_first_refresh = False
 
-    # ── 行程记录器 ──
-    # 数据全部来自轮询帧(云端没有逐条行程接口, 见 trips.py 的模块说明);
-    # 挂在协调器上, 每轮 `_refresh_car_data()` 结束时喂一帧。
     from .const import (
         CONF_BATTERY_KWH,
         CONF_TRIP_STORE_MB,
@@ -268,7 +243,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     recorder = TripRecorder(
         hass, coordinator.vin,
         capacity_kwh=float(entry.options.get(CONF_BATTERY_KWH) or DEFAULT_BATTERY_KWH),
-        # 轨迹存储上限(MB): 0 = 不限制 —— 注意别写成 `or DEFAULT`, 0 是有效值
+        # 0 表示不限，不能用 or 替换为默认值。
         store_limit_mb=float(entry.options.get(CONF_TRIP_STORE_MB, DEFAULT_TRIP_STORE_MB) or 0.0),
         poll_seconds_getter=lambda: (
             int(coordinator.update_interval.total_seconds())
@@ -286,8 +261,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     coordinator._poll = recorder.transition_lock
     coordinator.trips = recorder
     entry.async_create_background_task(hass, coordinator.async_watch_trip_timeout(), "leapmotor trip timeout")
-    # ── 官方逐日能耗缓存(getEC; 见 energy_daily.py)──
-    # 卡片/传感器的「每日耗电」数据源。已完结的日子拉一次进持久缓存, 历史不变。
     energy_days = EnergyDayStore(hass, coordinator.vin)
     await energy_days.async_load()
     coordinator.energy_days = energy_days
@@ -342,13 +315,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinator
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
-    # ⚠️ 这里**故意不注册"条目更新就重载"的监听器**(定位到的重载风暴):
-    # 集成每 ~2 小时把续期后的 token 写回条目(data 变化), 而 HA 的 update listener
-    # 在**任何**条目变化(含仅 data)时都会触发 —— 于是每天几十次整批实体 unavailable、
-    # 内存态(乐观状态/照片窗口/行程记录器)反复重建。正确做法:
-    #   * 选项变更 → 由 OptionsFlowWithReload 自动重载(见 config_flow), 两者 HA 明确互斥;
-    #   * token 落盘 → 什么都不该发生;
-    #   * 重新认证写回新会话 → 由认证流程自己调度一次重载。
+    # 令牌写回也会触发条目更新，监听全部更新会反复重载实体。
+    # 仅在保存选项或重新认证时由对应流程重载。
     return True
 
 
@@ -429,7 +397,7 @@ async def _async_import_sync_history(hass: HomeAssistant, coordinator) -> bool:
 
 
 def _register_ws_api(hass: HomeAssistant) -> None:
-    """注册给前端卡片用的 WebSocket 命令(幂等)。"""
+    """仅注册一次卡片使用的 WebSocket 命令。"""
     try:
         from .ws_api import async_register as _reg
         _reg(hass)

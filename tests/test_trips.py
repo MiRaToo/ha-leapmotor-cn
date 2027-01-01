@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import asdict
 import json
 import math
 import pathlib
@@ -29,6 +30,18 @@ from trips import (  # noqa: E402
 
 LAT, LON = 31.230416, 121.473701          # 示例坐标(GCJ-02, 与其它测试一致)
 T0 = 1_790_000_000.0                      # 固定时间基准, 便于断言
+
+
+def test_summary_excludes_track_without_reading_it():
+    class UnreadableTrack(list):
+        def __iter__(self):
+            raise AssertionError("summary traversed the track")
+
+    trip = Trip(id="trip-a", started_at=T0, point_count=1, _end_range_candidate=(T0, 80, "ev"))
+    expected = asdict(trip)
+    del expected["points"], expected["_end_range_candidate"]
+    trip.points = UnreadableTrack([[LAT, LON]])
+    assert trip.summary() == expected
 
 
 class FakeStore:
@@ -561,7 +574,8 @@ def test_trip_websocket_summaries_share_range_fields_and_support_old_records():
                        "coords_version": 2, "shard_version": 1}
     asyncio.run(rec.async_load())
     coord = SimpleNamespace(trips=rec, entry=SimpleNamespace(entry_id="entry"))
-    handlers = extract({"ws_list", "ws_track", "ws_tracks"}, {"_coordinator": lambda hass, msg: coord})
+    handlers = extract({"ws_list", "ws_track", "ws_tracks", "_recorder", "_coordinator"},
+                       {"resolve_coordinator": lambda hass, msg: coord})
     connection = Connection()
 
     def call(handler, **msg):

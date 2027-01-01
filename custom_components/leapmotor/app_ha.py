@@ -546,7 +546,7 @@ async def async_register(hass):
                 error = {"code": "unavailable"}
             status = {"unauthorized": 401, "forbidden": 403, "unsupported": 404, "conflict": 409,
                       "rate_limited": 429, "unavailable": 503, "upstream_unavailable": 503,
-                      "delivery_unknown": 502}.get(error["code"], 400)
+                      "bluetooth_not_sent": 503, "delivery_unknown": 502}.get(error["code"], 400)
             return web.json_response({"error": error}, headers=headers, status=status)
 
     class LanView(HomeAssistantView):
